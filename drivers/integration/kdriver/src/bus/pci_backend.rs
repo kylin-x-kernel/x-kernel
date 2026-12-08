@@ -45,6 +45,27 @@ use crate::{
 /// answered" on an ECAM/CAM reachable bus.
 const ALL_ONES: u32 = 0xFFFF_FFFF;
 
+/// The bus instance a slot's ledger key must carry: the same one the
+/// registration pass books the object on.
+///
+/// Bridges — flat or nested at a non-zero BDF bus — are always adopted on
+/// the root PCI bus instance; endpoints live on the instance that owns
+/// their bus. Keying a bridge report by its child instance would never
+/// meet the bridge's book entry, so every rescan round would read as a
+/// disappearance and escalate a live switch (subtree included) to teardown.
+fn evidence_key_bus(
+    root: BusId,
+    bus_id_map: &BTreeMap<u8, BusId>,
+    bdf_bus: u8,
+    is_bridge: bool,
+) -> BusId {
+    if is_bridge {
+        root
+    } else {
+        bus_id_map.get(&bdf_bus).copied().unwrap_or(root)
+    }
+}
+
 /// Classify one slot by its raw double-dword config read and vote it into
 /// the round's report set.
 ///
@@ -492,7 +513,11 @@ impl BusBackend for PciBackend {
             for bridge in &bridges {
                 let addr = (bridge.bdf.bus, bridge.bdf.device, bridge.bdf.function);
                 if voted.insert(addr) {
-                    report_slot(context, owner_bus(bridge.bdf.bus), bridge.bdf, config);
+                    // Keyed on the ROOT bus instance, not the bridge's own
+                    // bus: see [`evidence_key_bus`] — the adoption pass
+                    // books every bridge (nested included) on the root.
+                    let key_bus = evidence_key_bus(bus_id, &bus_id_map, bridge.bdf.bus, true);
+                    report_slot(context, key_bus, bridge.bdf, config);
                 }
             }
             for desc in kdevice::device_descs_snapshot() {
@@ -687,3 +712,8 @@ impl BusBackend for PciBackend {
         Ok(())
     }
 }
+
+unittest::path_mod_test!(
+    pci_slot_evidence_unittest,
+    "../../ut-tests/pci_slot_evidence_unittest.rs"
+);
