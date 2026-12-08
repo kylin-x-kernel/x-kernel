@@ -12,7 +12,7 @@ use klazy::lazy_static;
 use ksync::Mutex;
 use kvfs::{NodeFlags, NodePermission, SimpleDir, SimpleFs, VfsError, VfsInode, VfsResult};
 
-use crate::{controller, dir::CgroupDir, process};
+use crate::{control, controller, dir::CgroupDir, process};
 
 #[derive(Clone, Copy)]
 struct NodeOwner {
@@ -32,6 +32,9 @@ lazy_static! {
 pub(crate) struct CgroupFsState {
     fs: Weak<SimpleFs>,
     view_root: Arc<Cgroup>,
+    /// When true, this mount projects the cgroup v1 compatibility surface
+    /// (`tasks` + v1-named controller knobs) for Android's libprocessgroup.
+    v1_compat: bool,
     nodes: Mutex<BTreeMap<usize, Arc<CgroupFsNode>>>,
 }
 
@@ -48,10 +51,11 @@ pub(crate) struct CgroupFsNode {
 }
 
 impl CgroupFsState {
-    pub(crate) fn new(fs: &Arc<SimpleFs>, view_root: Arc<Cgroup>) -> Arc<Self> {
+    pub(crate) fn new(fs: &Arc<SimpleFs>, view_root: Arc<Cgroup>, v1_compat: bool) -> Arc<Self> {
         Arc::new(Self {
             fs: Arc::downgrade(fs),
             view_root,
+            v1_compat,
             nodes: Mutex::new(BTreeMap::new()),
         })
     }
@@ -121,7 +125,16 @@ impl CgroupFsState {
             ),
             (
                 "cgroup.procs",
-                process::membership_file(fs.clone(), cgroup.clone(), Arc::downgrade(self)),
+                process::membership_file(
+                    fs.clone(),
+                    cgroup.clone(),
+                    Arc::downgrade(self),
+                    if self.v1_compat {
+                        control::v1_writable_mode()
+                    } else {
+                        control::writable_mode()
+                    },
+                ),
             ),
         ];
         for (name, file) in base_files {
@@ -130,6 +143,25 @@ impl CgroupFsState {
         for adapter in controller::adapters() {
             for (name, file) in (adapter.files)(fs.clone(), cgroup.clone()) {
                 files.insert(name, (file.new_inode(NodeFlags::empty()), Some(adapter)));
+            }
+            for (name, inode) in (adapter.extra_files)(fs.clone(), cgroup.clone()) {
+                files.insert(name, (inode, Some(adapter)));
+            }
+        }
+        if self.v1_compat {
+            // v1 membership is written to `tasks`; reuse the v2 membership file
+            // so process migration semantics stay identical. The v1 controller
+            // knobs are ungated (adapter None): v1 exposes every mounted
+            // controller's files regardless of subtree activation.
+            let tasks = process::membership_file(
+                fs.clone(),
+                cgroup.clone(),
+                Arc::downgrade(self),
+                control::v1_writable_mode(),
+            );
+            files.insert("tasks", (tasks.new_inode(NodeFlags::empty()), None));
+            for (name, file) in crate::v1::files(fs.clone()) {
+                files.insert(name, (file.new_inode(NodeFlags::empty()), None));
             }
         }
         let node = Arc::new(CgroupFsNode {

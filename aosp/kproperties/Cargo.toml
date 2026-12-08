@@ -1,0 +1,39 @@
+[package]
+name = "kproperties"
+description = "Android system properties (bionic prop_area + property service) for X-Kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+aosp-selinux = ["dep:kselinux"]
+
+[dependencies]
+kalloc-types.workspace = true
+kcred.workspace = true
+khal.workspace = true
+kerrno.workspace = true
+kfutex.workspace = true
+kselinux = { workspace = true, optional = true }
+knet.workspace = true
+kprocess.workspace = true
+kruntime.workspace = true
+ksync.workspace = true
+ktask.workspace = true
+kvfs.workspace = true
+linux-raw-sys = { workspace = true, default-features = false, features = ["no_std", "general"] }
+log.workspace = true
+macros.workspace = true
+memaddr.workspace = true
+memfs.workspace = true
+memspace.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

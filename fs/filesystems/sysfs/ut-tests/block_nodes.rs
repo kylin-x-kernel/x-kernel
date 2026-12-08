@@ -72,7 +72,7 @@ fn block_projection_tracks_publication_live_state_removal_and_number_reuse() {
     };
     let first = PublishedDisk(disk());
     let device = block::add_disk(first.0.clone()).unwrap();
-    let path = "block/sysfs-block-regression/stat";
+    let path = "devices/virtual/block/sysfs-block-regression/stat";
     let old_entry = device_projection().lock().tree.get(path).cloned().unwrap();
     assert!(matches!(
         old_entry,
@@ -95,7 +95,7 @@ fn block_projection_tracks_publication_live_state_removal_and_number_reuse() {
         let TreeEntry::Symlink(target) = tree.get(link).unwrap() else {
             panic!("block alias must be a symlink")
         };
-        assert_eq!(target, "../../block/sysfs-block-regression");
+        assert_eq!(target, "../../devices/virtual/block/sysfs-block-regression");
     }
     drop(tree);
     block::del_gendisk(device.device_number()).unwrap();
@@ -116,4 +116,38 @@ fn block_projection_tracks_publication_live_state_removal_and_number_reuse() {
         Err(VfsError::NoSuchDevice)
     );
     assert!(device_projection().lock().tree.contains_key(path));
+}
+
+/// `dm/name` must be projected for a dm disk at `add_disk` time even though the
+/// dm registry entry is inserted only afterwards (the `add_dm_device_with_uuid`
+/// ordering). ueventd reads `dm/name` after the `add` uevent to build
+/// `/dev/block/mapper/<name>`; gating projection on a registry probe at rebuild
+/// time would omit the file and make libdm's `WaitForDevice` time out.
+#[def_test(serial)]
+fn dm_name_projected_before_registry_insert() {
+    init_device_projection();
+    let disk = block::Gendisk::alloc_mq(
+        String::from("dm-999991"),
+        259,
+        999_991,
+        1,
+        Arc::new(Backend),
+    )
+    .unwrap();
+    let _published = PublishedDisk(disk.clone());
+    let device = block::add_disk(disk).unwrap();
+    // No dm registry entry exists for this device number; projection must still
+    // expose the attribute files so the post-uevent live read can resolve them.
+    assert!(fs_block::dm::dm_info_by_number(device.device_number()).is_none());
+    let tree = device_projection().lock().tree.clone();
+    for attr in ["dm/name", "dm/uuid"] {
+        let path = format!("devices/virtual/block/dm-999991/{attr}");
+        assert!(
+            matches!(
+                tree.get(&path),
+                Some(TreeEntry::BlockAttribute(_, Attribute::DmName | Attribute::DmUuid))
+            ),
+            "dm attribute {attr} must be projected at add_disk time"
+        );
+    }
 }

@@ -1,0 +1,21 @@
+menu "Android goldfish/ranchu stubs"
+
+config KFEAT_AOSP_GOLDFISH
+    bool "Android emulator goldfish/ranchu device stubs"
+    depends on KFEAT_FS
+    default n
+    help
+      Enable the Android emulator goldfish/ranchu bring-up stubs (crate
+      `kgoldfish`): /dev/goldfish_pipe (+ android_pipe/qemu_pipe symlinks),
+      /dev/goldfish_sync, /dev/ion (a shim onto the dma-heap allocator) and
+      /dev/qemu_trace.
+
+      The pipe and sync nodes let ueventd create them and init/HAL code open
+      them, but there is no host qemud/fence backend yet, so their transport
+      ioctls answer ENODEV. ION is a functional ALLOC/FREE/MAP/SHARE/IMPORT
+      shim onto the dma-heap. Graphics is deferred to the Cuttlefish
+      guest_swiftshader path.
+
+      Say N unless you are bringing up an Android emulator userspace.
+
+endmenu

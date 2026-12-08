@@ -3,8 +3,8 @@
 // See LICENSES for license details.
 
 use linux_raw_sys::general::{
-    MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE,
-    PROT_READ,
+    MAP_ANONYMOUS, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MREMAP_DONTUNMAP, MREMAP_FIXED,
+    MREMAP_MAYMOVE, PROT_READ, PROT_WRITE,
 };
 use memaddr::PAGE_SIZE_4K;
 use memfs::shmem::create_memfd_file;
@@ -106,4 +106,26 @@ fn mmap_populate_succeeds_when_prefault_reaches_past_eof() {
         assert_eq!(first_byte.expect("read backed page"), marker);
     }
     files.close_file(fd).expect("close memfd");
+}
+
+#[def_test(user)]
+fn mmap_map_32bit_allocates_below_2gib() {
+    // ART requests MAP_32BIT for the non-moving space so compressed references
+    // fit in a 32-bit offset. The flag must be accepted and the mapping must
+    // land in the low 2 GiB; rejecting it with EINVAL aborts zygote at
+    // art::heap.cc (non_moving_space_mem_map.IsValid()).
+    const MAP_32BIT: u32 = 0x40;
+    let len = 0x400_0000; // 64 MiB, the ART non-moving space size.
+    let address = sys_mmap(
+        0,
+        len,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+        -1,
+        0,
+    )
+    .expect("MAP_32BIT anonymous mmap must succeed") as usize;
+    assert!(address < 0x8000_0000, "MAP_32BIT mapping must be below 2 GiB");
+    assert_eq!(address % PAGE_SIZE_4K, 0);
+    sys_munmap(address, len).expect("unmap MAP_32BIT range");
 }

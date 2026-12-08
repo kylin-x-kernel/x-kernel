@@ -212,6 +212,7 @@ impl MappingPages {
 
 impl Drop for MappingPagesState {
     fn drop(&mut self) {
+        crate::diag::mapping_drop();
         // Active operations and writeback completions borrow this index.
         // Read tokens retain their page and backing resources independently.
         // Final storage destruction detaches all cache identities and releases

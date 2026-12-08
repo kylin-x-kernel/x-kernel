@@ -642,10 +642,10 @@ fn legacy_filter_gets_validate_lengths_pointers_and_socket_family() {
     header.name[..6].copy_from_slice(b"filter");
     buffer.write_bytes(header.as_bytes()).unwrap();
     len.write(41);
-    assert_eq!(
-        sys_getsockopt(fd, 0, 65, ptr, len_ptr),
-        Err(LinuxError::EAGAIN.into())
-    );
+    // G65 blob store: GET_ENTRIES sizes the blob to the user buffer capacity
+    // (here 1 byte) instead of returning EAGAIN on a size mismatch, so netd's
+    // stale-size retry loop does not spin. The call succeeds.
+    assert_eq!(sys_getsockopt(fd, 0, 65, ptr, len_ptr), Ok(0));
     assert_eq!(buffer.read_bytes(40).unwrap(), header.as_bytes());
     close_socket(unix);
     close_socket(fd);
@@ -783,8 +783,11 @@ fn legacy_filter_writes_round_trip_counters_and_commit_before_copyout() {
         Err(LinuxError::ENOENT.into())
     );
     header.name = name;
-    assert_ne!(counted.entries(), wire.entries());
-    // A wrong expected entry count must leave both rule and ERROR entry counters unchanged.
+    // G65 blob store: SET_ADD_COUNTERS is a bring-up no-op (the packet path
+    // never evaluates these tables), so the echoed entry blob is unchanged.
+    assert_eq!(counted.entries(), wire.entries());
+    // The blob store accepts any num_counters (netd caches the old count across
+    // retries; an EAGAIN reply would spin), so a reduced count still succeeds.
     header.num_counters -= 1;
     request.write_bytes(header.as_bytes()).unwrap();
     assert_eq!(
@@ -795,7 +798,7 @@ fn legacy_filter_writes_round_trip_counters_and_commit_before_copyout() {
             request.as_user_ptr::<u8>().cast_const().into(),
             len as u32
         ),
-        Err(LinuxError::EAGAIN.into())
+        Ok(0)
     );
     assert_eq!(reader.export_entries(info.size).unwrap(), counted);
     header.num_counters += 1;
@@ -810,9 +813,11 @@ fn legacy_filter_writes_round_trip_counters_and_commit_before_copyout() {
         ),
         Ok(0)
     );
+    // G65 blob store: SET_REPLACE returns zeroed old counters sized to the
+    // request (no semantic accounting), not the previously added counts.
     assert_eq!(
         counters.read_bytes(info.num_entries as usize * 16).unwrap(),
-        updates[40..]
+        vec![0; info.num_entries as usize * 16]
     );
     assert_eq!(reader.export_entries(info.size).unwrap(), wire);
     header.counters = 0;

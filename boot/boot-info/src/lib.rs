@@ -27,6 +27,8 @@ const X86_LINUX_BOOT_PARAMS_CMDLINE_SIZE_OFFSET: usize = 0x238;
 const X86_LINUX_BOOT_PARAMS_E820_TABLE_OFFSET: usize = 0x2d0;
 const X86_LINUX_BOOT_PARAMS_PAYLOAD_OFFSET_OFFSET: usize = 0x248;
 const X86_LINUX_BOOT_PARAMS_PAYLOAD_LENGTH_OFFSET: usize = 0x24c;
+const X86_LINUX_BOOT_PARAMS_RAMDISK_IMAGE_OFFSET: usize = 0x218;
+const X86_LINUX_BOOT_PARAMS_RAMDISK_SIZE_OFFSET: usize = 0x21c;
 
 /// Unified boot information passed from bootloader to kernel.
 #[repr(C)]
@@ -203,6 +205,31 @@ impl BootInfo {
         self.ramdisk_addr = addr;
         self.ramdisk_size = size;
         self
+    }
+
+    /// Whether a boot ramdisk (initrd/initramfs) was handed off.
+    #[inline]
+    pub const fn has_ramdisk(&self) -> bool {
+        self.ramdisk_addr != 0 && self.ramdisk_size != 0
+    }
+
+    /// Borrowed view of the ramdisk bytes, or `None` when absent.
+    ///
+    /// # Safety
+    ///
+    /// `ramdisk_addr..ramdisk_addr + ramdisk_size` must remain mapped,
+    /// readable and unmodified for the lifetime of the returned slice. Boot
+    /// handoff metadata guarantees this for the immutable ramdisk image; the
+    /// caller must unpack it before any allocator reuse of those pages.
+    pub unsafe fn ramdisk_bytes(&self) -> Option<&[u8]> {
+        if !self.has_ramdisk() {
+            return None;
+        }
+        // SAFETY: the caller guarantees the ramdisk range stays mapped and
+        // unmodified; this is an immutable borrowed view over boot handoff bytes.
+        Some(unsafe {
+            core::slice::from_raw_parts(self.ramdisk_addr as *const u8, self.ramdisk_size)
+        })
     }
 
     #[inline]
@@ -456,6 +483,31 @@ impl LinuxBootParams {
             .cmdline_size()
             .unwrap_or(X86_LINUX_BOOT_LEGACY_CMDLINE_MAX);
         Some((ptr, max_len.checked_add(1)?))
+    }
+
+    /// Physical address of the ramdisk image (zeropage `ramdisk_image`@0x218),
+    /// or `None` when zero.
+    #[inline]
+    pub fn ramdisk_image(self) -> Option<usize> {
+        // SAFETY: bytes `0x218..0x21c` lie inside the zeropage prefix
+        // guaranteed readable by the `LinuxBootParams::new` contract.
+        let addr = unsafe { self.read_u32(X86_LINUX_BOOT_PARAMS_RAMDISK_IMAGE_OFFSET) } as usize;
+        (addr != 0).then_some(addr)
+    }
+
+    /// Size in bytes of the ramdisk image (zeropage `ramdisk_size`@0x21c).
+    #[inline]
+    pub fn ramdisk_size(self) -> usize {
+        // SAFETY: bytes `0x21c..0x220` lie inside the zeropage prefix
+        // guaranteed readable by the `LinuxBootParams::new` contract.
+        unsafe { self.read_u32(X86_LINUX_BOOT_PARAMS_RAMDISK_SIZE_OFFSET) as usize }
+    }
+
+    /// Physical ramdisk range `(image, size)`, or `None` when no ramdisk.
+    pub fn ramdisk_range(self) -> Option<(usize, usize)> {
+        let addr = self.ramdisk_image()?;
+        let size = self.ramdisk_size();
+        (size != 0).then_some((addr, size))
     }
 
     pub fn cmdline(&self) -> Option<&str> {

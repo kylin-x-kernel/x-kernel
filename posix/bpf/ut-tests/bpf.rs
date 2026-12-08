@@ -262,3 +262,71 @@ fn test_bpf_prog_query_is_gated_by_net_capability() -> TestResult {
     }
     TestResult::Ok
 }
+
+/// G32: fd-based map ops and `BPF_OBJ_GET` are not gated by `bpf_capable()` in
+/// Linux (permission is the fd's access mode / the pinned path inode). Android
+/// netd holds only `CAP_NET_ADMIN`; gating these behind `CAP_BPF` made its
+/// trafficcontroller fail EPERM and exit. With no BPF capability at all the
+/// commands must reach their argument validation (`InvalidInput` on a null
+/// attr), not the capability gate (`OperationNotPermitted`).
+#[def_test(user, serial)]
+fn test_bpf_fd_ops_not_gated_by_cap_bpf() -> TestResult {
+    with_cred(Cred::new(1000, 1000), || {
+        for cmd in [
+            BPF_OBJ_GET,
+            BPF_MAP_LOOKUP_ELEM,
+            BPF_MAP_UPDATE_ELEM,
+            BPF_MAP_DELETE_ELEM,
+            BPF_MAP_GET_NEXT_KEY,
+            BPF_OBJ_GET_INFO_BY_FD,
+        ] {
+            assert_eq!(sys_bpf(cmd as i32, 0, 0), Err(KError::InvalidInput));
+        }
+        TestResult::Ok
+    })
+}
+
+/// G32: cgroup inet (ingress/egress) attach is gated by `bpf_net_capable()`
+/// (`CAP_NET_ADMIN || CAP_SYS_ADMIN`), not `bpf_capable()`. netd attaches its
+/// trafficcontroller skb programs holding only `CAP_NET_ADMIN`. A bad target fd
+/// proves the capability gate was passed (`BadFileDescriptor`, not `EPERM`).
+#[cfg(feature = "cgroup2")]
+#[def_test(user, serial)]
+fn test_bpf_inet_attach_gated_by_net_capability() -> TestResult {
+    let attr = TestUserValue::from_value(BpfCgroupAttr {
+        target_fd: -1,
+        attach_bpf_fd: -1,
+        attach_type: 0, // BPF_CGROUP_INET_INGRESS
+        attach_flags: 0,
+        replace_bpf_fd: 0,
+        relative_fd: 0,
+        expected_revision: 0,
+    })
+    .expect("allocate BPF_PROG_ATTACH attribute");
+    let ptr = attr.as_user_ptr() as usize;
+    let size = core::mem::size_of::<BpfCgroupAttr>() as u32;
+    // No capability: EPERM.
+    with_cred(Cred::new(1000, 1000), || {
+        assert_eq!(
+            sys_bpf(BPF_PROG_ATTACH as i32, ptr, size),
+            Err(KError::OperationNotPermitted)
+        );
+        TestResult::Ok
+    });
+    // CAP_BPF alone is not enough for inet attach (needs net authority).
+    with_cred(cap_bpf_cred(), || {
+        assert_eq!(
+            sys_bpf(BPF_PROG_ATTACH as i32, ptr, size),
+            Err(KError::OperationNotPermitted)
+        );
+        TestResult::Ok
+    });
+    // CAP_NET_ADMIN passes the gate; the bad target fd then fails resolution.
+    with_cred(cred_with_caps(&[CAP_NET_ADMIN]), || {
+        assert_eq!(
+            sys_bpf(BPF_PROG_ATTACH as i32, ptr, size),
+            Err(KError::BadFileDescriptor)
+        );
+        TestResult::Ok
+    })
+}

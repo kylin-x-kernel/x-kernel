@@ -9,7 +9,7 @@ use multiboot2::{BootInformation, BootInformationHeader, MemoryAreaType};
 
 use super::{
     super::x86_legacy_low_memory_region, RamRegions, ReservedRegions, append_boot_runtime_reserved,
-    push_reserved_non_overlapping,
+    append_ramdisk_reserved, push_reserved_non_overlapping,
 };
 use crate::mem::{ReservedKind, ReservedRegion, ReservedSource};
 
@@ -38,6 +38,7 @@ pub(super) fn collect_from_boot_protocol(
         ),
     });
     append_boot_runtime_reserved(boot_info, reserved_regions);
+    append_ramdisk_reserved(boot_info, reserved_regions);
 }
 
 fn for_each_boot_protocol_region(

@@ -22,6 +22,7 @@ fs9p = [
 ]
 rootfs-secondary-block = []
 smp = []
+android-image = ["dep:kerofs", "dep:fs_block"]
 
 [dependencies]
 kalloc-types = { workspace = true, optional = true }
@@ -30,13 +31,17 @@ block.workspace = true
 bpffs = { workspace = true, optional = true }
 cgroup2fs = { workspace = true, optional = true }
 devfs.workspace = true
+fs_block = { workspace = true, optional = true }
 fs_context.workspace = true
 kclass = { workspace = true, optional = true }
 kbuild_config.workspace = true
 kerrno.workspace = true
+khal.workspace = true
+kerofs = { workspace = true, optional = true }
 kcred.workspace = true
 kdevice_uevent.workspace = true
 kvfs.workspace = true
+linux-raw-sys.workspace = true
 log.workspace = true
 macros = { workspace = true, optional = true }
 memfs.workspace = true
@@ -45,6 +50,7 @@ pipefs.workspace = true
 sysfs.workspace = true
 p9 = { workspace = true, optional = true }
 v9fs = { workspace = true, optional = true }
+unittest.workspace = true
 
 [lints]
 workspace = true

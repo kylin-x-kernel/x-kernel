@@ -944,6 +944,7 @@ impl VfsFileBuilder {
         let readahead = crate::file_ra::FileRaState::new(location.inode().readahead_pages());
         let writeback_error_cursor = location.mapping().writeback_errors().sample();
         let filesystem_error_cursor = location.path().super_block().writeback_errors().sample();
+        crate::diag::file_alloc();
         Ok(Arc::new(VfsFile {
             cred,
             mode: AtomicU32::new(mode.bits()),
@@ -1103,6 +1104,31 @@ impl VfsFile {
         index: PageIndex,
         update_mapping: impl FnOnce(&mut FolioGuard<'_>) -> VfsResult<R>,
     ) -> VfsResult<R> {
+        self.page_mkwrite_impl(index, update_mapping, false)
+    }
+
+    /// Non-blocking [`Self::page_mkwrite`] for shared write demand faults that
+    /// hold the address-space (MmSpace) mutex.
+    ///
+    /// Returns [`VfsError::WouldBlock`] when the folio is busy or needs read-in
+    /// (submitted asynchronously) so the fault returns Linux `VM_FAULT_RETRY`,
+    /// releases the mutex, and waits through `wait_for_read_in` outside it,
+    /// breaking the folio-lock ↔ address-space-mutex ABBA. The admission and
+    /// inode-data guards are released when this returns `WouldBlock`.
+    pub fn page_mkwrite_nonblocking<R>(
+        &self,
+        index: PageIndex,
+        update_mapping: impl FnOnce(&mut FolioGuard<'_>) -> VfsResult<R>,
+    ) -> VfsResult<R> {
+        self.page_mkwrite_impl(index, update_mapping, true)
+    }
+
+    fn page_mkwrite_impl<R>(
+        &self,
+        index: PageIndex,
+        update_mapping: impl FnOnce(&mut FolioGuard<'_>) -> VfsResult<R>,
+        nonblocking: bool,
+    ) -> VfsResult<R> {
         let _write_guard = self.path().super_block().try_start_write()?;
         self.path().check_writable_mount()?;
         self.verify_mode(FMode::WRITE)?;
@@ -1111,16 +1137,18 @@ impl VfsFile {
         self.check_shared_writable_mapping()?;
         // Timestamp policy may acquire filesystem locks; keep it outside the folio.
         self.file_update_time()?;
-        let result = self.mapping().page_mkwrite(
-            index,
-            |pos, len| {
-                if let Some(ops) = self.operations().mapping_operations() {
-                    ops.page_mkwrite(self, pos, len)?;
-                }
-                Ok(())
-            },
-            update_mapping,
-        );
+        let prepare = |pos, len| {
+            if let Some(ops) = self.operations().mapping_operations() {
+                ops.page_mkwrite(self, pos, len)?;
+            }
+            Ok(())
+        };
+        let result = if nonblocking {
+            self.mapping()
+                .page_mkwrite_nonblocking(index, prepare, update_mapping)
+        } else {
+            self.mapping().page_mkwrite(index, prepare, update_mapping)
+        };
         if result.is_ok() {
             self.inode().bump_content_generation();
         }
@@ -1999,6 +2027,7 @@ impl VfsFile {
 
 impl Drop for VfsFile {
     fn drop(&mut self) {
+        crate::diag::file_drop();
         self.remove_posix_locks(crate::FileLockOwner::ofd(self));
         // locks_remove_file also drops this description's lease; the error
         // only reports that no lease was held.

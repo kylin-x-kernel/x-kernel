@@ -140,10 +140,7 @@ fn entry_counters(wire: &LegacyFilterTable) -> Vec<(u64, u64)> {
 fn handle_projects_every_entry_and_returns_marker_counters_on_replace() {
     let config = FilterConfig::new(mixed_table());
     let markers = Mutex::new(MarkerCounters::default());
-    let handle = LegacyTableHandle {
-        config: &config,
-        markers: &markers,
-    };
+    let handle = LegacyTableHandle::semantic(&config, &markers);
     let info = handle.info().unwrap();
     let updates: Vec<_> = (0..info.num_entries)
         .map(|i| XtCounters {
@@ -198,10 +195,7 @@ fn handle_projects_every_entry_and_returns_marker_counters_on_replace() {
 fn marker_totals_wrap_and_do_not_follow_an_unrelated_generation() {
     let config = FilterConfig::new(FilterTable::accept_all());
     let markers = Mutex::new(MarkerCounters::default());
-    let handle = LegacyTableHandle {
-        config: &config,
-        markers: &markers,
-    };
+    let handle = LegacyTableHandle::semantic(&config, &markers);
     handle
         .add_counters(
             &[XtCounters {

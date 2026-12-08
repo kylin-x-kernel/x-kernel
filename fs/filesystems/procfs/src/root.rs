@@ -49,6 +49,8 @@ fn builder_with(
     );
     #[cfg(feature = "sysrq")]
     crate::sysrq_nodes::root::add_root_entries(&mut root, fs.clone());
+    #[cfg(feature = "psi")]
+    crate::pressure_nodes::root::add_root_entries(&mut root, fs.clone());
 
     root.add("sys", {
         let mut sys = DirMapping::new();

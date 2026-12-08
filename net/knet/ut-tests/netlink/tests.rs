@@ -464,6 +464,35 @@ fn test_unknown_protocol_rejects_group_subscription() {
 }
 
 #[def_test(serial)]
+fn test_android_netlink_sink_protocols_bind_and_swallow_config() {
+    // netd's SkDestroyListener (NETLINK_INET_DIAG=4), quota socket
+    // (NETLINK_NFLOG=5) and NFLogListener/strict socket (NETLINK_NETFILTER=12)
+    // must open, bind their multicast groups and send configuration even though
+    // this kernel has no sock_diag/netfilter subsystem. Without this, netd's
+    // SkDestroyListener creation fails and its error path derefs a null
+    // std::regex (G32), and NFLogListener failure makes netd exit(1).
+    for protocol in [4i32, 5, 12] {
+        assert!(netlink_protocol_supported(protocol));
+        let socket = NetlinkSocket::new(protocol, NetlinkSocketType::Raw);
+        // Group subscription with CAP_NET_ADMIN succeeds (destroy/NFLOG groups).
+        socket
+            .bind_with_cred(
+                SocketAddrEx::Netlink(NetlinkAddr { pid: 0, groups: 0xf }),
+                &Cred::root(),
+            )
+            .unwrap();
+        // A REQUEST-only config send to the kernel port is swallowed silently
+        // (no kernel handler, no response queued).
+        let request = build_nlmsg(0x10, 71, NLM_F_REQUEST, Vec::new());
+        let sent = socket
+            .send(Cursor::new(request.as_slice()), SendOptions::default())
+            .unwrap();
+        assert_eq!(sent, request.len());
+        assert!(socket.inner.rx_queue.lock().is_empty());
+    }
+}
+
+#[def_test(serial)]
 fn test_router_owns_configured_routes() {
     init_test_state();
     assert!(SERVICE.route_snapshot().iter().any(|route| {

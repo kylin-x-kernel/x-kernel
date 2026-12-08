@@ -20,6 +20,10 @@ pub(crate) fn sys_exit(exit_code: i32) -> KResult<isize> {
 }
 
 pub(crate) fn sys_exit_group(exit_code: i32) -> KResult<isize> {
+    // G43: dump the per-pid recent-logd ring at process exit so the reason a
+    // system_server exits (boot logic / SIGABRT cascade / Watchdog shutdown) is
+    // captured even when the fatal record misses the socket hooks.
+    crate::g57cap::dump_ring(kprocess::current_user_pid() as usize);
     do_exit(exit_code << 8, true);
     Ok(0)
 }

@@ -3,7 +3,7 @@
 // See LICENSES for license details.
 
 //! Socket option types and configuration helpers.
-use alloc::{string::String, sync::Arc};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 use enum_dispatch::enum_dispatch;
 use kalloc_types::KBox;
@@ -151,6 +151,9 @@ define_options! {
     TimestampNs(bool),
     Timestamping(u32),
     PeerCredentials(PeerCredentials),
+    /// `SO_PEERSEC`: the socket's SELinux security context (NUL-terminated
+    /// bytes). Empty when the personality is off or the socket is unlabeled.
+    PeerSecurity(Vec<u8>),
     /// `NETLINK_CAP_ACK`: omit the original request payload from error
     /// acknowledgements and mark them `NLM_F_CAPPED`.
     NetlinkCapAck(bool),

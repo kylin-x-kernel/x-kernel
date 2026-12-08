@@ -139,6 +139,11 @@ pub enum FaultOutcome {
     OutOfMemory,
     /// COW observed a conflicting PTE/object state and should retry.
     CowConflictRetry,
+    /// A killable backing wait was interrupted by a pending fatal signal. The
+    /// caller must let the user-return tail deliver that signal (Linux
+    /// `VM_FAULT_RETRY` with `fatal_signal_pending`), not report a fault to
+    /// user space or spin re-faulting.
+    Interrupted,
     /// Backing object handled the request but no page was materialized.
     NoProgress,
     /// Backing object failed while trying to resolve the fault.
@@ -154,7 +159,10 @@ impl FaultOutcome {
     /// Returns `true` if the caller may retry the fault without reporting it
     /// to user space.
     pub const fn is_retryable(self) -> bool {
-        matches!(self, Self::Retry | Self::CowConflictRetry)
+        matches!(
+            self,
+            Self::Retry | Self::CowConflictRetry | Self::Interrupted
+        )
     }
 
     /// Returns `true` if the fault should be surfaced as a Linux SIGBUS-class

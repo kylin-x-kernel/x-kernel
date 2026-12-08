@@ -33,6 +33,7 @@ pub use class::{Decision, EnqueueKind, LeaveReason, UpdateKind};
 pub use clock::RqClock;
 pub use config::{
     DEFAULT_RR_SLICE_NS, DEFAULT_RT_PERIOD_NS, DEFAULT_RT_RUNTIME_NS, DEFAULT_SLICE_NS,
+    set_wake_protect_ns,
 };
 pub use entity::{KernelClass, SchedTask};
 pub use owner::SharedOwner;

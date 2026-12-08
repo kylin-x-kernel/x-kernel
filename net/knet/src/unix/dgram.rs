@@ -5,7 +5,7 @@
 //! Unix datagram socket transport.
 use alloc::{sync::Arc, vec::Vec};
 
-use async_channel::TryRecvError;
+use async_channel::{TryRecvError, TrySendError};
 use kerrno::{KError, KResult};
 use kio::{IoBufMut, Read, Write};
 use kpoll::{IoEvents, PollContext, PollRegisterError, PollSet, Pollable};
@@ -17,6 +17,27 @@ use crate::{
     options::{Configurable, GetSocketOption, OptionHandled, PeerCredentials, SetSocketOption},
     unix::{UnixAddr, UnixTransport, UnixTransportOps, lookup_bind_entry},
 };
+
+/// Minimum receive-queue depth (messages) for a datagram socket.
+const DGRAM_QUEUE_MIN: usize = 16;
+/// Maximum receive-queue depth (messages) for a datagram socket.
+const DGRAM_QUEUE_MAX: usize = 4096;
+/// Nominal datagram truesize used to translate `SO_RCVBUF` bytes into a queue
+/// depth.
+///
+/// Linux bounds `unix_dgram` receive queues by `sk_rcvbuf` bytes; this transport
+/// approximates that with a message-count bound on the `async_channel`, assuming
+/// a nominal 2 KiB datagram. Bring-up limitation: the bound is count-based, not
+/// byte-based, and is fixed when the queue is created (a later `SO_RCVBUF` change
+/// does not resize it). It still caps the memory an undrained socket can pin,
+/// which an unbounded queue could not.
+const DGRAM_NOMINAL_TRUESIZE: u64 = 2048;
+
+/// Translates a receive-buffer size in bytes into a bounded queue depth.
+fn dgram_queue_capacity(receive_buffer_bytes: u64) -> usize {
+    ((receive_buffer_bytes / DGRAM_NOMINAL_TRUESIZE) as usize)
+        .clamp(DGRAM_QUEUE_MIN, DGRAM_QUEUE_MAX)
+}
 
 pub(crate) struct Datagram {
     pub(crate) data: Vec<u8>,
@@ -54,6 +75,10 @@ pub struct DgramTransport {
     local_addr: RwLock<UnixAddr>,
     bind_slot: Mutex<Option<Arc<Mutex<Option<Bind>>>>>,
     poll_state: Arc<PollSet>,
+    /// Poll set of the destination a blocking `send` last found full. `register`
+    /// waits on it for transmit readiness so a sender blocks on the receiver's
+    /// queue (which `recv` wakes) rather than spinning on its own readiness.
+    send_wait: Mutex<Option<Arc<PollSet>>>,
     options: GeneralOptions,
 }
 impl Default for DgramTransport {
@@ -75,6 +100,7 @@ impl DgramTransport {
             local_addr: RwLock::new(UnixAddr::Unbound),
             bind_slot: Mutex::new(None),
             poll_state: Arc::default(),
+            send_wait: Mutex::new(None),
             options: GeneralOptions::default(),
         }
     }
@@ -86,6 +112,7 @@ impl DgramTransport {
             local_addr: RwLock::new(UnixAddr::Unbound),
             bind_slot: Mutex::new(None),
             poll_state: Arc::default(),
+            send_wait: Mutex::new(None),
             options: GeneralOptions::default(),
         }
     }
@@ -93,8 +120,9 @@ impl DgramTransport {
     /// Creates a connected datagram pair whose endpoints both report the
     /// creator's peer credentials, matching Linux socketpair.
     pub fn new_pair(credentials: PeerCredentials) -> (Self, Self) {
-        let (tx1, rx1) = async_channel::unbounded();
-        let (tx2, rx2) = async_channel::unbounded();
+        let capacity = dgram_queue_capacity(GeneralOptions::default().receive_buffer_bytes());
+        let (tx1, rx1) = async_channel::bounded(capacity);
+        let (tx2, rx2) = async_channel::bounded(capacity);
         let poll1 = Arc::new(PollSet::new());
         let poll2 = Arc::new(PollSet::new());
         let transport1 = DgramTransport::new_connected(
@@ -173,7 +201,8 @@ impl UnixTransportOps for DgramTransport {
         if guard.is_some() {
             return Err(KError::InvalidInput);
         }
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) =
+            async_channel::bounded(dgram_queue_capacity(self.options.receive_buffer_bytes()));
         let poll = Arc::new(PollSet::new());
         *slot = Some(Bind {
             tx,
@@ -220,33 +249,58 @@ impl UnixTransportOps for DgramTransport {
             sender_credentials: options.sender_credentials,
         };
 
-        let connected = self.peer.read();
-        if let Some(addr) = options.to {
+        // Resolve the destination queue once. A datagram is delivered whole to a
+        // single receiver, so the target cannot change across the poll rounds a
+        // blocking send may take while the receiver drains its queue.
+        let (tx, poll) = if let Some(addr) = options.to {
             let addr = addr.into_unix()?;
             let cred = kprocess::current_cred();
             lookup_bind_entry(&addr, &cred, |slot| {
-                if let Some(bind) = slot.dgram.lock().as_ref() {
-                    bind.tx.try_send(packet).map_err(|_| KError::BrokenPipe)?;
-                    bind.poll.wake();
-                    Ok(())
-                } else {
-                    Err(KError::NotConnected)
-                }
-            })?;
-        } else if let Some(chan) = connected.as_ref() {
-            chan.tx.try_send(packet).map_err(|_| KError::BrokenPipe)?;
-            chan.poll.wake();
+                slot.dgram
+                    .lock()
+                    .as_ref()
+                    .map(|bind| (bind.tx.clone(), bind.poll.clone()))
+                    .ok_or(KError::NotConnected)
+            })?
+        } else if let Some(chan) = self.peer.read().as_ref() {
+            (chan.tx.clone(), chan.poll.clone())
         } else {
             return Err(KError::NotConnected);
-        }
-        Ok(len)
+        };
+
+        let nonblocking = self.options.nonblocking() || options.flags.nonblocking();
+        let mut packet = Some(packet);
+        self.options
+            .send_poller_with_nonblocking(self, nonblocking, || {
+                // The poller replays this closure until it stops reporting
+                // `WouldBlock`; keep the datagram across rounds rather than
+                // re-reading the caller's buffer.
+                let pkt = packet.take().ok_or(KError::InvalidInput)?;
+                match tx.try_send(pkt) {
+                    Ok(()) => {
+                        *self.send_wait.lock() = None;
+                        poll.wake();
+                        Ok(len)
+                    }
+                    Err(TrySendError::Full(pkt)) => {
+                        // Linux `unix_dgram_sendmsg` returns EAGAIN (or waits)
+                        // when the receiver's queue is full instead of growing
+                        // it without bound. Record the receiver's poll set so a
+                        // blocking send waits for `recv` to free space.
+                        packet = Some(pkt);
+                        *self.send_wait.lock() = Some(poll.clone());
+                        Err(KError::WouldBlock)
+                    }
+                    Err(TrySendError::Closed(_)) => Err(KError::BrokenPipe),
+                }
+            })
     }
 
     fn recv(&self, mut dst: impl Write + IoBufMut, mut options: RecvOptions) -> KResult<usize> {
         self.options
             .recv_poller_with_nonblocking(self, options.flags.nonblocking(), move || {
                 let mut guard = self.rx.lock();
-                let Some((rx, _)) = guard.as_mut() else {
+                let Some((rx, poll)) = guard.as_mut() else {
                     return Err(KError::NotConnected);
                 };
 
@@ -264,6 +318,10 @@ impl UnixTransportOps for DgramTransport {
                         return Ok(0);
                     }
                 };
+                // Consuming a record frees receive-queue space; wake senders
+                // blocked on this queue's poll set (Linux `sock_def_readable`
+                // wakes the peer's write waiters when an skb is pulled).
+                poll.wake();
                 let count = dst.write(&data)?;
                 if count < data.len() {
                     warn!("UDP message truncated: {} -> {} bytes", data.len(), count);
@@ -312,10 +370,20 @@ impl UnixTransportOps for DgramTransport {
 
 impl Pollable for DgramTransport {
     fn poll(&self) -> IoEvents {
-        let mut events = IoEvents::OUT;
+        let mut events = IoEvents::empty();
         if let Some((rx, _)) = self.rx.lock().as_ref() {
             events.set(IoEvents::IN, !rx.is_empty());
         }
+        // A connected datagram socket is writable while the peer's receive queue
+        // has room (Linux `unix_dgram_poll` checks `unix_recvq_full`). An
+        // unconnected socket reports writable; `send` resolves and re-checks the
+        // `sendto` destination queue each round.
+        let writable = self
+            .peer
+            .read()
+            .as_ref()
+            .is_none_or(|chan| !chan.tx.is_full());
+        events.set(IoEvents::OUT, writable);
         events
     }
 
@@ -324,10 +392,21 @@ impl Pollable for DgramTransport {
         context: &mut PollContext<'_>,
         events: IoEvents,
     ) -> Result<(), PollRegisterError> {
-        if let Some((_, poll)) = self.rx.lock().as_ref()
-            && events.contains(IoEvents::IN)
+        if events.contains(IoEvents::IN)
+            && let Some((_, poll)) = self.rx.lock().as_ref()
         {
             context.register(poll)?;
+        }
+        if events.contains(IoEvents::OUT) {
+            // Wait on the destination queue a full `send` recorded, falling back
+            // to the connected peer. `recv` wakes this same poll set when it
+            // frees space, so a blocking sender sleeps instead of spinning.
+            let wait = self.send_wait.lock().clone();
+            if let Some(poll) = wait {
+                context.register(&poll)?;
+            } else if let Some(chan) = self.peer.read().as_ref() {
+                context.register(&chan.poll)?;
+            }
         }
         Ok(())
     }

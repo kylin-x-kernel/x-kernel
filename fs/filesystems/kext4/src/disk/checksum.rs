@@ -37,4 +37,37 @@ pub(crate) fn bitmap_checksum(bitmap: &[u8], checksum_seed: u32) -> u32 {
     crc32c(checksum_seed, bitmap)
 }
 
+/// Linux `lib/crc16.c` CRC-16 (reflected polynomial 0xA001, caller-supplied
+/// register, no final complement). Used by the legacy `GDT_CSUM` (uninit_bg)
+/// group-descriptor checksum, which predates `metadata_csum`.
+pub(crate) fn crc16(mut crc: u16, bytes: &[u8]) -> u16 {
+    for &byte in bytes {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xA001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+/// Legacy `GDT_CSUM` group-descriptor checksum: CRC16 over the filesystem UUID,
+/// the little-endian group number, and the descriptor bytes preceding the
+/// checksum field. Unlike `metadata_csum` it does not cover the bytes after the
+/// checksum field. Verified against on-disk Android `system.img` descriptors.
+pub(crate) fn group_descriptor_checksum_legacy(
+    descriptor_bytes: &[u8],
+    group: u32,
+    uuid: &[u8; 16],
+) -> Option<u16> {
+    let before_checksum = descriptor_bytes.get(..30)?;
+    let mut crc = crc16(u16::MAX, uuid);
+    crc = crc16(crc, &group.to_le_bytes());
+    crc = crc16(crc, before_checksum);
+    Some(crc)
+}
+
 unittest::path_mod_test!(tests, "../../ut-tests/disk/checksum/tests.rs");

@@ -87,6 +87,53 @@ impl FutexTable {
         &self.buckets[id.0]
     }
 
+    /// Gated PI stall diagnostic: dump every PI lock's owner + queued waiters.
+    pub(crate) fn dump_pi(&self) {
+        for bucket in &self.buckets {
+            let state = bucket.state.lock();
+            for (idx, pi) in &state.pi {
+                pi.debug_dump(idx);
+            }
+        }
+    }
+
+    /// Gated regular-futex stall diagnostic (`xkernel.futextrace=1`): dump every
+    /// queued (non-PI) waiter's TID + user address so a silent system_server main
+    /// thread blocked on a Java monitor can be correlated with the monitor's
+    /// owner/waker. Read-only; takes each bucket lock briefly.
+    pub(crate) fn dump_waiters(&self) {
+        for bucket in &self.buckets {
+            let state = bucket.state.lock();
+            for waiter in &state.waiters {
+                if waiter.is_queued() {
+                    log::warn!(
+                        "[futextrace] WAIT tid={} uaddr={:#x} mask={:#x}",
+                        waiter.diag_tid,
+                        waiter.diag_uaddr,
+                        waiter.match_mask,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Gated regular-futex stall diagnostic (`xkernel.futextrace=1`): collect
+    /// every queued (non-PI) waiter's (TID, uaddr, expected) so the caller can
+    /// read the live user word through the waiter's own address space and spot a
+    /// lost wake (word already changed while the waiter still sleeps).
+    pub(crate) fn queued_waiter_diag(&self) -> alloc::vec::Vec<(u64, usize, u32)> {
+        let mut out = alloc::vec::Vec::new();
+        for bucket in &self.buckets {
+            let state = bucket.state.lock();
+            for waiter in &state.waiters {
+                if waiter.is_queued() {
+                    out.push((waiter.diag_tid, waiter.diag_uaddr, waiter.diag_expected));
+                }
+            }
+        }
+        out
+    }
+
     /// Blocks while `uaddr` still equals `expected`.
     ///
     /// Returns `false` when the value mismatched before enqueueing and `true`
@@ -563,12 +610,22 @@ impl Future for FutexWaitFuture {
             Err(err) => return Poll::Ready(Err(KError::from(err))),
         }
 
-        let waiter = Arc::new(FutexWaiter::new(
+        let mut waiter = Arc::new(FutexWaiter::new(
             self.key,
             self.bucket,
             self.match_mask,
             cx.waker().clone(),
         ));
+        if let Some(w) = Arc::get_mut(&mut waiter) {
+            w.set_diag(
+                ktask::current()
+                    .task_number()
+                    .map_or(0, |h| h.root_nr() as u64),
+                self.uaddr,
+                self.expected,
+            );
+        }
+        let waiter = waiter;
         {
             let mut bucket = self.table.bucket(self.bucket).state.lock();
             if let Err(error) = bucket.require_non_pi(self.key) {
@@ -670,6 +727,23 @@ impl GlobalFutexTable {
         timeout: Option<TimeSpan>,
     ) -> KResult<bool> {
         FUTEX_TABLE.wait(key, uaddr, expected, match_mask, timeout)
+    }
+
+    /// Gated PI stall diagnostic: dump every PI lock's owner TID + waiter TIDs.
+    /// No-op overhead beyond the bucket scan; called only by the gated tracer.
+    pub fn dump_pi(self) {
+        FUTEX_TABLE.dump_pi();
+    }
+
+    /// Gated regular-futex stall diagnostic: dump queued waiters' TID + uaddr.
+    pub fn dump_waiters(self) {
+        FUTEX_TABLE.dump_waiters();
+    }
+
+    /// Gated regular-futex stall diagnostic: collect queued waiters'
+    /// (TID, uaddr, expected) for live-word comparison by the caller.
+    pub fn queued_waiter_diag(self) -> alloc::vec::Vec<(u64, usize, u32)> {
+        FUTEX_TABLE.queued_waiter_diag()
     }
 
     /// Wakes at most `count` waiters matching `key` and `mask`.

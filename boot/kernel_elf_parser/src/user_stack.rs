@@ -105,23 +105,27 @@ pub fn app_stack_region_with_auxv(
     let random_bytes_pos = push(random_bytes)?;
     push(b"\0")?;
     let execfn_pos = push(execfn.as_bytes())?;
-    // Push arguments and environment variables
-    let envs_slice: Result<Vec<_>, _> = envs
-        .iter()
-        .map(|env| {
-            push(b"\0")?;
-            push(env.as_bytes())
-        })
-        .collect();
-    let envs_slice = envs_slice?;
-    let argv_slice: Result<Vec<_>, _> = args
-        .iter()
-        .map(|arg| {
-            push(b"\0")?;
-            push(arg.as_bytes())
-        })
-        .collect();
-    let argv_slice = argv_slice?;
+    // Push arguments and environment variables. `push` prepends (the stack is
+    // built downward from `sp`), so iterating in reverse lays the strings out
+    // in increasing address order: argv[0] lowest, argv[argc-1] highest, then
+    // the environment above. Userspace depends on that order: app_process64
+    // `computeArgBlockSize` derives the argv block size as
+    // `end(argv[argc-1]) - argv[0]`, and a reversed layout underflows that
+    // subtraction to a huge `size_t`, crashing the non-temporal memset in
+    // `AndroidRuntime::setArgv0`. The collected pointer arrays are reversed
+    // back so argv[i]/envp[i] still reference their own string.
+    let mut envs_slice: Vec<usize> = Vec::with_capacity(envs.len());
+    for env in envs.iter().rev() {
+        push(b"\0")?;
+        envs_slice.push(push(env.as_bytes())?);
+    }
+    envs_slice.reverse();
+    let mut argv_slice: Vec<usize> = Vec::with_capacity(args.len());
+    for arg in args.iter().rev() {
+        push(b"\0")?;
+        argv_slice.push(push(arg.as_bytes())?);
+    }
+    argv_slice.reverse();
     let padding_null = "\0".repeat(8);
     let sp = push(padding_null.as_bytes())?;
 

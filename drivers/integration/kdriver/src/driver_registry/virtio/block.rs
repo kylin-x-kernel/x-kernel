@@ -4,8 +4,7 @@
 
 //! Task-owned virtio block activation, publication and drained removal.
 
-use alloc::sync::Arc;
-#[cfg(unittest)]
+use alloc::{string::ToString, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use block::{Gendisk, GendiskRef, completion::BlockCompletionOperations};
@@ -126,7 +125,21 @@ fn activate_device<H: VirtIoHal + 'static, T: Transport + 'static>(
     provider: &'static dyn IrqOp,
 ) -> DriverResult<BlockActivation> {
     let completion: Arc<dyn BlockCompletionOperations> = device.clone();
+    if khal::firmware::cmdline()
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .any(|arg| arg == "xkernel.g42blk=1")
+    {
+        virtio::enable_blk_diag();
+        virtio::register_blk_diag(device.clone());
+        start_blk_diag_dumper();
+    }
     let reclaimer = BlockIoReclaimer::new(Arc::downgrade(&completion));
+    // G42 always-on safety net: a periodic poll thread retires orphaned used
+    // entries whose completion IRQ was lost, even when every waiter is blocked
+    // on the stalled bio and no new I/O is submitted to trigger the inline net.
+    virtio::register_block_poll(device.clone());
+    start_block_poll_thread();
     let close_device: Arc<dyn BlockActivationOps> = device.clone();
     let mut activation = BlockActivation {
         device: close_device,
@@ -160,6 +173,51 @@ fn activate_device<H: VirtIoHal + 'static, T: Transport + 'static>(
     device.enable_interrupts();
     kclass::publish_block(ctx, disk)?;
     Ok(activation)
+}
+
+/// Starts a single gated kernel thread that periodically dumps every registered
+/// block device's queue state (G42 stall diagnostic). Unlike the submission-time
+/// `BLKDIAG`, this samples a frozen queue after submissions stop.
+#[cfg_attr(all(not(unittest), not(feature = "virtio-blk")), expect(dead_code))]
+fn start_blk_diag_dumper() {
+    static DUMPER_STARTED: AtomicBool = AtomicBool::new(false);
+    if DUMPER_STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    ktask::spawn_with_name(
+        || {
+            let period = ktime_types::TimeSpan::from_nanos(5_000_000_000);
+            loop {
+                ktask::sleep(period);
+                virtio::dump_blk_diag();
+            }
+        },
+        "blkdiag".to_string(),
+    );
+}
+
+/// Starts the single always-on kernel thread that periodically reclaims orphaned
+/// block completions (G42 safety net). A lost device→driver completion IRQ leaves
+/// a used entry unclaimed; with every waiter blocked on that bio no new submission
+/// fires the inline net, so this thread guarantees forward progress. The 2 ms
+/// period bounds the stall latency; `poll_completions` is idle-guarded so a healthy
+/// queue incurs no spurious kick. Started once, on the first block activation.
+#[cfg_attr(all(not(unittest), not(feature = "virtio-blk")), expect(dead_code))]
+fn start_block_poll_thread() {
+    static POLL_STARTED: AtomicBool = AtomicBool::new(false);
+    if POLL_STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    ktask::spawn_with_name(
+        || {
+            let period = ktime_types::TimeSpan::from_millis(2);
+            loop {
+                ktask::sleep(period);
+                virtio::poll_all_completions();
+            }
+        },
+        "blkpoll".to_string(),
+    );
 }
 
 unittest::path_mod_test!(

@@ -301,7 +301,7 @@ impl PtyPair {
     }
 
     fn release_open(&self, kind: PtyEndpointKind) {
-        let (resources, removed, closed_input) = {
+        let (resources, removed, closed_input, slave_eof) = {
             let mut state = self.state.lock();
             let closed_input = if kind == PtyEndpointKind::Master {
                 state
@@ -315,8 +315,24 @@ impl PtyPair {
                 PtyEndpointKind::Master => state.has_master = false,
                 PtyEndpointKind::Slave => state.slave_opens -= 1,
             }
+            // Linux pty: when the last slave reference closes while the master
+            // stays open, the master observes end-of-file (POLLIN|POLLHUP) and
+            // its writes fail with EIO. Close both slave-side ingresses so the
+            // master's reader sees EOF and its writer reports HUP, waking any
+            // master poll waiter (e.g. init's logwrapper ppoll on /dev/ptmx).
+            let slave_eof =
+                if kind == PtyEndpointKind::Slave && state.slave_opens == 0 && state.has_master {
+                    state.resources.as_ref().map(|resources| {
+                        (
+                            resources.slave.ingress.clone(),
+                            resources.master.ingress.clone(),
+                        )
+                    })
+                } else {
+                    None
+                };
             if state.has_master || state.slave_opens != 0 {
-                (None, None, closed_input)
+                (None, None, closed_input, slave_eof)
             } else {
                 let removed = if state.is_published {
                     let mut registry = PTYS.lock();
@@ -328,11 +344,15 @@ impl PtyPair {
                     None
                 };
                 state.is_published = false;
-                (state.resources.take(), removed, closed_input)
+                (state.resources.take(), removed, closed_input, slave_eof)
             }
         };
         if let Some(input) = closed_input {
             input.close();
+        }
+        if let Some((slave_reader, master_reader)) = slave_eof {
+            slave_reader.close();
+            master_reader.close();
         }
         if let Some(resources) = resources {
             resources.input_work.close();

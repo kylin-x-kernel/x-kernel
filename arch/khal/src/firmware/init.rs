@@ -67,4 +67,12 @@ pub(super) fn init(boot_info: &BootInfo) {
         0
     };
     state::init_cmdline(cmdline_buf, cmdline_len);
+    if boot_info.has_ramdisk() {
+        bootln!(
+            "firmware: boot ramdisk={:#x}..{:#x}",
+            boot_info.ramdisk_addr,
+            boot_info.ramdisk_addr + boot_info.ramdisk_size
+        );
+        state::init_ramdisk(boot_info.ramdisk_addr, boot_info.ramdisk_size);
+    }
 }

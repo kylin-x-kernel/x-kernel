@@ -86,18 +86,29 @@ pub(super) fn exec_owned(
         LookupIntent::Exec,
         LookupFlags::follow(),
         &cred,
-    )?;
+    );
     drop(fs);
-    exec_resolved(
+    let loc = match loc {
+        Ok(loc) => loc,
+        Err(e) => {
+            crate::nftrace_exec_fail(&path, &e);
+            return Err(e);
+        }
+    };
+    let result = exec_resolved(
         uctx,
         loc,
-        path,
+        path.clone(),
         args,
         envs,
         cred,
         #[cfg(unittest)]
         probe,
-    )
+    );
+    if let Err(e) = &result {
+        crate::nftrace_exec_fail(&path, e);
+    }
+    result
 }
 
 /// `execveat(2)`: execute a program selected by `dirfd`/`pathname`.
@@ -417,6 +428,16 @@ fn exec_request(
     // Pin the backing executable for `/proc/<pid>/exe` before `prepared` is
     // consumed by installation.
     let exe_file = prepared.executable_file();
+    // SELinux domain transition: the executable's `security.selinux` label (or
+    // unlabeled when absent) drives the new process context. The personality
+    // hook is a no-op when the SELinux feature is off, so non-Android execs
+    // only pay the unchecked xattr read.
+    let exec_label = kvfs::security_selinux_xattr(exe_file.path());
+    kprocess::selinux_hooks::exec_transition_from_xattr(
+        process.pid(),
+        thread.tid(),
+        exec_label.as_deref(),
+    );
     let exec_update = kprocess::ProcessExecUpdate::new(absolute_path.clone(), Arc::new(args))
         .with_exe_file(exe_file)
         .with_auxv(prepared.auxv_bytes().to_vec());

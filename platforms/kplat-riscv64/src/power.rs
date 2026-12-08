@@ -50,6 +50,13 @@ impl PlatformPowerIf {
         karch::stop_cpu()
     }
 
+    fn reset() -> ! {
+        info!("Restarting system...");
+        sbi_rt::system_reset(sbi_rt::ColdReboot, sbi_rt::NoReason);
+        warn!("SBI cold reboot returned; halting the current CPU");
+        karch::stop_cpu()
+    }
+
     fn halt() -> ! {
         info!("Halting system...");
         // SBI has no platform-wide halt agent: mask local interrupts and

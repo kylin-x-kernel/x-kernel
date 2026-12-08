@@ -23,7 +23,12 @@ impl MappingPages {
             #[cfg(unittest)]
             crate::pagecache_unittest::observe_allocation(self);
             let folio = match Folio::new_zeroed(index) {
-                Ok(folio) => Arc::new(folio),
+                Ok(folio) => {
+                    let arc = Arc::new(folio);
+                    // SAFETY: freshly created folio, sole Arc, not yet shared.
+                    unsafe { Folio::arm_self(&arc) };
+                    arc
+                }
                 Err(error) => {
                     // A competing publication wins even when our speculative
                     // physical allocation failed.
@@ -64,13 +69,26 @@ impl MappingPages {
         index: PageIndex,
         mut read: impl FnMut(FolioRead) -> KResult<()>,
         f: impl FnOnce(&Arc<Folio>, &mut FolioGuard<'_>) -> KResult<R>,
+        nonblocking: bool,
     ) -> KResult<R> {
         // After waiting for the folio, recheck the invalidation marker because
         // truncate may have detached it before the lock was acquired.
         let mut folio = self.get_or_create_folio(index)?;
         loop {
             let Some(mut locked) = folio.try_lock() else {
-                drop(folio.lock_killable()?);
+                // A demand-fault caller holds the address-space (MmSpace) mutex
+                // across this callback. Blocking on the folio lock here would
+                // invert the folio-lock -> address-space-mutex order that a
+                // folio holder takes when it waits for that mutex (ABBA). Signal
+                // WouldBlock so the fault returns Linux VM_FAULT_RETRY, releases
+                // the mutex, and waits for the folio outside it.
+                if nonblocking {
+                    return Err(KError::WouldBlock);
+                }
+                {
+                    let _read_wait = crate::folio::ReadWaitGuard::new(&folio);
+                    drop(folio.lock_killable()?);
+                }
                 folio = self.get_or_create_folio(index)?;
                 continue;
             };
@@ -85,6 +103,15 @@ impl MappingPages {
             }
 
             if !locked.is_uptodate() {
+                if nonblocking {
+                    // Submit the read-in and retry outside the mutex. Ownership
+                    // transfers to the completion token, which keeps the folio
+                    // locked until the asynchronous I/O finishes; the blocking
+                    // wait runs in `wait_for_read_in` after the fault retry has
+                    // released the address-space mutex, never under it.
+                    read(locked.into_read(&folio))?;
+                    return Err(KError::WouldBlock);
+                }
                 locked = read_locked_folio(&folio, locked, &mut read)?;
                 if locked.is_invalidated() {
                     drop(locked);
@@ -92,6 +119,7 @@ impl MappingPages {
                     continue;
                 }
             }
+            folio.mark_referenced();
             let was_dirty = locked.is_dirty();
             let result = f(&folio, &mut locked);
             if was_dirty != locked.is_dirty() {
@@ -116,9 +144,34 @@ impl MappingPages {
         index: PageIndex,
         read: impl FnMut(FolioRead) -> KResult<()>,
     ) -> KResult<PinnedFolio> {
-        self.with_initialized_folio(index, read, |folio, _locked| {
-            Ok(PinnedFolio::new(folio.clone()))
-        })
+        self.with_initialized_folio(
+            index,
+            read,
+            |folio, _locked| Ok(PinnedFolio::new(folio.clone())),
+            false,
+        )
+    }
+
+    /// Non-blocking [`Self::pin_folio_or_create`] for demand-fault callers
+    /// holding the address-space (MmSpace) mutex.
+    ///
+    /// Returns [`KError::WouldBlock`] when the folio is busy or needs read-in
+    /// (submitted asynchronously) so the fault returns Linux `VM_FAULT_RETRY`,
+    /// releases the mutex, and waits through `wait_for_read_in` outside it.
+    /// This breaks the folio-lock ↔ address-space-mutex ABBA on the private
+    /// read-only file pin path (mmap APK/libcrypto code pages), mirroring the
+    /// shared fault path.
+    pub fn pin_folio_or_create_nonblocking(
+        &self,
+        index: PageIndex,
+        read: impl FnMut(FolioRead) -> KResult<()>,
+    ) -> KResult<PinnedFolio> {
+        self.with_initialized_folio(
+            index,
+            read,
+            |folio, _locked| Ok(PinnedFolio::new(folio.clone())),
+            true,
+        )
     }
 
     /// Collects up to `count` contiguous resident folios starting at `start`.
@@ -181,10 +234,12 @@ impl MappingPages {
             };
             let Some(mut locked) = folio.try_lock() else {
                 drop(state);
+                let _read_wait = crate::folio::ReadWaitGuard::new(&folio);
                 drop(folio.lock_killable()?);
                 continue;
             };
             drop(state);
+            folio.mark_referenced();
             let was_dirty = locked.is_dirty();
             let result = f(locked.is_uptodate().then_some(&mut locked));
             let needs_dirty_reconciliation = was_dirty != locked.is_dirty();
@@ -224,10 +279,12 @@ impl MappingPages {
         let Some(folio) = batch.folio_at(slot) else {
             return Ok(None);
         };
+        let _read_wait = crate::folio::ReadWaitGuard::new(folio);
         let mut locked = folio.lock_killable()?;
         if locked.is_invalidated() || !locked.is_uptodate() {
             return Ok(None);
         }
+        folio.mark_referenced();
         let was_dirty = locked.is_dirty();
         let result = write(&mut locked);
         if was_dirty != locked.is_dirty() {
@@ -316,6 +373,7 @@ impl MappingPages {
             };
             let Some(mut locked) = folio.try_lock() else {
                 drop(state);
+                let _read_wait = crate::folio::ReadWaitGuard::new(&folio);
                 drop(folio.lock_killable()?);
                 continue;
             };
@@ -326,6 +384,7 @@ impl MappingPages {
                     continue;
                 }
             }
+            folio.mark_referenced();
             let was_dirty = locked.is_dirty();
             let result = f(Some(&mut locked));
             if was_dirty != locked.is_dirty() {
@@ -354,7 +413,26 @@ impl MappingPages {
         read: impl FnMut(FolioRead) -> KResult<()>,
         f: impl FnOnce(&mut FolioGuard<'_>) -> KResult<R>,
     ) -> KResult<R> {
-        self.with_initialized_folio(index, read, |_folio, locked| f(locked))
+        self.with_initialized_folio(index, read, |_folio, locked| f(locked), false)
+    }
+
+    /// Non-blocking variant of [`Self::with_folio_or_create`] for demand-fault
+    /// callers that hold the address-space (MmSpace) mutex.
+    ///
+    /// Returns [`KError::WouldBlock`] instead of blocking when the folio is
+    /// locked by another task or needs read-in: the read-in is submitted
+    /// asynchronously and the folio stays locked until completion. The fault
+    /// path translates this to Linux `VM_FAULT_RETRY`, releases the mutex, and
+    /// completes the wait through `wait_for_read_in` outside it, breaking the
+    /// folio-lock ↔ address-space-mutex ABBA. Blocking callers (syscalls, the
+    /// retry admission wait) must use [`Self::with_folio_or_create`] instead.
+    pub fn with_folio_or_create_nonblocking<R>(
+        &self,
+        index: PageIndex,
+        read: impl FnMut(FolioRead) -> KResult<()>,
+        f: impl FnOnce(&mut FolioGuard<'_>) -> KResult<R>,
+    ) -> KResult<R> {
+        self.with_initialized_folio(index, read, |_folio, locked| f(locked), true)
     }
 
     /// Publishes a fully initialized folio if its index is still absent.
@@ -384,7 +462,10 @@ impl MappingPages {
             state.dirty_marks.insert(index);
         }
         drop(locked);
-        state.entries.insert(index, Arc::new(folio));
+        let arc = Arc::new(folio);
+        // SAFETY: freshly created folio, sole Arc, not yet shared.
+        unsafe { Folio::arm_self(&arc) };
+        state.entries.insert(index, arc);
         Ok(())
     }
 }
@@ -400,7 +481,13 @@ fn read_locked_folio<'a>(
     // outlive this call; a signal only cancels this reader's wait, not the I/O.
     let wait = ktask::completion::CompletionWait::prepare()?;
     read(locked.into_read(folio))?;
-    let locked = folio.lock_killable_with(&wait)?;
+    // G59: track the folio across the completion wait so the watchdog can
+    // release an abandoned lock even if the `into_read` registration was already
+    // forgotten by a completed-but-relocked identity (nested-bio ABBA).
+    let locked = {
+        let _read_wait = crate::folio::ReadWaitGuard::new(folio);
+        folio.lock_killable_with(&wait)?
+    };
     if !locked.is_uptodate() {
         return Err(KError::Io);
     }

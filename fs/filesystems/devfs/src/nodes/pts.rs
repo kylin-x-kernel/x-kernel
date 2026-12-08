@@ -15,9 +15,9 @@ use kalloc_types::KBox;
 use kerrno::{KError, KResult};
 use ktty::tty::{self, PtyPair};
 use kvfs::{
-    Dentry, DeviceFileOps, FileOperations, InodeOperations, Metadata, MetadataUpdate, NodeFlags,
-    NodePermission, NodeType, SimpleDirLookup, SimpleDirOps, SimpleFs, SimpleFsNode,
-    VfsFileBuilder, VfsInode, VfsResult,
+    Dentry, DeviceFileOps, FileOperations, Filename, InodeOperations, LookupFlags, LookupIntent,
+    Metadata, MetadataUpdate, NodeFlags, NodePermission, NodeType, SimpleDirLookup, SimpleDirOps,
+    SimpleFs, SimpleFsNode, VfsFileBuilder, VfsInode, VfsResult,
 };
 
 use crate::DeviceFile;
@@ -90,6 +90,30 @@ pub struct Ptmx(pub Arc<SimpleFs>);
 
 impl DeviceFileOps for Ptmx {
     fn open(&self, inode: &VfsInode, file: &mut VfsFileBuilder) -> VfsResult<()> {
+        // Linux `ptmx_open()` → `devpts_acquire()` selects the devpts instance
+        // from the ptmx file's path. The conventional `/dev/ptmx` symlink to
+        // `pts/ptmx` gives that choice for free, but Android's ueventd recreates
+        // `/dev/ptmx` as a bare (5:2) character node on the tmpfs it mounts over
+        // `/dev`, so the open lands here with no path into devpts. Resolve the
+        // opener's `/dev/pts/ptmx` and, when it belongs to a devpts mount,
+        // forward the open to that instance so the slave is published where
+        // `/dev/pts/<n>` is actually visible. Without this the pair would be
+        // published in this shadowed devfs fallback and `/dev/pts/0` would be
+        // ENOENT (Android linkerconfig/openpty failure).
+        if kprocess::try_current_user_process().is_some() {
+            let cred = kprocess::current_cred();
+            let context = kprocess::current_fs_context().lock().snapshot();
+            if let Ok(path) = Filename::new("/dev/pts/ptmx").lookup_at(
+                context.root(),
+                context.pwd(),
+                LookupIntent::Stat,
+                LookupFlags::follow(),
+                &cred,
+            ) && path.mount().filesystem_name() == "devpts"
+            {
+                return path.inode().open_file(file);
+            }
+        }
         tty::open_ptmx(&self.0, inode, file, |pair| {
             Ok(SlaveNode::inode(self.0.clone(), pair))
         })

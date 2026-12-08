@@ -82,7 +82,12 @@ impl MappingPagesState {
 /// invalidation serialization; this container does not own that state.
 /// Operations and final destruction require sleepable task context.
 pub struct MappingPages {
-    pub(super) state: Mutex<MappingPagesState>,
+    /// Shared so the reclaim registry can hold a `Weak` to the same index.
+    ///
+    /// The mapping owns one strong reference; every `self.state.lock()` user
+    /// derefs through the `Arc` unchanged. Reclaim upgrades the `Weak` only
+    /// while the mapping is alive, so it can never resurrect a dropped index.
+    pub(super) state: Arc<Mutex<MappingPagesState>>,
     #[cfg(unittest)]
     pub(super) allocation_gate: Mutex<Option<Arc<crate::pagecache_unittest::AllocationGate>>>,
 }
@@ -96,6 +101,21 @@ impl MappingPages {
     /// Creates an empty mapping with its filesystem's residency lifecycle.
     /// The provider is fixed before any entry can become visible.
     pub fn with_residency(residency: Option<Arc<dyn CacheResidency>>) -> Self {
+        let state = Arc::new(Mutex::with_config(
+            MappingPagesState {
+                entries: BTreeMap::new(),
+                residency,
+                dirty_marks: BTreeSet::new(),
+                writeback_marks: BTreeSet::new(),
+                towrite_marks: BTreeSet::new(),
+            },
+            SpinConfig {
+                max_spins: 10,
+                spin_before_yield: 10,
+            },
+        ));
+        crate::reclaim::register_mapping(&state);
+        crate::diag::mapping_alloc();
         Self {
             #[cfg(unittest)]
             allocation_gate: Mutex::new(None),
@@ -103,25 +123,22 @@ impl MappingPages {
             // after a few pauses makes unrelated readers pay scheduler latency
             // for these short holds. Bound the pauses, then park as usual for
             // longer mutations or a descheduled owner.
-            state: Mutex::with_config(
-                MappingPagesState {
-                    entries: BTreeMap::new(),
-                    residency,
-                    dirty_marks: BTreeSet::new(),
-                    writeback_marks: BTreeSet::new(),
-                    towrite_marks: BTreeSet::new(),
-                },
-                SpinConfig {
-                    max_spins: 10,
-                    spin_before_yield: 10,
-                },
-            ),
+            state,
         }
     }
 
     /// Returns `address_space::nrpages`.
     pub fn nrpages(&self) -> u64 {
         self.state.lock().entries.len() as u64
+    }
+
+    /// Returns the number of dirty-tagged resident folios.
+    ///
+    /// Read-only pressure query for cache shrinkers: a shrinker must not evict
+    /// an inode whose final teardown would discard dirty data, so it consults
+    /// this derived `PAGECACHE_TAG_DIRTY` count before reclaiming.
+    pub fn nr_dirty(&self) -> u64 {
+        self.state.lock().dirty_marks.len() as u64
     }
 
     /// Republishes one locked folio's dirty bit into the writeback index.

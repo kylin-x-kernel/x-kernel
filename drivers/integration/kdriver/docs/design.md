@@ -105,6 +105,16 @@ recoverable registration error. Only terminal waiting remains; virtio refills
 its own pending queue. Explicit device-close drain prepares its waiter before
 teardown. Concrete drivers depend only on the portable contract.
 
+`HostBlockWaiter::wait_completion` bills the submit→completion wait as a PSI I/O
+stall (`ktask::stall_guard(Io)`). This is the single host-side chokepoint every
+synchronous bio passes through (`BlockDevice::submit_bio_wait` → `BioWait::wait`
+→ `wait_completion`), so it covers raw block I/O outside the page cache and
+`SeekableDisk`, including virtio-blk. The guard lives here in the X-Kernel host
+adapter rather than in the OS-neutral `block` contract crate, which must not
+depend on `ktask` (driver-subsystem boundary). It is inert when PSI is disabled
+and idempotent with any outer Io mark, so the stall population is not
+double-counted.
+
 Each `prepare_block_wait` allocates two metadata heap objects: the boxed waiter
 and HostSignals Arc. An already completed bio skips both. Main's BioWait still
 prepares these objects lazily after submission under the infallible OOM policy;
@@ -158,10 +168,29 @@ outside that guarantee.
 | `EnumerationContext` | Descriptor buffer: records descriptors produced during discovery, then runs the unified probe |
 | `DriverRegistrar` | Driver registration facade: registers `DeviceDriver` impls into the `kdevice` driver core |
 | `PlatformBackend` | Unified platform bus: firmware-described (device-tree / ACPI) plus compile-time-known static devices |
-| `PciBackend` | PCI bus: ECAM/MmioCam enumeration, BAR allocation, host-bridge / PCI-to-PCI-bridge adoption |
+| `PciBackend` | PCI bus: ECAM/MmioCam **or port-I/O (i440fx/ranchu)** enumeration, BAR allocation, host-bridge / PCI-to-PCI-bridge adoption |
 | `driver-os-api-xkernel` | x-kernel resource provider implementation; bridges `memspace` (iomap), `kirq` (irq), `kdma` (dma) |
 | VirtIO driver family | Each VirtIO device type yields two `DeviceDriver` descriptors (PCI/MMIO) sharing one activation path |
 | Platform driver family | ramdisk, AHCI, bcm2835-sdhci, sdmmc, fxmac, and other platform device drivers |
+
+### PCI configuration-access selection
+
+`PciBackend::enumerate` selects the CAM at runtime. When firmware describes a
+memory-mapped host (ACPI MCFG / DT `pci-host-*-generic`), or a static ECAM window
+is configured (q35), it uses `PciBus::<MmioCam>::new`. When there is no such host
+but a port-I/O host bridge responds at `0xCF8`/`0xCFC` (`pci::pci_uses_portio()`,
+the Android emulator `ranchu`/i440fx case), it uses `PciBus::<PortIoCam>::new_portio`.
+Both paths share one generic enumeration body (`enumerate_bus<B: PciBusAccess>`);
+`PciBusAccess` is a local CAM-agnostic accessor trait so the `pci` crate's
+concrete-only `parts_mut`/`source`/`config_base`/`bus_end` methods need no change.
+The virtio PCI activation path (`activate_pci.rs`) makes the same selection so
+endpoint probe uses the matching CAM.
+
+Legacy INTx routing (`bus/intx.rs`) prefers the ACPI `_PRT`. For a static/port-I/O
+origin with no ACPI/DT interrupt-map, it falls back to the BIOS-programmed
+Interrupt Line register (`0x3C`) mapped as an active-low level GSI — the i440fx
+SeaBIOS routing. Without this, INTx-only virtio endpoints (e.g. legacy
+virtio-blk) fail probe with "no interrupt".
 
 `DriverRegistrar` delegates to `kdevice::register_driver_object`, which
 immediately scans the descriptors that still await a binding — both `Pending`

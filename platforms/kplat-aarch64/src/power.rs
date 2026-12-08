@@ -37,6 +37,10 @@ impl PlatformPowerIf {
         crate::peripherals::psci::system_power_off()
     }
 
+    fn reset() -> ! {
+        crate::peripherals::psci::system_reset()
+    }
+
     fn halt() -> ! {
         info!("Halting system...");
         // Halt is not a firmware power state on this platform: mask local

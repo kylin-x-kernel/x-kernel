@@ -1,0 +1,14 @@
+menu "cgroup v1 filesystem"
+
+config KFEAT_FS_CGROUP_V1
+    bool "cgroup v1 filesystem (Android bring-up)"
+    depends on KFEAT_FS
+    default n
+    help
+      Enable the cgroup v1 mount ABI (crate `cgroupfs`, `mount -t cgroup`).
+      Android 12's libprocessgroup mounts v1 controllers (cpuset, cpuacct,
+      blkio, freezer, schedtune); without this type init aborts with ENODEV.
+      Bring-up: private per-mount directory tree with tasks/cgroup.procs and
+      no-op controller files; real accounting stays in cgroup v2.
+
+endmenu

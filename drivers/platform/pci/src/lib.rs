@@ -28,6 +28,12 @@ pub use virtio_drivers::transport::pci::bus::{
 
 pub mod msix;
 
+/// Legacy x86 port-I/O PCI configuration access (i440fx / emulator `ranchu`).
+#[cfg(target_arch = "x86_64")]
+pub mod portio;
+#[cfg(target_arch = "x86_64")]
+pub use portio::PortIoCam;
+
 static PCI_CONFIG_BASE_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 static PCI_BUS_END_OVERRIDE: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -130,15 +136,15 @@ pub fn iomap_mmio(
     NonNull::new(vaddr.as_mut_ptr()).ok_or(PciInitError::MappingFailed)
 }
 
-pub struct PciBus {
-    root: PciRoot<MmioCam<'static>>,
+pub struct PciBus<C: ConfigurationAccess = MmioCam<'static>> {
+    root: PciRoot<C>,
     config: PciConfigAccess,
     config_base: u64,
     bus_end: u8,
     source: PciConfigSource,
 }
 
-impl PciBus {
+impl PciBus<MmioCam<'static>> {
     /// Brings up the PCI bus over the resolved configuration window.
     ///
     /// # Errors
@@ -227,6 +233,65 @@ impl PciBus {
     pub fn parts_mut(&mut self) -> (&mut PciRoot<MmioCam<'static>>, &mut PciConfigAccess) {
         (&mut self.root, &mut self.config)
     }
+}
+
+/// Port-I/O PCI bus for i440fx-style machines (no memory-mapped config window).
+#[cfg(target_arch = "x86_64")]
+impl PciBus<PortIoCam> {
+    /// Brings up the PCI bus over the legacy `0xCF8`/`0xCFC` port-I/O CAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PciInitError::InvalidRange`] when no port-I/O host bridge
+    /// responds at the legacy configuration ports.
+    pub fn new_portio() -> Result<Self, PciInitError> {
+        if !PortIoCam::probe_present() {
+            log::info!("PCI: no port-I/O host bridge detected; skipping port-I/O PCI");
+            return Err(PciInitError::InvalidRange);
+        }
+        let bus_end = kbuild_config::PCI_BUS_END as u8;
+        let root = PciRoot::new(PortIoCam::new());
+        let config = PciConfigAccess::new_portio(bus_end);
+        log::info!("PCI bus using port-I/O CAM (0xCF8/0xCFC): bus_end={bus_end:#x}");
+        Ok(Self {
+            root,
+            config,
+            config_base: 0,
+            bus_end,
+            source: PciConfigSource::Static,
+        })
+    }
+
+    /// Returns the configuration base (0 for port-I/O; no memory window).
+    pub fn config_base(&self) -> u64 {
+        self.config_base
+    }
+
+    /// Returns the last bus number.
+    pub fn bus_end(&self) -> u8 {
+        self.bus_end
+    }
+
+    /// Returns the configuration source.
+    pub fn source(&self) -> PciConfigSource {
+        self.source
+    }
+
+    /// Returns mutable access to the port-I/O root and configuration accessor.
+    pub fn parts_mut(&mut self) -> (&mut PciRoot<PortIoCam>, &mut PciConfigAccess) {
+        (&mut self.root, &mut self.config)
+    }
+}
+
+/// Returns whether this machine should use the legacy port-I/O PCI CAM.
+///
+/// True on x86_64 when firmware describes no memory-mapped PCI host (no DT
+/// `pci-host-*-generic`, no ACPI MCFG) but a port-I/O host bridge responds at
+/// the legacy configuration ports — the Android emulator `ranchu` (i440fx)
+/// case. Callers that already hold a firmware host should prefer it.
+#[cfg(target_arch = "x86_64")]
+pub fn pci_uses_portio() -> bool {
+    fw::pci_host().is_none() && PortIoCam::probe_present()
 }
 
 pub fn pci_bar_allocation_range() -> Option<(u64, u64, PciConfigSource)> {
@@ -318,6 +383,10 @@ pub struct PciConfigAccess {
     mmio_base: usize,
     cam: Cam,
     window_size: usize,
+    /// When true, accesses go through the legacy x86 port-I/O CAM instead of
+    /// the memory-mapped window (`mmio_base` is then unused).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    port_io: bool,
 }
 
 impl PciConfigAccess {
@@ -353,7 +422,44 @@ impl PciConfigAccess {
             mmio_base: mmio_base as usize,
             cam,
             window_size,
+            port_io: false,
         }
+    }
+
+    /// Creates a port-I/O configuration accessor for i440fx-style machines.
+    ///
+    /// Configuration reads/writes go through the legacy `0xCF8`/`0xCFC` ports
+    /// rather than a memory-mapped window. `bus_end` bounds the BDF space the
+    /// checked accessors accept. Only x86_64 builds provide this mechanism.
+    #[cfg(target_arch = "x86_64")]
+    pub fn new_portio(bus_end: u8) -> Self {
+        // BAR allocation still targets the PCI memory hole; only configuration
+        // accesses use the ports. Reuse the firmware/static BAR window base so
+        // `bar_allocation` hands out addresses inside the decoded PCI hole.
+        let hole_base = pci_bar_allocation_range()
+            .map(|(start, ..)| start)
+            .unwrap_or(0xE000_0000);
+        Self {
+            mmio_base: hole_base as usize,
+            cam: Cam::MmioCam,
+            window_size: pci_ecam_size(bus_end, Cam::MmioCam),
+            port_io: true,
+        }
+    }
+
+    /// Reads a configuration dword through the port-I/O CAM.
+    #[cfg(target_arch = "x86_64")]
+    fn portio_read_word(&self, device_function: DeviceFunction, register_offset: u8) -> u32 {
+        use virtio_drivers::transport::pci::bus::ConfigurationAccess as _;
+        PortIoCam.read_word(device_function, register_offset)
+    }
+
+    /// Writes a configuration dword through the port-I/O CAM.
+    #[cfg(target_arch = "x86_64")]
+    fn portio_write_word(&self, device_function: DeviceFunction, register_offset: u8, data: u32) {
+        use virtio_drivers::transport::pci::bus::ConfigurationAccess as _;
+        let mut cam = PortIoCam;
+        cam.write_word(device_function, register_offset, data);
     }
 
     /// Returns the number of bytes in one function's configuration space.
@@ -402,6 +508,17 @@ impl PciConfigAccess {
         width: usize,
     ) -> Result<u32, PciConfigError> {
         let address = self.checked_word_offset(device_function, register_offset, width)?;
+        #[cfg(target_arch = "x86_64")]
+        if self.port_io {
+            let word = self.portio_read_word(device_function, (register_offset & 0xFC) as u8);
+            let shift = (register_offset as usize & 0x3) * 8;
+            return Ok(match width {
+                1 => (word >> shift) & 0xff,
+                2 => (word >> shift) & 0xffff,
+                4 => word,
+                _ => 0,
+            });
+        }
         // SAFETY: validation kept the word inside the mapped window.
         let pointer = unsafe { (self.mmio_base as *const u32).add(address >> 2) };
         // SAFETY: the 4-byte-aligned base plus a word-aligned offset is a
@@ -430,6 +547,24 @@ impl PciConfigAccess {
     ) -> Result<(), PciConfigError> {
         let address = self.checked_word_offset(device_function, register_offset, width)?;
         let byte_offset = register_offset as usize & 0x3;
+        #[cfg(target_arch = "x86_64")]
+        if self.port_io {
+            let reg = (register_offset & 0xFC) as u8;
+            if width == 4 {
+                self.portio_write_word(device_function, reg, value);
+            } else {
+                let shift = byte_offset * 8;
+                let mask = match width {
+                    1 => 0xffu32,
+                    2 => 0xffffu32,
+                    _ => 0,
+                };
+                let old = self.portio_read_word(device_function, reg);
+                let new = (old & !(mask << shift)) | ((value & mask) << shift);
+                self.portio_write_word(device_function, reg, new);
+            }
+            return Ok(());
+        }
         match width {
             1 => {
                 // SAFETY: validation kept the access inside the mapped window.
@@ -473,6 +608,10 @@ impl PciConfigAccess {
     /// `register_offset` is the byte offset of the register; the two LSBs are
     /// ignored (the access is always 32-bit aligned).
     pub fn read_word(&self, device_function: DeviceFunction, register_offset: u16) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.port_io {
+            return self.portio_read_word(device_function, (register_offset & 0xFC) as u8);
+        }
         let address = self.cam_offset(device_function, register_offset);
         // SAFETY: The pointer arithmetic stays within the MMIO window because
         // cam_offset() produces offsets bounded by Cam::size().
@@ -493,6 +632,15 @@ impl PciConfigAccess {
         register_offset: u16,
         data: u16,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if self.port_io {
+            let reg = (register_offset & 0xFC) as u8;
+            let shift = (register_offset as usize & 0x2) * 8;
+            let old = self.portio_read_word(device_function, reg);
+            let new = (old & !(0xffffu32 << shift)) | (u32::from(data) << shift);
+            self.portio_write_word(device_function, reg, new);
+            return;
+        }
         let address =
             self.cam_offset(device_function, register_offset) + u32::from(register_offset & 0x2);
         // SAFETY: The pointer arithmetic stays within the MMIO window because
@@ -509,6 +657,11 @@ impl PciConfigAccess {
     ///
     /// `register_offset` is the byte offset; the two LSBs are ignored.
     pub fn write_word(&mut self, device_function: DeviceFunction, register_offset: u16, data: u32) {
+        #[cfg(target_arch = "x86_64")]
+        if self.port_io {
+            self.portio_write_word(device_function, (register_offset & 0xFC) as u8, data);
+            return;
+        }
         let address = self.cam_offset(device_function, register_offset);
         // SAFETY: Same as read_word.
         let register = unsafe { (self.mmio_base as *mut u32).add((address >> 2) as usize) };

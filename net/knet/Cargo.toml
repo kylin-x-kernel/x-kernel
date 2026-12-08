@@ -12,6 +12,7 @@ documentation.workspace = true
 [features]
 vsock = ["kclass/vsock"]
 vsock_tipc_bridge = ["vsock", "dep:tipc"]
+aosp-selinux = ["dep:kselinux"]
 
 [dependencies]
 kalloc-types.workspace = true
@@ -33,6 +34,7 @@ kworkng.workspace = true
 kcpu_id_map.workspace = true
 kidentity = { workspace = true }
 kprocess = { workspace = true }
+kselinux = { workspace = true, optional = true }
 kcred = { workspace = true }
 kerrno = { workspace = true }
 osvm.workspace = true

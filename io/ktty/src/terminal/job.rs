@@ -30,12 +30,29 @@ impl JobControl {
         }
     }
 
-    /// Check if the current process is in the foreground process group
-    pub fn current_in_foreground(&self) -> bool {
-        self.foreground
+    /// Reports whether the current process may read this terminal without a
+    /// job-control restriction.
+    ///
+    /// Linux `job_control()` (drivers/tty/tty_io.c) restricts reads only
+    /// inside the terminal's controlling session: a process group other than
+    /// the foreground one is a background job only when its session owns this
+    /// terminal. Readers from other sessions — e.g. Android's console service,
+    /// whose session cannot acquire a terminal that init already owns — read
+    /// freely, and a terminal with no foreground group restricts nobody.
+    pub fn can_current_read(&self) -> bool {
+        let Some(foreground) = self.foreground.lock().upgrade() else {
+            return true;
+        };
+        let group = kprocess::current_user_thread().process().group();
+        if Arc::ptr_eq(&group, &foreground) {
+            return true;
+        }
+        let session = group.session();
+        !self
+            .session
             .lock()
             .upgrade()
-            .is_none_or(|pg| Arc::ptr_eq(&kprocess::current_user_thread().process().group(), &pg))
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &session))
     }
 
     /// Get the current foreground process group
@@ -152,7 +169,7 @@ impl JobControl {
 impl Pollable for JobControl {
     fn poll(&self) -> IoEvents {
         let mut events = IoEvents::empty();
-        events.set(IoEvents::IN, self.current_in_foreground());
+        events.set(IoEvents::IN, self.can_current_read());
         events
     }
 

@@ -1,0 +1,23 @@
+[package]
+name = "fusectl"
+description = "Minimal fusectl virtual filesystem for X-Kernel (Android vold bring-up)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[package.metadata.cargo-shear]
+# ut-tests/fusectl.rs uses kcred for the opener credential; cargo-shear excludes
+# ut-tests, but kernel UT needs it as a normal dependency.
+ignored = ["kcred"]
+
+[dependencies]
+kcred.workspace = true
+kvfs.workspace = true
+macros.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

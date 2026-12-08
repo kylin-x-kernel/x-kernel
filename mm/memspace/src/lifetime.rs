@@ -124,6 +124,11 @@ impl MmUserHandle {
     /// MM mutex, a non-sleepable lock or locks needed by the backing provider.
     /// Exception handlers must use the non-waiting raw MM fault entry instead.
     pub fn resolve_page_fault(&self, address: VirtAddr, flags: MappingFlags) -> PageFaultOutcome {
+        // Direct-reclaim throttle: a task over its memcg `memory.high` reclaims
+        // before faulting, billed as a Memory stall by the installed provider.
+        // Runs outside MM serialization; inert (one Acquire load) when no
+        // provider is installed, so a kernel without PSI pays no reclaim cost.
+        crate::direct_reclaim::throttle();
         loop {
             let (outcome, retry) = {
                 let mut mm = self.address_space.lock();
@@ -136,10 +141,31 @@ impl MmUserHandle {
             if outcome != PageFaultOutcome::Retry {
                 return outcome;
             }
-            let Some(runtime) = retry else {
+            let Some((runtime, page_index)) = retry else {
                 return PageFaultOutcome::NoProgress;
             };
-            if let Err(error) = runtime.wait_for_fault() {
+            // Admission retries wait on the backing's resources outside MM
+            // serialization. For file-backed runtimes this is the page-cache
+            // read-in/write wait, an I/O stall; bill it for PSI. The guard is
+            // inert when PSI is disabled and idempotent with the folio wait the
+            // backing performs, so the population is not double-counted. The
+            // direct-reclaim Memory stall is taken by the entry throttle
+            // (`crate::direct_reclaim`), not here: this admission wait is purely
+            // I/O on page-cache resources.
+            let _stall = ktask::stall_guard(ktask::StallResource::Io);
+            if let Err(error) = runtime.wait_for_fault(page_index) {
+                // A killable admission wait interrupted by a pending fatal signal
+                // is Linux `VM_FAULT_RETRY` with `fatal_signal_pending`, not a
+                // materialization failure. Report Interrupted (retryable) so the
+                // user-return tail delivers the fatal signal cleanly instead of a
+                // spurious SIGSEGV ahead of the SIGKILL (G62 class in the
+                // admission-wait path). Other errors are genuine failures.
+                if matches!(
+                    kerrno::KErrorKind::try_from(error.canonicalize()),
+                    Ok(kerrno::KErrorKind::Interrupted | kerrno::KErrorKind::IoWaitInterrupted)
+                ) {
+                    return PageFaultOutcome::Interrupted;
+                }
                 warn!("Failed to wait for fault admission at {address:?}: {error}");
                 return PageFaultOutcome::Failed;
             }

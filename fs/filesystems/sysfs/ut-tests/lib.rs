@@ -87,6 +87,45 @@ fn rebuild_reuses_live_directory_inode_owner() {
 }
 
 #[def_test]
+fn selinuxfs_mountpoint_is_projected_for_first_stage_init() {
+    // Android first-stage init mounts selinuxfs at /sys/fs/selinux immediately
+    // after sysfs and never mkdirs it, so the mountpoint and its parent must
+    // already be projected or the mount fails ENOENT and aborts first stage.
+    let mut projection = DeviceProjection::new();
+    let TreeEntry::Directory(_) = projection.tree.get("fs/selinux").unwrap() else {
+        panic!("selinuxfs mountpoint must be a directory");
+    };
+    let TreeEntry::Directory(_) = projection.tree.get("fs").unwrap() else {
+        panic!("selinuxfs mountpoint parent must be a directory");
+    };
+
+    // The mountpoint survives device-tree rebuilds like the other fs/ entries.
+    assert_eq!(projection.rebuild_tree(), Vec::<String>::new());
+    let TreeEntry::Directory(_) = projection.tree.get("fs/selinux").unwrap() else {
+        panic!("selinuxfs mountpoint must remain a directory");
+    };
+}
+
+#[def_test]
+fn class_net_projected_for_netd_trafficcontroller() {
+    // netd's trafficcontroller opens /sys/class/net to enumerate interfaces;
+    // if absent it fails "Cannot open iface directory" (ENOENT) and exits,
+    // restarting zygote (G32). The directory must be projected even with no
+    // registered netdev, and survive rebuilds.
+    let mut projection = DeviceProjection::new();
+    let TreeEntry::Directory(_) = projection.tree.get("class/net").unwrap() else {
+        panic!("class/net must be a directory");
+    };
+    let TreeEntry::Directory(_) = projection.tree.get("class").unwrap() else {
+        panic!("class/net parent must be a directory");
+    };
+    assert_eq!(projection.rebuild_tree(), Vec::<String>::new());
+    let TreeEntry::Directory(_) = projection.tree.get("class/net").unwrap() else {
+        panic!("class/net must remain a directory");
+    };
+}
+
+#[def_test]
 fn virtual_character_projection_tracks_registration_and_retirement() {
     struct Backend;
     impl kvfs::DeviceFileOps for Backend {}
@@ -444,4 +483,55 @@ fn system_projection_rebuild_refreshes_the_snapshot() {
     projection.systems = alloc::vec![cpu0];
     projection.rebuild_tree();
     assert!(!projection.tree.contains_key("devices/system/cpu/cpu1/online"));
+}
+
+#[def_test]
+fn power_management_pseudo_files_are_projected() {
+    // Android's system_suspend HAL opens these at startup and aborts if any is
+    // absent; the tree must pre-create them with sane defaults.
+    let tree = build_tree_with_systems(
+        &BTreeMap::new(),
+        &[],
+        &[],
+        &[],
+    );
+    for path in [
+        "power/state",
+        "power/wakeup_count",
+        "power/suspend_stats/success",
+        "kernel/wakeup_reasons/last_resume_reason",
+        "kernel/wakeup_reasons/last_suspend_time",
+    ] {
+        assert!(tree.contains_key(path), "missing {path}");
+    }
+    assert!(tree.contains_key("class/wakeup"));
+    assert!(matches!(
+        tree.get("power/state"),
+        Some(TreeEntry::StaticFile { .. })
+    ));
+}
+
+#[def_test]
+fn power_supply_class_is_projected_for_healthd() {
+    // healthd enumerates /sys/class/power_supply for battery devices and
+    // BatteryService reads battery properties during bootstrap; system_suspend
+    // writes wake-lock names to power/wake_lock. All must pre-exist.
+    let tree = build_tree_with_systems(&BTreeMap::new(), &[], &[], &[]);
+    for path in [
+        "class/power_supply",
+        "class/power_supply/battery",
+        "class/power_supply/ac",
+        "class/power_supply/battery/type",
+        "class/power_supply/battery/capacity",
+        "class/power_supply/battery/status",
+        "class/power_supply/ac/online",
+        "power/wake_lock",
+        "power/wake_unlock",
+    ] {
+        assert!(tree.contains_key(path), "missing {path}");
+    }
+    assert!(matches!(
+        tree.get("class/power_supply/battery/capacity"),
+        Some(TreeEntry::StaticFile { .. })
+    ));
 }

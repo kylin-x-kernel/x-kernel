@@ -66,6 +66,15 @@ impl BlockWaiter for HostBlockWaiter {
     }
 
     fn wait_completion(&mut self) {
+        // The submit→completion wait is block-I/O stall time for PSI. This is
+        // the single host-side chokepoint every synchronous bio passes through
+        // (`BlockDevice::submit_bio_wait` -> `BioWait::wait` -> here), so it
+        // covers raw block I/O outside the page cache and `SeekableDisk`. The
+        // guard is inert when PSI is disabled and idempotent with any outer Io
+        // mark (SeekableDisk transfer, page-cache folio wait), so the stall
+        // population is not double-counted. Task context: `BioWait::wait`
+        // validated sleepable context before reaching the provider.
+        let _stall = ktask::stall_guard(ktask::StallResource::Io);
         self.task.wait(&self.signals.terminal);
     }
 }

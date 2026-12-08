@@ -128,6 +128,23 @@ This crate contains no direct `unsafe` code blocks.
 - File-backed writable `MAP_SHARED` is supported by the `filemap` runtime through write-fault
   dirty tracking.
 
+## userfaultfd (SIGBUS subset)
+
+- **Boundary.** The ioctl argument block is untrusted user memory; every field
+  is read through `UserPtr` and validated (whole-page ranges, feature bits,
+  register mode, copy overlap) before any address-space effect. Output fields
+  are written back through `UserPtr`; a failed write reports `EFAULT`.
+- **No unsafe in this crate's uffd path.** User access goes through `UserPtr`;
+  the address-space hook (`UffdMmOps`, implemented in `memspace`) owns the
+  page-fill and fault-delivery unsafe paths and must justify them there.
+- **Lifetime.** `UffdCtx.open` is cleared on descriptor drop so a fault hook
+  can detect a closed descriptor; the hook must hold the `Arc<UffdCtx>` while
+  consulting it.
+- **Residual risk.** Until the `memspace` hook is wired, `REGISTER`/`COPY`/
+  `ZEROPAGE` return `ENOSYS` (fail closed) rather than silently succeeding.
+  The fill path must reject overlapping source/destination (the ioctl already
+  does) and must not resolve pages outside the registered range.
+
 ## Audit Checklist
 
 - Does `uapps/memfd-test` check, through real syscalls, slash-label creation, mapped read/write,

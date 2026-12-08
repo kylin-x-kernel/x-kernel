@@ -1,0 +1,20 @@
+menu "Pressure Stall Information (PSI)"
+
+config KFEAT_PSI
+    bool "PSI accounting and /proc/pressure"
+    default n
+    help
+      Enable Pressure Stall Information (crate `kpsi`): some/full stall
+      accounting for memory, CPU and I/O, 10s/60s/300s averaging windows,
+      /proc/pressure/{memory,cpu,io} readouts, and pollable stall triggers
+      that Android's lmkd uses to decide which apps to kill.
+
+      The stall sampling hooks (schedule, page fault, reclaim) and the
+      memcg/pagecache reclaim provider are wired in a later integration
+      step; see mm/kpsi/WIRING.md. Enabling this option links the accounting
+      core and the procfs adapter, but without those hooks the totals stay
+      zero and triggers only fire from the reclaim proxy.
+
+      Say N unless you are developing the Android memory-management stack.
+
+endmenu

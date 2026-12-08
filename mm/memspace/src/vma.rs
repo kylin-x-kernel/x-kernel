@@ -5,7 +5,11 @@
 //! Linux-aligned VMA/backing descriptors.
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
-use core::{fmt, ops::Range};
+use core::{
+    fmt,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use anon::{AnonLineageId, AnonSharedObject};
 use kerrno::KResult;
@@ -101,7 +105,11 @@ pub trait VmRuntimeOps: Send + Sync {
     /// this runtime only for its resource lifetime. It must not publish PTEs or
     /// treat the original VMA as valid. The caller repeats VMA lookup and policy
     /// checks afterwards. A provider returning Retry must implement this hook.
-    fn wait_for_fault(&self) -> KResult<()> {
+    /// `page_index` is the backing-object page index of the faulting address
+    /// (`vm_pgoff + ((addr - vm_start) >> PAGE_SHIFT)`), so a file-backed runtime
+    /// can wait for the specific folio read-in outside the MM mutex.
+    fn wait_for_fault(&self, page_index: u64) -> KResult<()> {
+        let _ = page_index;
         Err(kerrno::KError::OperationNotSupported)
     }
     fn relocate_for_mremap(
@@ -396,9 +404,9 @@ impl VmRuntimeRef {
         }
     }
 
-    pub(crate) fn wait_for_fault(&self) -> KResult<()> {
+    pub(crate) fn wait_for_fault(&self, page_index: u64) -> KResult<()> {
         match self {
-            Self::FileShared(inner) | Self::FilePrivate(inner) => inner.wait_for_fault(),
+            Self::FileShared(inner) | Self::FilePrivate(inner) => inner.wait_for_fault(page_index),
             _ => Err(kerrno::KError::OperationNotSupported),
         }
     }
@@ -657,8 +665,19 @@ pub struct FileMappingInfo {
     pub path: Option<String>,
 }
 
+/// Live VMA-metadata count, for diagnosing kernel heap growth (each VmArea is
+/// a heap record retained by its address space). Incremented on construction
+/// and clone, decremented on drop; read by the heap monitor.
+static LIVE_VMA: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the number of live [`VmArea`] metadata records across all address
+/// spaces.
+pub fn live_vma_count() -> usize {
+    LIVE_VMA.load(Ordering::Relaxed) as usize
+}
+
 /// Process-facing VMA metadata with explicit backing semantics.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct VmArea {
     range: VirtAddrRange,
     perm: VmPerm,
@@ -670,6 +689,30 @@ pub struct VmArea {
     page_offset: u64,
     file: Option<FileMappingInfo>,
     runtime: Option<VmRuntimeRef>,
+}
+
+impl Clone for VmArea {
+    fn clone(&self) -> Self {
+        LIVE_VMA.fetch_add(1, Ordering::Relaxed);
+        Self {
+            range: self.range,
+            perm: self.perm,
+            may_perm: self.may_perm,
+            inheritance: self.inheritance,
+            is_accounted: self.is_accounted,
+            is_noreserve: self.is_noreserve,
+            backing: self.backing,
+            page_offset: self.page_offset,
+            file: self.file.clone(),
+            runtime: self.runtime.clone(),
+        }
+    }
+}
+
+impl Drop for VmArea {
+    fn drop(&mut self) {
+        LIVE_VMA.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl VmArea {
@@ -691,6 +734,7 @@ impl VmArea {
         page_offset: u64,
         file: Option<FileMappingInfo>,
     ) -> Self {
+        LIVE_VMA.fetch_add(1, Ordering::Relaxed);
         Self {
             range: VirtAddrRange::from_start_size(start, size),
             perm: VmPerm::from_mapping_flags(flags),
@@ -714,7 +758,7 @@ impl VmArea {
         self
     }
 
-    pub(crate) fn is_noreserve(&self) -> bool {
+    pub fn is_noreserve(&self) -> bool {
         self.is_noreserve
     }
 
@@ -1147,6 +1191,45 @@ impl VmAreaSet {
             .is_some_and(|end| end <= limit.end)
         {
             Some(last_end)
+        } else {
+            None
+        }
+    }
+
+    /// Finds a free range top-down, preferring the highest address at or below
+    /// `top` (Linux `arch_get_unmapped_area_topdown` style). `top` is the search
+    /// ceiling (the mmap base for an unhinted mapping); the returned range ends
+    /// at or below it. Falls back through lower gaps until `limit.start`.
+    pub fn find_free_area_topdown(
+        &self,
+        top: VirtAddr,
+        size: usize,
+        limit: VirtAddrRange,
+        align: usize,
+    ) -> Option<VirtAddr> {
+        if size == 0 || !size.is_multiple_of(align) {
+            return None;
+        }
+        let mut cursor = top.min(limit.end).align_down(align);
+        loop {
+            if cursor < limit.start {
+                return None;
+            }
+            // Highest area starting below the current cursor.
+            let Some((&addr, area)) = self.areas.range(..cursor).next_back() else {
+                break;
+            };
+            let area_end = area.end().align_up(align);
+            if area_end <= cursor {
+                let gap = cursor.as_usize().checked_sub(area_end.as_usize())?;
+                if gap >= size {
+                    return Some(VirtAddr::from(cursor.as_usize() - size));
+                }
+            }
+            cursor = addr.align_down(align);
+        }
+        if cursor >= limit.start && cursor.as_usize().checked_sub(limit.start.as_usize())? >= size {
+            Some(VirtAddr::from(cursor.as_usize() - size))
         } else {
             None
         }

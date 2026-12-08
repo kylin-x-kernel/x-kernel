@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+mod late_init;
 mod rcu;
 
 #[cfg(all(feature = "rcu-torture", not(unittest)))]
@@ -95,6 +96,7 @@ use kernel_boot::PrimaryKernelEntry;
 #[cfg(not(feature = "smp"))]
 use kernel_boot::SecondaryKernelEntry;
 use khal::mem::MemFlags;
+pub use late_init::register_late_init;
 use memaddr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr};
 
 #[cfg(feature = "smp")]
@@ -443,6 +445,12 @@ fn late_init_main(cpu_id: kcpu_id_map::LogicalCpuId) {
     #[cfg(feature = "vsock_tipc_bridge")]
     knet::start_vsock_bridge();
 
+    // Subsystems that need the mounted VFS / network (Android properties,
+    // logd) register late callbacks at early initcall time; run them now,
+    // before PID 1. Under unittest no callbacks are registered, so this drains
+    // an empty list and the test boot stays unchanged.
+    late_init::run_late_init();
+
     // Spawn PID 1 after all PID-less late initialization has completed.
     // `enter()` returns after the init task has been published and activated.
     SystemInitEntry::enter();
@@ -771,7 +779,13 @@ fn log_memory_regions() {
         );
     }
 
-    let device_regions = memspace::device_regions().collect::<Vec<_, MAX_REGION_LOG_SUMMARIES>>();
+    // Bound the diagnostic collection: a machine with many mapped device BARs
+    // (e.g. the Android emulator ranchu board with numerous virtio functions)
+    // can exceed the fixed summary capacity. Truncate rather than panic — this
+    // is a logging-only path with no error return or recovery.
+    let device_regions = memspace::device_regions()
+        .take(MAX_REGION_LOG_SUMMARIES)
+        .collect::<Vec<_, MAX_REGION_LOG_SUMMARIES>>();
     if !device_regions.is_empty() {
         info!("Found runtime device/iomap regions:");
         for region in device_regions {

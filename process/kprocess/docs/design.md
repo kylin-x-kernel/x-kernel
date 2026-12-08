@@ -280,6 +280,30 @@ retains init identity; orphan reparenting reserves an init relation slot.
   real/effective/saved IDs and the target's permitted capabilities with the
   caller's effective set, and allows effective `CAP_SYS_PTRACE` to override
   both checks.
+- `Thread::publish_ptrace_regs`/`publish_ptrace_siginfo` record a ptrace stop-state
+  snapshot (`thread::ptrace_state::PtraceState`): the user register set in Linux
+  x86_64 `struct user_regs_struct` order and the stopping signal's 128-byte
+  `siginfo`, plus the attaching tracer's TID. The user-return runtime
+  (`posix/process`) publishes the register snapshot at each trap when
+  `xkernel.ptrace_regs=1` (ptrace tombstones) or `xkernel.snaponly=1` (the G56
+  owner-stack probe) is set, so a blocked tracee (the crashing thread waiting
+  for `crash_dump64`, or a monitor owner blocked in `epoll_wait`) still exposes
+  its registers to `PTRACE_GETREGS`/`PEEKUSER` and its retained RSP to
+  `core/ksyscall::memtrace::dump_one_userstack`;
+  `raise_signal_fatal` publishes the stopping `siginfo` for `PTRACE_GETSIGINFO`.
+  `ptrace_regs`/`ptrace_siginfo`/`ptrace_tracer`/`set_ptrace_tracer` are the read
+  and attachment side consumed by the `ptrace(2)` syscall. The snapshot copy is
+  gated off by default, keeping the user-return hot path free of it in a normal
+  boot.
+- `Process` keeps a parallel ptrace-child list (`ptrace_children`) and a
+  `ptrace_child_event` readiness source. `attach_ptrace_child`/`detach_ptrace_child`
+  record the tracer→tracee relation Linux establishes for wait purposes;
+  `wait4`/`waitid` scan it for tracee signal-stops (`WIFSTOPPED`).
+  `release_ptrace_children` runs on the tracer's exit path (`do_exit_inner`):
+  every attached tracee has its tracer cleared and its resume event woken, so a
+  tracee parked in a ptrace signal-stop cannot wait forever for a tracer that
+  exited without `PTRACE_DETACH` (Linux `ptrace_exit`). This is what lets a
+  crashing thread resumed by a dead `crash_dump64` continue rather than stall.
 - In-process kernel-worker accounting (`attach_in_process_worker`,
   `detach_in_process_worker`, `has_only_in_process_workers`) lets subsystems
   that keep kernel-mode sibling threads — `kasyncio` workers today — detect

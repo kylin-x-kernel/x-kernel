@@ -146,6 +146,9 @@ pub(crate) struct FairEntity {
     pub(crate) vlag: RqCell<i64>,
     pub(crate) slice_left_ns: RqCell<u64>,
     pub(crate) request_ns: RqCell<u64>,
+    /// Absolute deadline until which a freshly-woken task is protected from
+    /// preemption (Linux `sched_wakeup_granularity` analogue). `0` = none.
+    pub(crate) wake_protect_until_ns: RqCell<u64>,
     pub(crate) weight: RqCell<u32>,
     pub(crate) tree_id: RqCell<u64>,
     /// One owning deadline tree, augmented with subtree minimum vruntime.
@@ -232,6 +235,7 @@ impl FairEntity {
             vlag: RqCell::new(0),
             slice_left_ns: RqCell::new(request_ns),
             request_ns: RqCell::new(request_ns),
+            wake_protect_until_ns: RqCell::new(0),
             weight: RqCell::new(Nice::DEFAULT.weight()),
             tree_id: RqCell::new(0),
             ready_link: FairLink::new(),

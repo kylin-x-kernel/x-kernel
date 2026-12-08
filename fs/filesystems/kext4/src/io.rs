@@ -101,6 +101,15 @@ impl FilesystemDevice {
     /// Submits complete filesystem blocks in their original memory owners.
     /// The callback runs after device access ends and must not sleep. Before
     /// submission, a geometry error drops the owners and returns the error.
+    ///
+    /// The device access runs on a dedicated read-in worker, so this returns
+    /// without waiting for the (possibly stacked dm-verity → dm-linear → loop →
+    /// GPT → virtio) nested I/O. A demand-fault caller holds the address-space
+    /// (MmSpace) mutex across read-in submission; running the blocking nested
+    /// I/O inline would invert the folio-lock ↔ mutex order (ABBA) and stall
+    /// every other fault on that mutex. Offloading lets the fault return
+    /// `VM_FAULT_RETRY`, release the mutex, and wait for the folio outside it
+    /// (`wait_for_read_in`); the worker completes the folio via `end_io`.
     pub(crate) fn submit_read(
         &self,
         start: FilesystemBlock,
@@ -127,13 +136,64 @@ impl FilesystemDevice {
             .get()
             .checked_mul((self.filesystem_block_size / block::SECTOR_SIZE as usize) as u64)
             .ok_or(Ext4Error::Overflow)?;
-        self.device.submit_bio(block::Bio::new(
-            self.device.clone(),
-            sector,
-            block::BioOperation::Read,
-            vectors,
-            end_io,
-        ));
+        // G43 gated read-in data-fidelity verifier: capture each vector's folio
+        // bytes (kernel direct-map ptr, len) before submission. The read-in worker
+        // waits for `end_io` completion (virtio completes asynchronously in softirq
+        // context, which cannot spawn tasks), then re-reads the same sectors
+        // synchronously and compares against the folio bytes the device filled. A
+        // mismatch proves the read-in corrupted the folio. `end_io` only signals a
+        // completion (safe in softirq); the sleepable re-read runs in the worker.
+        let verify = readin_verify_enabled();
+        let device = self.device.clone();
+        if verify {
+            let captured: Vec<(usize, usize)> = vectors
+                .iter()
+                .map(|v| {
+                    let b = v.bytes();
+                    (b.as_ptr() as usize, b.len())
+                })
+                .collect();
+            let done = Arc::new(kcompletion::Completion::new());
+            let done_signal = done.clone();
+            let wrapped_end_io = move |status, vectors| {
+                end_io(status, vectors);
+                done_signal.complete();
+            };
+            let bio = block::Bio::new(
+                self.device.clone(),
+                sector,
+                block::BioOperation::Read,
+                vectors,
+                wrapped_end_io,
+            );
+            let verify_device = device.clone();
+            ktask::spawn_with_name(
+                move || {
+                    device.submit_bio(bio);
+                    let _ = ktask::wait_for_completion(&done);
+                    fs_block::verify_readin_data(&verify_device, sector, &captured);
+                },
+                alloc::string::String::from("kext4-readin"),
+            );
+        } else {
+            let bio = block::Bio::new(
+                self.device.clone(),
+                sector,
+                block::BioOperation::Read,
+                vectors,
+                end_io,
+            );
+            // Run the device access on a read-in worker so submission does not
+            // block the caller on nested stacked I/O (see the method doc). The
+            // worker owns the device reference and the bio; `submit_bio` completes
+            // the bio via `end_io` (synchronously for stacked dm/loop/GPT devices,
+            // asynchronously for request-based virtio), retiring the folio read
+            // token either way.
+            ktask::spawn_with_name(
+                move || device.submit_bio(bio),
+                alloc::string::String::from("kext4-readin"),
+            );
+        }
         Ok(())
     }
 
@@ -250,6 +310,22 @@ impl JournalReplayBlockWriter for FilesystemDevice {
     fn flush_replay(&self) -> Ext4Result<()> {
         self.flush()
     }
+}
+
+/// G43 gated read-in fidelity verifier switch (`xkernel.folioverify=1`).
+fn readin_verify_enabled() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    if !CHECKED.load(Ordering::Relaxed) {
+        let on = khal::firmware::cmdline()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .any(|arg| arg == "xkernel.folioverify=1");
+        ENABLED.store(on, Ordering::Relaxed);
+        CHECKED.store(true, Ordering::Relaxed);
+    }
+    ENABLED.load(Ordering::Relaxed)
 }
 
 #[cfg(unittest)]

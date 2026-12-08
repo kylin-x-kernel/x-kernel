@@ -64,3 +64,6 @@ CLAUDE.md
 
 # Local validation and scratch data; keep on disk but never track.
 /.scratch/
+
+# binder-raw-test compiled outputs
+uapps/binder-raw-test/out/

@@ -21,6 +21,7 @@ mod aspace;
 pub mod backend;
 mod commit;
 mod cpu_residency;
+pub mod direct_reclaim;
 mod dma_mapping;
 mod fault;
 mod iomap;
@@ -44,7 +45,10 @@ pub use vmobj::{ObjectInvalidateRequest, VmObjectId};
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64_asid::Aarch64UserAsidContext;
 pub use self::{
-    aspace::{AddrPolicy, AddrSpace, FutexBacking, InvalidateHandle, MmSpace, MremapSource},
+    aspace::{
+        AddrPolicy, AddrSpace, FutexBacking, InvalidateHandle, MmSpace, MremapSource,
+        live_mmspace_count,
+    },
     commit::{check_memory_commitment, committed_pages},
     cpu_residency::{MmCpuResidency, MmCpuResidencyRef},
     fault::{FaultContext, FaultInput, FaultOutcome, PageFaultOutcome},
@@ -56,6 +60,7 @@ pub use self::{
     vma::{
         FileMappingInfo, ForkCloneTarget, MsyncPolicy, MsyncWriteback, VmArea, VmAreaSet,
         VmBackingInfo, VmBackingKind, VmInheritance, VmMayPerm, VmPerm, VmRuntimeOps, VmRuntimeRef,
+        live_vma_count,
     },
 };
 

@@ -1426,6 +1426,41 @@ impl SuperBlock {
         drop(removed);
     }
 
+    /// Detaches up to `max_entries` unused dentries for the cache shrinker.
+    ///
+    /// Linux `prune_dcache_sb`: select dentries the dcache alone retains
+    /// (`is_shrinkable`), unhash them, and hand them back so the caller can drop
+    /// them outside this lock. Dropping may run inode eviction (sleepable, and it
+    /// takes inode/pagecache/filesystem locks), so it must not happen under the
+    /// dcache lock. A reference that appears between selection and removal is
+    /// re-cached rather than evicted, keeping an in-use dentry hashed.
+    pub(crate) fn shrink_dentry_cache(&self, max_entries: usize) -> Vec<Dentry> {
+        let mut victims = Vec::new();
+        if max_entries == 0 {
+            return victims;
+        }
+        let mut cache = self.dentry_cache.lock();
+        let mut keys = Vec::new();
+        for (key, dentry) in cache.iter() {
+            if keys.len() >= max_entries {
+                break;
+            }
+            if dentry.is_shrinkable() {
+                keys.push(key.clone());
+            }
+        }
+        for key in keys {
+            if let Some(dentry) = cache.remove(&key) {
+                if dentry.is_dcache_only() {
+                    victims.push(dentry);
+                } else {
+                    cache.insert(key, dentry);
+                }
+            }
+        }
+        victims
+    }
+
     /// Returns whether `dentry` is currently retained by the dcache.
     #[cfg(unittest)]
     pub(crate) fn is_dentry_cached(&self, dentry: &Dentry) -> bool {

@@ -1,0 +1,32 @@
+[package]
+name = "kerofs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Read-only EROFS filesystem and Android image-chain parsing for X-Kernel"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+categories = ["filesystem", "no-std"]
+
+[features]
+default = []
+
+[package.metadata.cargo-shear]
+# log is used by the VFS adapter diagnostics wired at integration.
+ignored = ["log"]
+
+[dependencies]
+block.workspace = true
+fs_block.workspace = true
+kalloc-types.workspace = true
+kerrno.workspace = true
+ksync.workspace = true
+ktime_types.workspace = true
+kvfs.workspace = true
+log.workspace = true
+macros.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

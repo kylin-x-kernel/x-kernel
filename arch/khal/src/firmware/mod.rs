@@ -17,13 +17,24 @@ mod pci;
 mod state;
 
 const CMDLINE_BUF_SIZE: usize = 2048;
+const BOOTCONFIG_BUF_SIZE: usize = 4096;
 const MAX_MEMORY_RAM_REGIONS: usize = 128;
 const MAX_MEMORY_RESERVED_REGIONS: usize = 128;
 const FIRMWARE_RESERVED_NAME: &str = "firmware reserved";
 
 pub use acpi::{AmlHost, HostAccessKind, HostFailure, HostFailureReason};
 pub use fw_node::root as fwnode_root;
-pub use state::{cmdline, dt_log_level, dtb_bytes};
+pub use state::{bootconfig, cmdline, dt_log_level, dtb_bytes, ramdisk};
+
+/// Stores Android bootconfig text extracted from the initramfs trailer.
+/// Truncated to the firmware bootconfig buffer; only the first call wins.
+#[cfg(target_os = "none")]
+pub fn set_bootconfig(bytes: &[u8]) {
+    let mut buf = [0u8; BOOTCONFIG_BUF_SIZE];
+    let len = bytes.len().min(BOOTCONFIG_BUF_SIZE);
+    buf[..len].copy_from_slice(&bytes[..len]);
+    state::init_bootconfig(buf, len);
+}
 
 #[cfg(target_os = "none")]
 pub fn init(boot_info: &boot_info::BootInfo) {

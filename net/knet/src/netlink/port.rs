@@ -25,8 +25,9 @@ use ksync::{Mutex, static_lock};
 use ktask::future::{block_on, poll_io};
 
 use super::{
-    NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, NETLINK_USERSOCK, NetlinkAddr, NetlinkPacket,
-    NetlinkSocketInner, RTNLGRP_IPV4_MROUTE_R, RTNLGRP_IPV6_MROUTE_R,
+    NETLINK_INET_DIAG, NETLINK_KOBJECT_UEVENT, NETLINK_NETFILTER, NETLINK_NFLOG, NETLINK_ROUTE,
+    NETLINK_USERSOCK, NetlinkAddr, NetlinkPacket, NetlinkSocketInner, RTNLGRP_IPV4_MROUTE_R,
+    RTNLGRP_IPV6_MROUTE_R,
 };
 use crate::SenderCredentials;
 
@@ -147,6 +148,25 @@ fn group_policy(protocol: i32) -> Option<GroupPolicy> {
             // at least 32 entries, even though uevent publishes only group 1.
             mask: u32::MAX,
             allows_unprivileged_receive: true,
+            allows_unprivileged_send: false,
+            privileged_groups: 0,
+        }),
+        NETLINK_INET_DIAG => Some(GroupPolicy {
+            // sock_diag registers the socket-destroy multicast groups
+            // (`SKNLGRP_INET{,6}_{TCP,UDP}_DESTROY`); netd's SkDestroyListener
+            // subscribes with `CAP_NET_ADMIN`. No kernel publisher exists here,
+            // so the subscription is accepted but never delivers events.
+            mask: u32::MAX,
+            allows_unprivileged_receive: false,
+            allows_unprivileged_send: false,
+            privileged_groups: 0,
+        }),
+        NETLINK_NFLOG | NETLINK_NETFILTER => Some(GroupPolicy {
+            // netfilter log / nfnetlink multicast groups (quota, NFLOG). netd
+            // binds them with `CAP_NET_ADMIN`; no kernel publisher exists, so
+            // subscriptions are accepted but never deliver events.
+            mask: u32::MAX,
+            allows_unprivileged_receive: false,
             allows_unprivileged_send: false,
             privileged_groups: 0,
         }),

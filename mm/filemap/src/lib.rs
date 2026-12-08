@@ -34,6 +34,6 @@ pub(crate) enum FileMappingMode {
 }
 
 pub use self::{
-    mmap::{FileMmapRequest, mmap_private_file, mmap_shared_file},
+    mmap::{FileMmapOutcome, FileMmapRequest, mmap_private_file, mmap_shared_file},
     runtime::{PrivateFileViewSpec, new_file_private_vma},
 };

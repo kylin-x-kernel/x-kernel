@@ -50,18 +50,26 @@ unittest::path_mod_test!(tests_timer_irq, "../ut-tests/tests_timer_irq.rs");
 #[macro_use]
 mod api;
 pub mod cpu_park;
+pub mod diag;
+pub mod g43_method;
+pub mod g57ring;
+pub mod libart_base;
 mod lock_owner;
 mod park;
 mod pi;
+pub mod psi;
 mod run_queue;
 #[cfg(feature = "snapshot")]
 pub mod snapshot;
 mod softirqd;
 mod stop_machine;
+pub mod syscall_hist;
+pub mod syscall_site;
 mod task;
 mod task_api;
 #[cfg(feature = "snapshot")]
 mod task_registry;
+pub mod tf_arm;
 mod timer_api;
 pub mod timer_suspend;
 mod timers;
@@ -77,6 +85,7 @@ pub use self::{
     completion::wait_for_completion,
     lock_owner::{LockOwner, LockOwnerState, can_optimistic_spin},
     pi::TaskPiHost,
+    psi::{StallPopulation, StallResource, register_stall_sink, sample_stalls, stall_guard},
     softirqd::init_current_cpu as init_softirqd_current_cpu,
     stop_machine::{CpuStopWork, stop_one_cpu, stop_one_cpu_nowait},
     timers::{CancelResult, Expiration, Timer, TimerControl, TimerHandler},

@@ -1,0 +1,15 @@
+menu "fusectl filesystem"
+
+config KFEAT_FS_FUSECTL
+    bool "fusectl filesystem (Android vold bring-up)"
+    depends on KFEAT_FS
+    default y
+    help
+      Enable the fusectl mount ABI (crate `fusectl`, `mount -t fusectl`).
+      Android's vold enumerates /sys/fs/fuse/connections with a C++
+      directory_iterator; without the type the mount fails ENODEV and the
+      iterator throws an uncaught filesystem_error, aborting vold
+      (reboot,vold-failed). Bring-up: an empty connections directory; real
+      FUSE connection control stays out of scope.
+
+endmenu

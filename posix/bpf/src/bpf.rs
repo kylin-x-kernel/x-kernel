@@ -19,17 +19,16 @@ use kbpf::uapi::bpf_attach_type::BPF_CGROUP_DEVICE as BPF_CGROUP_DEVICE_ATTACH_T
 // directly — the generated constants carry `u32`, so they work as `match`
 // patterns without an alias layer.
 use kbpf::uapi::bpf_cmd::{
-    BPF_LINK_CREATE, BPF_MAP_CREATE, BPF_MAP_FREEZE, BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM,
-    BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD, BPF_OBJ_PIN, BPF_PROG_GET_FD_BY_ID, BPF_PROG_GET_NEXT_ID,
-    BPF_PROG_LOAD, BPF_PROG_TEST_RUN,
+    BPF_LINK_CREATE, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM, BPF_MAP_FREEZE, BPF_MAP_GET_NEXT_KEY,
+    BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM, BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD, BPF_OBJ_PIN,
+    BPF_PROG_GET_FD_BY_ID, BPF_PROG_GET_NEXT_ID, BPF_PROG_LOAD, BPF_PROG_TEST_RUN,
 };
 #[cfg(feature = "cgroup2")]
 use kbpf::uapi::bpf_cmd::{BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_QUERY};
 #[cfg(feature = "cgroup2")]
 use kbpf::uapi::defines::{BPF_F_ALLOW_MULTI, BPF_F_ALLOW_OVERRIDE, BPF_F_QUERY_EFFECTIVE};
 use kbpf::uapi::{
-    bpf_map_type::BPF_MAP_TYPE_ARRAY,
-    bpf_map_update_flags::BPF_ANY as BPF_ANY_FLAG,
+    bpf_anon_bpf_f_no_prealloc::{BPF_F_RDONLY, BPF_F_WRONLY},
     bpf_prog_type::{
         BPF_PROG_TYPE_CGROUP_DEVICE, BPF_PROG_TYPE_CGROUP_SOCK, BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
         BPF_PROG_TYPE_CGROUP_SOCKOPT, BPF_PROG_TYPE_CGROUP_SYSCTL, BPF_PROG_TYPE_EXT,
@@ -255,26 +254,52 @@ pub fn sys_bpf(cmd: i32, attr_ptr: usize, size: u32) -> KResult<isize> {
         return bpf_prog_query(attr_ptr, size).map(|()| 0);
     }
 
-    // The remaining implemented commands sit behind Linux's `bpf_capable()`
-    // gate; this kernel has no unprivileged-bpf configuration.
+    // `BPF_PROG_ATTACH`/`BPF_PROG_DETACH` check capability per attach type
+    // inside the handler: cgroup-device needs `bpf_capable()`, cgroup inet
+    // (ingress/egress) needs only `bpf_net_capable()` — Android netd holds
+    // `CAP_NET_ADMIN` alone and must attach its trafficcontroller skb programs
+    // (G32). Handle them before the general gate.
+    #[cfg(feature = "cgroup2")]
+    if cmd_u == BPF_PROG_ATTACH {
+        return bpf_prog_attach(attr_ptr, size).map(|()| 0);
+    }
+    #[cfg(feature = "cgroup2")]
+    if cmd_u == BPF_PROG_DETACH {
+        return bpf_prog_detach(attr_ptr, size).map(|()| 0);
+    }
+
+    // Linux does NOT gate these commands behind `bpf_capable()`: they operate
+    // on an already-open object fd (permission is the fd's `FMODE_CAN_READ/
+    // WRITE`, checked per-command) or resolve a pinned path by inode permission
+    // (`BPF_OBJ_GET`). Android `netd` holds only `CAP_NET_ADMIN` (no `CAP_BPF`/
+    // `CAP_SYS_ADMIN`) yet must `BPF_OBJ_GET` the bpfloader-pinned maps and
+    // lookup/update elements; gating them here made netd's trafficcontroller
+    // fail with EPERM and exit, restarting zygote (G32). Handle them before the
+    // capability gate, matching kernel/bpf/syscall.c (map_lookup_elem et al.
+    // check `map_get_sys_perms`, bpf_obj_get checks the path inode).
+    match cmd_u {
+        BPF_MAP_LOOKUP_ELEM => return bpf_map_lookup_elem(attr_ptr, size),
+        BPF_MAP_UPDATE_ELEM => return bpf_map_update_elem(attr_ptr, size),
+        BPF_MAP_DELETE_ELEM => return bpf_map_delete_elem(attr_ptr, size),
+        BPF_MAP_GET_NEXT_KEY => return bpf_map_get_next_key(attr_ptr, size),
+        BPF_OBJ_GET => return bpf_obj_get(attr_ptr, size),
+        BPF_OBJ_GET_INFO_BY_FD => return bpf_obj_get_info_by_fd(attr_ptr, size),
+        BPF_PROG_TEST_RUN => return bpf_prog_test_run(attr_ptr, size),
+        _ => {}
+    }
+
+    // The remaining commands create/load/pin/attach objects and sit behind
+    // Linux's `bpf_capable()` gate; this kernel has no unprivileged-bpf
+    // configuration.
     let cred = kprocess::current_cred();
     if !cred.has_cap(kcred::CAP_BPF) && !cred.has_sys_admin() {
         return Err(KError::OperationNotPermitted);
     }
     match cmd_u {
         BPF_MAP_CREATE => bpf_map_create(attr_ptr, size),
-        BPF_MAP_LOOKUP_ELEM => bpf_map_lookup_elem(attr_ptr, size),
-        BPF_MAP_UPDATE_ELEM => bpf_map_update_elem(attr_ptr, size),
         BPF_PROG_LOAD => bpf_prog_load(attr_ptr, size),
         BPF_OBJ_PIN => bpf_obj_pin(attr_ptr, size),
-        BPF_OBJ_GET => bpf_obj_get(attr_ptr, size),
-        BPF_PROG_TEST_RUN => bpf_prog_test_run(attr_ptr, size),
-        BPF_OBJ_GET_INFO_BY_FD => bpf_obj_get_info_by_fd(attr_ptr, size),
         BPF_MAP_FREEZE => bpf_map_freeze(attr_ptr, size),
-        #[cfg(feature = "cgroup2")]
-        BPF_PROG_ATTACH => bpf_prog_attach(attr_ptr, size).map(|()| 0),
-        #[cfg(feature = "cgroup2")]
-        BPF_PROG_DETACH => bpf_prog_detach(attr_ptr, size).map(|()| 0),
         #[cfg(feature = "cgroup2")]
         BPF_LINK_CREATE => bpf_link_create(attr_ptr, size),
         BPF_PROG_GET_NEXT_ID => bpf_prog_get_next_id(attr_ptr, size),
@@ -295,11 +320,7 @@ fn bpf_map_create(attr_ptr: usize, size: u32) -> KResult<isize> {
     }
 
     let attr = UserConstPtr::<BpfMapCreateAttrPrefix>::from(attr_ptr).read_vm()?;
-    if attr.map_type != BPF_MAP_TYPE_ARRAY
-        || attr.key_size != size_of::<u32>() as u32
-        || attr.value_size == 0
-        || attr.max_entries == 0
-    {
+    if !bpffs::is_supported_map_type(attr.map_type) {
         return Err(KError::OperationNotSupported);
     }
 
@@ -331,13 +352,9 @@ fn bpf_map_lookup_elem(attr_ptr: usize, size: u32) -> KResult<isize> {
     }
 
     let map = kprocess::current_files().get_file_private::<BpfMap>(attr.map_fd as _)?;
-    if map.map_type() != BPF_MAP_TYPE_ARRAY || map.key_size() != size_of::<u32>() as u32 {
-        return Err(KError::OperationNotSupported);
-    }
-
-    let key = UserConstPtr::<u32>::from(attr.key as usize).read_vm()?;
+    let key = UserConstPtr::<u8>::from(attr.key as usize).load_vm_vec(map.key_size() as _)?;
     let mut value = vec![0; map.value_size() as usize];
-    map.lookup_elem(key, &mut value)?;
+    map.lookup_elem_bytes(&key, &mut value)?;
     UserPtr::<u8>::from(attr.value as usize).write_vm_slice(&value)?;
     Ok(0)
 }
@@ -351,18 +368,59 @@ fn bpf_map_update_elem(attr_ptr: usize, size: u32) -> KResult<isize> {
     }
 
     let attr = UserConstPtr::<BpfMapElemAttrPrefix>::from(attr_ptr).read_vm()?;
-    if attr.key == 0 || attr.value == 0 || attr.flags != u64::from(BPF_ANY_FLAG) {
+    if attr.key == 0 || attr.value == 0 {
         return Err(KError::InvalidInput);
     }
 
     let map = kprocess::current_files().get_file_private::<BpfMap>(attr.map_fd as _)?;
-    if map.map_type() != BPF_MAP_TYPE_ARRAY || map.key_size() != size_of::<u32>() as u32 {
-        return Err(KError::OperationNotSupported);
-    }
-
-    let key = UserConstPtr::<u32>::from(attr.key as usize).read_vm()?;
+    let key = UserConstPtr::<u8>::from(attr.key as usize).load_vm_vec(map.key_size() as _)?;
     let value = UserConstPtr::<u8>::from(attr.value as usize).load_vm_vec(map.value_size() as _)?;
-    map.update_elem(key, &value)?;
+    map.update_elem_bytes(&key, &value, attr.flags)?;
+    Ok(0)
+}
+
+fn bpf_map_delete_elem(attr_ptr: usize, size: u32) -> KResult<isize> {
+    if attr_ptr == 0 {
+        return Err(KError::InvalidInput);
+    }
+    if (size as usize) < size_of::<BpfMapLookupElemAttrPrefix>() {
+        return Err(KError::InvalidInput);
+    }
+    // delete uses the same {map_fd, _pad, key} prefix as lookup.
+    let attr = UserConstPtr::<BpfMapLookupElemAttrPrefix>::from(attr_ptr).read_vm()?;
+    if attr.key == 0 {
+        return Err(KError::InvalidInput);
+    }
+    let map = kprocess::current_files().get_file_private::<BpfMap>(attr.map_fd as _)?;
+    let key = UserConstPtr::<u8>::from(attr.key as usize).load_vm_vec(map.key_size() as _)?;
+    map.delete_elem_bytes(&key)?;
+    Ok(0)
+}
+
+fn bpf_map_get_next_key(attr_ptr: usize, size: u32) -> KResult<isize> {
+    if attr_ptr == 0 {
+        return Err(KError::InvalidInput);
+    }
+    if (size as usize) < BPF_MAP_LOOKUP_ELEM_MIN_ATTR_SIZE {
+        return Err(KError::InvalidInput);
+    }
+    // get_next_key uses {map_fd, _pad, key, next_key}; `key` may be NULL
+    // (return the first key). The prefix through `key` matches lookup, and
+    // `next_key` occupies the lookup `value` slot.
+    let attr = UserConstPtr::<BpfMapLookupElemAttrPrefix>::from(attr_ptr).read_vm()?;
+    if attr.value == 0 {
+        return Err(KError::InvalidInput);
+    }
+    let map = kprocess::current_files().get_file_private::<BpfMap>(attr.map_fd as _)?;
+    let key_size = map.key_size() as usize;
+    let prev = if attr.key == 0 {
+        None
+    } else {
+        Some(UserConstPtr::<u8>::from(attr.key as usize).load_vm_vec(key_size)?)
+    };
+    let mut next = vec![0u8; key_size];
+    map.get_next_key_bytes(prev.as_deref(), &mut next)?;
+    UserPtr::<u8>::from(attr.value as usize).write_vm_slice(&next)?;
     Ok(0)
 }
 
@@ -450,7 +508,6 @@ fn bpf_obj_pin(attr_ptr: usize, size: u32) -> KResult<isize> {
     }
     let pathname = load_pathname(attr.pathname)?;
     let file = kprocess::current_files().get_file(attr.bpf_fd as _)?;
-    let program = BpfProgram::from_file(&file)?;
 
     let fs_struct = kprocess::current_fs_context();
     let fs = fs_struct.lock();
@@ -458,13 +515,25 @@ fn bpf_obj_pin(attr_ptr: usize, size: u32) -> KResult<isize> {
     let (parent, name) = Filename::new(pathname.as_str())
         .parent_at(fs.root(), fs.pwd(), LookupIntent::Open, &cred)?
         .into_normal()?;
-    bpffs::pin_program(&parent, name.as_str(), program, &cred)?;
+    // The fd may name a program or a map; pin whichever it carries.
+    if let Some(program) = bpffs::program_from_file(&file) {
+        bpffs::pin_program(&parent, name.as_str(), program, &cred)?;
+    } else if let Some(map) = bpffs::map_from_file(&file) {
+        bpffs::pin_map(&parent, name.as_str(), map, &cred)?;
+    } else {
+        return Err(KError::InvalidInput);
+    }
     Ok(0)
 }
 
 fn bpf_obj_get(attr_ptr: usize, size: u32) -> KResult<isize> {
     let attr = read_obj_attr(attr_ptr, size)?;
-    if attr.file_flags != 0 {
+    // Linux accepts BPF_F_RDONLY/BPF_F_WRONLY (BPF_OBJ_FLAG_MASK) to request a
+    // read-only/write-only fd; netd's trafficcontroller gets pinned programs
+    // with BPF_F_RDONLY. Rejecting any nonzero flag here made it fail EINVAL
+    // (G32). The bring-up fd is always read/write; the requested access mode is
+    // not enforced (documented limitation).
+    if attr.file_flags & !(BPF_F_RDONLY | BPF_F_WRONLY) != 0 {
         return Err(KError::InvalidInput);
     }
     let pathname = load_pathname(attr.pathname)?;
@@ -479,8 +548,14 @@ fn bpf_obj_get(attr_ptr: usize, size: u32) -> KResult<isize> {
         LookupFlags::follow(),
         &cred,
     )?;
-    let program = bpffs::program_from_location(&location)?;
-    let fd = kprocess::current_files().add_file(program.into_file(cred)?, true)?;
+    // A pinned location may hold a program or a map.
+    let file = if let Ok(program) = bpffs::program_from_location(&location) {
+        program.into_file(cred)?
+    } else {
+        let map = bpffs::map_from_location(&location)?;
+        map.into_file(cred)?
+    };
+    let fd = kprocess::current_files().add_file(file, true)?;
     Ok(fd as isize)
 }
 
@@ -521,7 +596,23 @@ fn bpf_obj_get_info_by_fd(attr_ptr: usize, size: u32) -> KResult<isize> {
         return Err(KError::InvalidInput);
     }
 
-    let program = kprocess::current_files().get_file_private::<BpfProgram>(attr.bpf_fd as _)?;
+    let file = kprocess::current_files().get_file(attr.bpf_fd as _)?;
+    if let Some(map) = bpffs::map_from_file(&file) {
+        // `struct bpf_map_info` prefix: type, id, key_size, value_size,
+        // max_entries, map_flags (Linux `include/uapi/linux/bpf.h`).
+        let mut info = [0u8; 24];
+        info[0..4].copy_from_slice(&map.map_type().to_ne_bytes());
+        info[8..12].copy_from_slice(&map.key_size().to_ne_bytes());
+        info[12..16].copy_from_slice(&map.value_size().to_ne_bytes());
+        info[16..20].copy_from_slice(&map.max_entries().to_ne_bytes());
+        info[20..24].copy_from_slice(&map.flags().to_ne_bytes());
+        let info_len = (attr.info_len as usize).min(info.len());
+        UserPtr::<u8>::from(attr.info as usize).write_vm_slice(&info[..info_len])?;
+        UserPtr::<u32>::from(attr_ptr + 4).write_vm(info.len() as u32)?;
+        return Ok(0);
+    }
+
+    let program = bpffs::program_from_file(&file).ok_or(KError::BadFileDescriptor)?;
     let info_len = (attr.info_len as usize).min(BPF_PROG_INFO_PREFIX_SIZE);
     let mut info = [0u8; BPF_PROG_INFO_PREFIX_SIZE];
     info[BPF_PROG_INFO_TYPE_OFFSET..BPF_PROG_INFO_TYPE_OFFSET + 4]
@@ -584,7 +675,8 @@ fn bind_program_map_values(insns: &[u8]) -> KResult<Arc<[BpfProgramMapValue]>> {
             continue;
         }
 
-        let map = kprocess::current_files().get_file_private::<BpfMap>(map_fd as _)?;
+        let file = kprocess::current_files().get_file(map_fd as _)?;
+        let map = bpffs::map_from_file(&file).ok_or(KError::BadFileDescriptor)?;
         values.push(BpfProgramMapValue::new(map_id, map.snapshot_values()));
     }
 
@@ -673,6 +765,134 @@ fn is_cgroup_device_attach_type(attach_type: u32) -> bool {
 }
 
 #[cfg(feature = "cgroup2")]
+fn is_cgroup_inet_attach_type(attach_type: u32) -> bool {
+    // All cgroup sock/inet attach types the netd trafficcontroller and system
+    // server use (ingress/egress, sock_create/ops, bind/connect/post_bind,
+    // sendmsg/recvmsg, sysctl, get/setsockopt). cgroup-device (6) has its own
+    // store; the non-cgroup types (sk_skb 4/5, sk_msg 7, lirc 16, flow 17) are
+    // excluded.
+    matches!(
+        attach_type,
+        0 | 1 | 2 | 3 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 18 | 19 | 20 | 21 | 22
+    )
+}
+
+#[cfg(feature = "cgroup2")]
+/// Bring-up cgroup inet (ingress/egress) BPF attachment store.
+///
+/// Android `netd`'s trafficcontroller attaches `BPF_PROG_TYPE_CGROUP_SKB`
+/// programs to the root cgroup's `BPF_CGROUP_INET_INGRESS`/`EGRESS` hooks and
+/// queries them via `BPF_PROG_QUERY`. The device-only store rejects those
+/// attach types with `EINVAL`, which made trafficcontroller initialization fail
+/// and netd exit (restarting zygote, G32). This records the attachments so
+/// query/attach/detach succeed; the programs are not actually executed on the
+/// packet path (no ingress/egress hook is wired), which is a documented bring-up
+/// limitation — traffic accounting is inert, but netd stays up.
+mod inet {
+    use alloc::{
+        collections::BTreeMap,
+        sync::{Arc, Weak},
+        vec::Vec,
+    };
+
+    use bpffs::BpfProgram;
+    use kcgroup::Cgroup;
+    use kerrno::{KError, KResult};
+    use ksync::{Mutex, static_lock};
+
+    struct InetState {
+        cgroup: Weak<Cgroup>,
+        flags: u32,
+        progs: Vec<Arc<BpfProgram>>,
+    }
+
+    static_lock! {
+        static INET_PROGRAMS: Mutex<BTreeMap<(usize, u32), InetState>> =
+            Mutex::new(BTreeMap::new());
+    }
+
+    fn key(target: &Arc<Cgroup>, attach_type: u32) -> (usize, u32) {
+        (Arc::as_ptr(target) as usize, attach_type)
+    }
+
+    pub(super) fn attach(
+        target: &Arc<Cgroup>,
+        program: &Arc<BpfProgram>,
+        attach_type: u32,
+        flags: u32,
+    ) -> KResult<()> {
+        let mut progs = INET_PROGRAMS.lock();
+        let entry = progs
+            .entry(key(target, attach_type))
+            .or_insert_with(|| InetState {
+                cgroup: Arc::downgrade(target),
+                flags: 0,
+                progs: Vec::new(),
+            });
+        if entry.flags != flags {
+            return Err(KError::OperationNotPermitted);
+        }
+        // BPF_F_ALLOW_MULTI (1) appends; NONE/OVERRIDE replace.
+        if flags & 1 == 0 {
+            entry.progs.clear();
+        } else if entry.progs.iter().any(|p| p.id() == program.id()) {
+            return Err(KError::InvalidInput);
+        }
+        entry.flags = flags;
+        entry.progs.push(program.clone());
+        Ok(())
+    }
+
+    pub(super) fn detach(
+        target: &Arc<Cgroup>,
+        attach_type: u32,
+        prog_id: Option<u32>,
+    ) -> KResult<()> {
+        let mut progs = INET_PROGRAMS.lock();
+        let Some(state) = progs.get_mut(&key(target, attach_type)) else {
+            return Err(KError::NotFound);
+        };
+        match prog_id {
+            Some(id) => {
+                let before = state.progs.len();
+                state.progs.retain(|p| p.id() != id);
+                if state.progs.len() == before {
+                    return Err(KError::NotFound);
+                }
+            }
+            None => state.progs.clear(),
+        }
+        Ok(())
+    }
+
+    pub(super) fn query(target: &Arc<Cgroup>, attach_type: u32) -> (Vec<u32>, u32) {
+        let progs = INET_PROGRAMS.lock();
+        match progs.get(&key(target, attach_type)) {
+            Some(state) if state.cgroup.strong_count() > 0 => {
+                (state.progs.iter().map(|p| p.id()).collect(), state.flags)
+            }
+            _ => (Vec::new(), 0),
+        }
+    }
+}
+
+#[cfg(feature = "cgroup2")]
+/// Resolves a descriptor to a cgroup inet (CGROUP_SKB) program for the
+/// ingress/egress hooks. Mirrors `program_from_fd_typed` but accepts the skb
+/// program type the trafficcontroller loads.
+fn program_from_fd_inet(fd: i32) -> KResult<Arc<BpfProgram>> {
+    let file = kprocess::current_files().get_file(fd)?;
+    let program = BpfProgram::from_file(&file)
+        .or_else(|_| bpffs::program_from_file(&file).ok_or(KError::BadFileDescriptor))?;
+    // Accept the cgroup program types attached to the inet/sock hooks: SKB(8),
+    // SOCK(9), SOCK_OPS(13), SOCK_ADDR(18), SYSCTL(23), SOCKOPT(25).
+    if !matches!(program.prog_type(), 8 | 9 | 13 | 18 | 23 | 25) {
+        return Err(KError::InvalidInput);
+    }
+    Ok(program)
+}
+
+#[cfg(feature = "cgroup2")]
 /// Resolves a cgroup2 descriptor to its cgroup object.
 ///
 /// Requires a current process thread: the descriptor is looked up in the
@@ -714,8 +934,22 @@ fn program_from_fd_typed(fd: i32) -> KResult<Arc<BpfProgram>> {
 /// and are rejected with `EINVAL`.
 fn bpf_prog_attach(attr_ptr: usize, size: u32) -> KResult<()> {
     let attr = read_attr_bounded::<BpfCgroupAttr>(attr_ptr, size)?;
-    if !is_cgroup_device_attach_type(attr.attach_type) {
+    let is_device = is_cgroup_device_attach_type(attr.attach_type);
+    let is_inet = is_cgroup_inet_attach_type(attr.attach_type);
+    if !is_device && !is_inet {
         return Err(KError::InvalidInput);
+    }
+    // Linux gates cgroup-device attach by `bpf_capable()` and cgroup inet
+    // attach by `bpf_net_capable()`; netd attaches inet programs with only
+    // `CAP_NET_ADMIN`.
+    let cred = kprocess::current_cred();
+    let capable = if is_inet {
+        cred.has_cap(kcred::CAP_NET_ADMIN) || cred.has_sys_admin()
+    } else {
+        cred.has_cap(kcred::CAP_BPF) || cred.has_sys_admin()
+    };
+    if !capable {
+        return Err(KError::OperationNotPermitted);
     }
     if attr.replace_bpf_fd != 0 || attr.relative_fd != 0 || attr.expected_revision != 0 {
         return Err(KError::InvalidInput);
@@ -729,6 +963,10 @@ fn bpf_prog_attach(attr_ptr: usize, size: u32) -> KResult<()> {
     }
 
     let target = cgroup_for_fd(attr.target_fd)?;
+    if is_inet {
+        let program = program_from_fd_inet(attr.attach_bpf_fd)?;
+        return inet::attach(&target, &program, attr.attach_type, attr.attach_flags);
+    }
     let program = program_from_fd_typed(attr.attach_bpf_fd)?;
     device::attach(&target, &program, attr.attach_flags)
 }
@@ -744,8 +982,19 @@ fn bpf_prog_attach(attr_ptr: usize, size: u32) -> KResult<()> {
 /// revision input is not modelled.
 fn bpf_prog_detach(attr_ptr: usize, size: u32) -> KResult<()> {
     let attr = read_attr_bounded::<BpfCgroupAttr>(attr_ptr, size)?;
-    if !is_cgroup_device_attach_type(attr.attach_type) {
+    let is_device = is_cgroup_device_attach_type(attr.attach_type);
+    let is_inet = is_cgroup_inet_attach_type(attr.attach_type);
+    if !is_device && !is_inet {
         return Err(KError::InvalidInput);
+    }
+    let cred = kprocess::current_cred();
+    let capable = if is_inet {
+        cred.has_cap(kcred::CAP_NET_ADMIN) || cred.has_sys_admin()
+    } else {
+        cred.has_cap(kcred::CAP_BPF) || cred.has_sys_admin()
+    };
+    if !capable {
+        return Err(KError::OperationNotPermitted);
     }
     if attr.attach_flags != 0 || attr.relative_fd != 0 {
         return Err(KError::InvalidInput);
@@ -757,6 +1006,12 @@ fn bpf_prog_detach(attr_ptr: usize, size: u32) -> KResult<()> {
     let target = cgroup_for_fd(attr.target_fd)?;
     if attr.expected_revision != 0 {
         return Err(KError::Stale);
+    }
+    if is_inet {
+        let prog_id = program_from_fd_inet(attr.attach_bpf_fd)
+            .ok()
+            .map(|p| p.id());
+        return inet::detach(&target, attr.attach_type, prog_id);
     }
     match program_from_fd_typed(attr.attach_bpf_fd) {
         Ok(program) => device::detach(&target, program.id()),
@@ -809,7 +1064,9 @@ fn bpf_prog_query(attr_ptr: usize, size: u32) -> KResult<()> {
         return Err(KError::OperationNotPermitted);
     }
     let attr = read_attr_bounded::<BpfProgQueryAttr>(attr_ptr, size)?;
-    if !is_cgroup_device_attach_type(attr.attach_type) {
+    let is_device = is_cgroup_device_attach_type(attr.attach_type);
+    let is_inet = is_cgroup_inet_attach_type(attr.attach_type);
+    if !is_device && !is_inet {
         return Err(KError::InvalidInput);
     }
     let query_flags = attr.query_flags;
@@ -820,7 +1077,11 @@ fn bpf_prog_query(attr_ptr: usize, size: u32) -> KResult<()> {
     let target = cgroup_for_fd(attr.target_fd)?;
     // One controller-lock acquisition for the whole answer: flags and ids
     // describe a single attachment state, not two.
-    let (ids, attach_flags) = device::query(&target, query_flags & BPF_F_QUERY_EFFECTIVE != 0);
+    let (ids, attach_flags) = if is_inet {
+        inet::query(&target, attr.attach_type)
+    } else {
+        device::query(&target, query_flags & BPF_F_QUERY_EFFECTIVE != 0)
+    };
 
     // Linux writes the outputs into the user union regardless of the
     // declared size; `revision` is only produced when the caller declared

@@ -86,9 +86,12 @@ Action::from_ret ── highest_priority ── Decision{Allow,Errno,KillProcess
 
 ## Boundaries and non-goals
 
-- `SECCOMP_RET_USER_NOTIF` / `SECCOMP_GET_NOTIF_SIZES` /
-  `SECCOMP_RET_TRACE` are not implemented (they are enumerated as `UserNotif`/`Trace`, and the syscall layer maps them to
-  `ENOSYS`, failing closed).
+- `SECCOMP_RET_USER_NOTIF` / `SECCOMP_RET_TRACE` execution is not implemented
+  (they are enumerated as `UserNotif`/`Trace`, and the syscall layer maps them
+  to `ENOSYS`, failing closed). `SECCOMP_GET_NOTIF_SIZES` is now answered by
+  `ksyscall` with the real UAPI structure sizes; the listener fd and the
+  block/wake path that would execute `USER_NOTIF` are recorded in
+  `core/ksyscall/WIRING.md` (they need `kprocess`/`kfd` cooperation).
 - `TRAP` cannot deliver a user callback, so, like an unknown action, it is handled with the strictest priority,
   and dispatch terminates the thread with `SIGSYS` (fail closed).
 - There is no cBPF-to-kernel-eBPF translation and no eBPF verifier; per-instruction interpretation plus install-time validation is enough to satisfy

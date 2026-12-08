@@ -2,7 +2,10 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::sync::{Arc, Weak};
+use alloc::{
+    string::String,
+    sync::{Arc, Weak},
+};
 use core::{mem::MaybeUninit, task::Waker};
 
 use char_driver::CharDevice;
@@ -16,6 +19,7 @@ use kerrno::KResult;
 use klazy::Once;
 use kspin::SpinNoPreempt;
 use ktime_types::TimeSpan;
+use kvfs::{CharacterDeviceRegistration, DeviceId, cdev_add_named};
 use kworkng::DelayedWorkHandle;
 
 use super::{Tty, TtyKind};
@@ -278,6 +282,39 @@ fn new_n_tty() -> KResult<Arc<NTtyDriver>> {
         connection.poll_input(waker)?;
     }
     Ok(tty)
+}
+
+static SERIAL_DEVICES: Once<KResult<[CharacterDeviceRegistration; 1]>> = Once::new();
+
+/// Registers the native serial console as the Linux `ttyS0` alias (major 4,
+/// minor 64), returning its cdev-owned identity so devfs can publish
+/// `/dev/ttyS0`.
+///
+/// Android passes `console=ttyS0` and its init/console service opens
+/// `/dev/ttyS0`; `/dev/console` (major 5, minor 1) already reaches this same
+/// native terminal, but the `ttyS0` node is the name userspace expects. The
+/// alias shares the native terminal object, so it carries the same serial
+/// input/output, session and line discipline — not a second hardware port.
+///
+/// Requires sleepable task context (devfs mount). Initialization is cached;
+/// registration conflicts propagate from KVFS.
+///
+/// # Errors
+/// Propagates native-terminal preparation failure and cdev registration errors.
+pub fn register_fixed_serial_devices() -> KResult<[CharacterDeviceRegistration; 1]> {
+    SERIAL_DEVICES
+        .call_once(|| {
+            let console = native_tty()?;
+            let reg = cdev_add_named(
+                DeviceId::new(4, 64),
+                String::from("ttyS0"),
+                String::from("tty"),
+                console,
+            )?;
+            info!("ttyS0: native serial console registered as 4:64");
+            Ok([reg])
+        })
+        .clone()
 }
 
 unittest::path_mod_test!(tests, "../../ut-tests/tty_ntty.rs");

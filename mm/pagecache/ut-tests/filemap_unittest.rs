@@ -323,7 +323,9 @@ fn readonly_no_access_publishes_neither_leaf_nor_content_token() {
 #[def_test]
 fn readonly_mapping_lifetime_does_not_require_the_content_lock() {
     let cache = MappingPages::new();
-    let pin = cache.pin_folio_or_create(0, |read| read.complete(Ok(()))).unwrap();
+    let pin = cache
+        .pin_folio_or_create(0, |read| read.complete(Ok(())))
+        .unwrap();
     let folio = cache.state.lock().entries.get(&0).unwrap().clone();
     let mut table = PageTable::try_new().unwrap();
     let mut edit = table.modify();
@@ -331,11 +333,80 @@ fn readonly_mapping_lifetime_does_not_require_the_content_lock() {
     let content = folio.lock().unwrap();
     // SAFETY: the fixture owns its file extent and isolated inactive page table.
     // Publication only clones lifetime protection and never accesses page bytes.
-    let token = unsafe {
-        pin.map_readonly(&mut edit, address, MappingFlags::USER | MappingFlags::READ)
-    }.unwrap().unwrap();
+    let token =
+        unsafe { pin.map_readonly(&mut edit, address, MappingFlags::USER | MappingFlags::READ) }
+            .unwrap()
+            .unwrap();
     assert!(token.matches_paddr(edit.query(address).unwrap().0));
     edit.unmap(address).unwrap();
     edit.try_finish().unwrap();
     drop(content);
+}
+
+#[def_test]
+fn nonblocking_folio_signals_wouldblock_for_locked_or_pending_read_in() {
+    use alloc::sync::Arc;
+
+    use ksync::Mutex;
+
+    let cache = MappingPages::new();
+    // Retain the read-in completion token so the folio stays locked after the
+    // nonblocking submission, mirroring an in-flight asynchronous bio.
+    let pending: Arc<Mutex<Option<FolioRead>>> = Arc::new(Mutex::new(None));
+    let sink = pending.clone();
+    // First nonblocking access: the folio is absent, created non-uptodate, the
+    // read-in is submitted (token retained) and WouldBlock is returned so the
+    // demand fault retries outside the address-space (MmSpace) mutex.
+    let submitted = cache.with_folio_or_create_nonblocking(
+        0,
+        move |read| {
+            *sink.lock() = Some(read);
+            Ok(())
+        },
+        |_| Ok(()),
+    );
+    assert!(matches!(submitted, Err(KError::WouldBlock)));
+    // The folio is locked by the retained token: a second nonblocking access
+    // must signal WouldBlock rather than block under the caller's mutex. This
+    // is the folio-lock <-> address-space-mutex ABBA break.
+    let busy = cache.with_folio_or_create_nonblocking(0, |read| read.complete(Ok(())), |_| Ok(()));
+    assert!(matches!(busy, Err(KError::WouldBlock)));
+    // Complete the read-in (unlock + uptodate), as the async bio completion does.
+    pending.lock().take().unwrap().complete(Ok(())).unwrap();
+    // The nonblocking access now succeeds without blocking.
+    let ready = cache.with_folio_or_create_nonblocking(0, |read| read.complete(Ok(())), |_| Ok(()));
+    assert!(ready.is_ok());
+    cache.truncate_final().unwrap();
+}
+
+#[def_test]
+fn nonblocking_pin_signals_wouldblock_for_pending_read_in() {
+    use alloc::sync::Arc;
+
+    use ksync::Mutex;
+
+    let cache = MappingPages::new();
+    // Retain the read-in token so the folio stays locked after the nonblocking
+    // pin submission, mirroring an in-flight asynchronous bio on the private
+    // read-only file pin path (mmap APK/libcrypto code pages).
+    let pending: Arc<Mutex<Option<FolioRead>>> = Arc::new(Mutex::new(None));
+    let sink = pending.clone();
+    // First nonblocking pin: folio absent, created non-uptodate, read-in
+    // submitted (token retained), WouldBlock returned so the private demand
+    // fault retries outside the address-space (MmSpace) mutex.
+    let submitted = cache.pin_folio_or_create_nonblocking(0, move |read| {
+        *sink.lock() = Some(read);
+        Ok(())
+    });
+    assert!(matches!(submitted, Err(KError::WouldBlock)));
+    // Folio locked by the retained token: a second nonblocking pin must signal
+    // WouldBlock rather than block under the caller's mutex (ABBA break).
+    let busy = cache.pin_folio_or_create_nonblocking(0, |read| read.complete(Ok(())));
+    assert!(matches!(busy, Err(KError::WouldBlock)));
+    // Complete the read-in (unlock + uptodate) as the async bio completion does.
+    pending.lock().take().unwrap().complete(Ok(())).unwrap();
+    // The nonblocking pin now succeeds without blocking.
+    let ready = cache.pin_folio_or_create_nonblocking(0, |read| read.complete(Ok(())));
+    assert!(ready.is_ok());
+    cache.truncate_final().unwrap();
 }

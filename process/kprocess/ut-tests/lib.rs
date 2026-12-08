@@ -495,6 +495,28 @@ pub(crate) fn process_with_address_space(
 }
 
 #[def_test(serial)]
+fn test_ptrace_child_registry_and_tracer_exit_release() {
+    let init = ensure_init();
+    let tracer = init.fork(7700);
+    let tracee = init.fork(7701);
+
+    // Attaching records the tracee in the tracer's ptrace-child list (idempotent).
+    tracer.attach_ptrace_child(&tracee);
+    tracer.attach_ptrace_child(&tracee);
+    assert_eq!(tracer.ptrace_children().len(), 1);
+    assert!(tracer.ptrace_children().iter().any(|c| c.pid() == 7701));
+
+    // Detach removes it.
+    tracer.detach_ptrace_child(&tracee);
+    assert!(tracer.ptrace_children().is_empty());
+
+    // Tracer exit releases every attached tracee so none stays parked forever.
+    tracer.attach_ptrace_child(&tracee);
+    tracer.release_ptrace_children();
+    assert!(tracer.ptrace_children().is_empty());
+}
+
+#[def_test(serial)]
 fn test_process_lifecycle() {
     let init = ensure_init();
     assert!(INIT_PROC.get().is_some());

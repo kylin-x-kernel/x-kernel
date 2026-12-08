@@ -11,7 +11,7 @@ use block::{BlockDevice, BlockOpenMode, DriverError};
 use kerrno::{KError, LinuxError};
 use kpoll::{IoEvents, PollContext, PollRegisterError};
 use ksync::static_lock;
-use memaddr::PhysAddrRange;
+use memaddr::{PhysAddrRange, VirtAddr};
 
 use crate::{
     DeviceId, FMode, FallocateFlags, FileOperations, Mutex, NodeFlags, NodeType, VfsError, VfsFile,
@@ -341,6 +341,10 @@ impl FileOperations for ChrdevFileOperations {
 
     fn release(&self, inode: &VfsInode, file: &VfsFile) -> VfsResult<()> {
         self.ops.release(inode, file)
+    }
+
+    fn flush(&self, file: &VfsFile) -> VfsResult<()> {
+        self.ops.flush(file)
     }
 
     /// Polls an open device file through the backend's poll handler.
@@ -806,6 +810,49 @@ pub trait MmapMapper {
     fn offset(&self) -> usize {
         0
     }
+
+    /// User virtual address the mmap syscall resolved for this mapping.
+    ///
+    /// The syscall layer resolves the address before invoking the device, so
+    /// devices that must record or validate the exact range (Binder's one-copy
+    /// arena) read it here instead of resolving a second address. The default
+    /// `0` means "this mapper does not expose the resolved address"; production
+    /// mappers override it.
+    fn start(&self) -> VirtAddr {
+        VirtAddr::from(0)
+    }
+
+    /// Length in bytes the mmap syscall resolved for this mapping.
+    ///
+    /// Default `0` means "not exposed by this mapper"; see [`Self::start`].
+    fn length(&self) -> usize {
+        0
+    }
+
+    /// Establish a Binder one-copy receive arena backing.
+    ///
+    /// The concrete mapper records a shared-anonymous runtime plus the VMA
+    /// overrides the arena requires (user read-only, fork-excluded, populated);
+    /// the syscall layer installs the VMA. The device must not install a VMA
+    /// itself: the syscall already holds the address-space mapping lock.
+    ///
+    /// Default: `Unsupported` for mappers/devices without arena semantics.
+    fn map_binder_arena(&mut self) -> VfsResult<()> {
+        Err(KError::Unsupported)
+    }
+
+    /// Map a backing file different from the opened device fd (ashmem).
+    ///
+    /// Linux ashmem swaps `vma->vm_file` to the region's memfd; this hook lets
+    /// the mapper build the runtime against `file` while the VMA metadata also
+    /// references it. `max_prot_bits` is the region's Linux `PROT_*` mask; the
+    /// mapper intersects it with the syscall's protection so the mapping can
+    /// never exceed the mask.
+    ///
+    /// Default: `Unsupported` for mappers/devices without backing-file swap.
+    fn map_backing_file(&mut self, _file: Arc<VfsFile>, _max_prot_bits: u32) -> VfsResult<()> {
+        Err(KError::Unsupported)
+    }
 }
 
 /// Trait for device file backend operations.
@@ -854,6 +901,17 @@ pub trait DeviceFileOps: Send + Sync {
     /// Devices that bind resources to an open file — via per-fd private data
     /// installed in [`open`](Self::open) — use this hook to tear them down.
     fn release(&self, _inode: &VfsInode, _file: &VfsFile) -> VfsResult<()> {
+        Ok(())
+    }
+
+    /// Called on every `close()` of a descriptor referring to this open file
+    /// description, before the last-reference [`release`](Self::release).
+    ///
+    /// Unlike `release`, this runs even while another thread holds the file
+    /// (for example parked in an ioctl). Devices whose blocking operations must
+    /// be woken when a descriptor is closed — Linux `binder_flush` wakes threads
+    /// parked in `BINDER_WRITE_READ` — use this hook to signal those waiters.
+    fn flush(&self, _file: &VfsFile) -> VfsResult<()> {
         Ok(())
     }
 

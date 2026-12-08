@@ -301,3 +301,69 @@ fn memory_peak_write_zero_resets_only_the_visible_peak() {
     assert_eq!(peak.write(b"1\n"), Ok(2));
     assert_eq!(child.memory_controller().unwrap().memcg().peak(), 0);
 }
+
+#[cfg(feature = "psi")]
+#[def_test]
+fn memory_pressure_reports_shape_and_accepts_triggers() {
+    let root = CgroupNamespace::new().root();
+    root.set_subtree_control(ControllerKind::Memory, true)
+        .unwrap();
+    let _child = root.create_child("memory-pressure").unwrap();
+    let super_block = crate::new_cgroup2fs(root.clone(), SuperBlockFlags::empty()).unwrap();
+    let root_path = Mount::new_root(&super_block).root_path();
+    let file = open_writable_test_file(&root_path, "memory-pressure/memory.pressure");
+
+    let mut bytes = [0; 256];
+    let count = file.read(&mut bytes).unwrap();
+    let text = core::str::from_utf8(&bytes[..count]).unwrap();
+    assert!(text.contains("some avg10="));
+    assert!(text.contains("full avg10="));
+
+    // A well-formed trigger command is accepted; a malformed one is EINVAL.
+    let cmd = b"some 10000 1000000\n";
+    assert_eq!(file.write(cmd), Ok(cmd.len()));
+    assert_eq!(file.write(b"bogus"), Err(VfsError::InvalidInput));
+}
+
+#[def_test]
+fn v1_compat_mount_projects_tasks_and_v1_knobs() {
+    let root = CgroupNamespace::new().root();
+    let v1_sb = crate::mount::new_v1_compat_for_test(root.clone(), SuperBlockFlags::empty()).unwrap();
+    let fs = v1_sb.private::<Arc<SimpleFs>>().unwrap();
+    let state = fs.private::<crate::state::CgroupFsState>().unwrap();
+    let node = state.node(root.clone()).unwrap();
+
+    // v1 membership is `tasks`; the v1 controller knobs carry their legacy names
+    // and are present without any subtree_control handshake.
+    for name in [
+        "tasks",
+        "cpus",
+        "mems",
+        "cpu.shares",
+        "cpu.uclamp.latency_sensitive",
+        "blkio.bfq.weight",
+        "blkio.group_idle",
+        "memory.limit_in_bytes",
+        "memory.swappiness",
+        "notify_on_release",
+    ] {
+        assert!(node.file(name).is_some(), "v1 mount must expose {name}");
+    }
+
+    // The unified v2 view does not expose the v1-only `tasks` file.
+    let v2_sb = crate::new_cgroup2fs(root, SuperBlockFlags::empty()).unwrap();
+    let v2_fs = v2_sb.private::<Arc<SimpleFs>>().unwrap();
+    let v2_state = v2_fs.private::<crate::state::CgroupFsState>().unwrap();
+    let v2_node = v2_state.node(state.view_root().clone()).unwrap();
+    assert!(v2_node.file("tasks").is_none());
+
+    // A v1 knob accepts a cross-UID write (world-writable bring-up surface) and
+    // reads back its default; `tasks` opens writable for non-root callers.
+    let root_path = Mount::new_root(&v1_sb).root_path();
+    let cpus = open_writable_test_file(&root_path, "cpus");
+    let mut bytes = [0; 32];
+    let count = cpus.read(&mut bytes).unwrap();
+    assert_eq!(core::str::from_utf8(&bytes[..count]).unwrap(), "0-3\n");
+    assert_eq!(cpus.write(b"0-1\n"), Ok(4));
+    let _tasks = open_writable_test_file(&root_path, "tasks");
+}

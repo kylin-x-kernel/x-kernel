@@ -453,6 +453,21 @@ the 1 → 2 → 1 → 0 pairing, keep newly published `need_resched`, and still
 honor disable-count and exception-context entry limits. No extra cross-CPU
 reentry flag or shared lock was added.
 
+## Pressure-stall sink boundary
+
+`psi::register_stall_sink` accepts a plain function pointer once (`klazy::Once`);
+a later call cannot replace it. The sink is invoked with IRQs masked, from the
+scheduler state-change path, and possibly under the `POPULATION` spinlock. It
+must be lock-free, non-blocking and allocation-free, and must not schedule,
+unwind or reenter the scheduler — the same contract as the scheduler trace hooks.
+`POPULATION` is a leaf lock taken after the run-queue scheduler lock and never
+held while acquiring another lock.
+
+The sampler adds no `unsafe`. Per-task stall membership uses idempotent atomic
+RMWs whose previous value gates every global counter change, so a state note
+racing a concurrent wake cannot underflow or leak a population count; `Exited`
+additionally clears any mark whose RAII guard was not unwound.
+
 ## Unsafe inventory
 
 ### `run_queue/mod.rs`: per-CPU raw mutable references and the registry

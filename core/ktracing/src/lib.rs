@@ -24,7 +24,7 @@ use ktracepoint::{
 };
 use memaddr::{PAGE_SIZE_4K, VirtAddr};
 
-const TRACE_RECORD_CAPACITY: usize = 4096;
+const TRACE_RECORD_CAPACITY: usize = 16384;
 const MAX_RECORD_BYTES: usize = 64;
 const TASK_NAME_BYTES: usize = 16;
 
@@ -231,9 +231,33 @@ pub fn trace_point_manager() -> &'static TracingEventsManager<TraceRawLock, Kops
         )]
         let manager =
             global_init_events::<TraceRawLock, Kops>().expect("failed to initialize trace events");
-        ktask::register_sched_trace_hooks(trace_sched_wakeup, trace_sched_switch);
+        ktask::register_sched_trace_hooks(sched_wakeup_hook, sched_switch_hook);
         manager
     })
+}
+
+/// Scheduler wakeup hook: drop idle/internal wakeups (trace_id 0).
+///
+/// The timer tick wakes the per-CPU idle task every tick; those events carry no
+/// task-level stall information and would evict the useful wake/switch history
+/// from the bounded ring within ~100ms. Task↔idle transitions are kept by the
+/// switch hook so a task's last run/block remains visible.
+fn sched_wakeup_hook(woken_tid: u64) {
+    if woken_tid != 0 {
+        trace_sched_wakeup(woken_tid);
+    }
+}
+
+/// Scheduler switch hook: drop idle→idle (and internal→internal) switches.
+///
+/// Both endpoints having trace_id 0 means no named task ran or blocked; the
+/// event is per-tick noise. Switches with at least one nonzero endpoint are
+/// recorded so the ring retains when each task last ran (`next_tid`) and last
+/// blocked (`prev_tid` + `prev_state`).
+fn sched_switch_hook(prev_tid: u64, next_tid: u64, prev_state: u64) {
+    if prev_tid != 0 || next_tid != 0 {
+        trace_sched_switch(prev_tid, next_tid, prev_state);
+    }
 }
 
 /// Dump current trace pipe records in parsed text format.

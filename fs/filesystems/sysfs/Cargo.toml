@@ -11,6 +11,7 @@ documentation.workspace = true
 
 [dependencies]
 block.workspace = true
+fs_block.workspace = true
 kalloc-types.workspace = true
 kdevice.workspace = true
 kerrno.workspace = true

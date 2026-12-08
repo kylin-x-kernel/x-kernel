@@ -42,6 +42,51 @@ The prepared entry is transferred to `new_user_task` after clone preparation,
 without adding another callback allocation beyond the rollback boundary.
 Stack and other legacy allocations are unchanged.
 
+## Ptrace inspection subset
+
+`task/ptrace.rs` implements `ptrace(2)` as a read-only inspection subset aimed at
+Android `crash_dump64`, which attaches to a crashing thread to build a tombstone
+(abort message + backtrace). `PTRACE_TRACEME`/`ATTACH`/`SEIZE` authorize the tracer
+through `kprocess::ptrace::check_attach_real_creds_access` and record the tracer
+TID on the target; `PTRACE_GETREGS`/`GETREGSET` (`NT_PRSTATUS`)/`GETSIGINFO` export
+the stop-state snapshot published by the user-return runtime
+(`kprocess::Thread::publish_ptrace_regs`/`publish_ptrace_siginfo`);
+`PTRACE_PEEKDATA`/`PEEKTEXT` read one word from the tracee address space (remote
+`MmSpace::read`, or a fault-protected user copy for a same-process target) and
+`PTRACE_PEEKUSR` reads one register slot. `PTRACE_DETACH` clears the attachment.
+Stop/resume requests (`INTERRUPT`/`CONT`/`SYSCALL`/`SETOPTIONS`) and
+`GETEVENTMSG` are accepted as no-ops because the crashing tracee is already
+blocked waiting for the dumper; full single-step/ptrace-stop semantics are not
+modelled. The register snapshot is gated by `xkernel.ptrace_regs=1` (ptrace
+tombstones) or `xkernel.snaponly=1` (the G56 owner-stack probe), both default off,
+so the user-return hot path pays nothing in a normal boot. The snapshot is
+retained while the thread is blocked, so its RSP names the user stack at the
+blocking syscall entry — the source `dump_one_userstack` scans.
+
+`PTRACE_SEIZE`/`ATTACH` also register the tracee in the tracer's ptrace-child list
+(`Process::attach_ptrace_child`), and `PTRACE_CONT`/`DETACH` clear the tracee's
+signal-stop and wake its resume event. A ptrace-attached tracee that receives a
+fatal signal enters a signal-delivery-stop in the user-return signal path
+(`posix/process::ptrace_signal_stop`) instead of terminating: it records the
+stopping signal, wakes the tracer's `waitpid`, and blocks on its resume event
+until the tracer continues (suppress the signal) or detaches (terminate).
+`wait4`/`waitid` scan the tracer's ptrace children for a stopped tracee and report
+`WIFSTOPPED` (`(signo << 8) | 0x7f`, not reaped), registering on
+`Process::ptrace_child_event` alongside `child_exit_event`; a tracer with ptrace
+children but no real children blocks for a stop rather than failing `ECHILD`.
+This is gated by attachment (`ptrace_tracer != 0`), so the untraced fatal-signal
+and wait paths are unchanged.
+
+## Tombstone capture
+
+`tombcap.rs` (`xkernel.tombcap=1`, default off) copies the tombstone text straight
+out of `crash_dump64`'s `write`/`writev` payload into the kernel log (`TOMBCAP`),
+so the ART CHECK "Check failed:" abort message and the Nterp decline backtrace are
+observable without a working guest adb/tombstoned pipeline (offline during the
+crash loop). Match is by current task name (`crash_dump64`/`crash_dump32` spawn
+many short-lived pids); the copy is bounded per record (4 KiB) and by a total
+report budget, and the disabled hot path pays one relaxed atomic load.
+
 ## Test Layout
 
 Guest cases and exec/exit-tail fixtures live in `ut-tests/`, mounted at their
@@ -454,6 +499,20 @@ process identity.
   thread group instead of failing; concurrent `exec` serializes on the process
   `exec` gate.
 
+## Android core-ABI subset (rseq / membarrier / seccomp notif)
+
+- `sync/rseq.rs` implements `rseq(2)` registration/unregistration with a global
+  `tid -> RseqState` registry (a bring-up bridge; the preferred end state is a
+  field on `kprocess::Thread`). The critical-section abort hook,
+  `cpu_id` publication and exit cleanup are integration work — see `WIRING.md`.
+- `sync/membarrier.rs` advertises and accepts the expedited commands and their
+  registration counterparts as ordered no-ops, justified by syscall/context-
+  switch serialization; `SYNC_CORE` and deprecated `GLOBAL` are refused. The
+  exact IPI/scheduler barrier is integration work — see `WIRING.md`.
+- `task/seccomp.rs` answers `SECCOMP_GET_NOTIF_SIZES` with the real UAPI
+  structure sizes. `USER_NOTIF`/`TRACE` execution (listener fd + block/wake)
+  still fails closed with `ENOSYS`; the contract is in `WIRING.md`.
+
 ## Non-goals
 
 `ksyscall` does not:
@@ -780,8 +839,14 @@ the parsed enum to its existing supported set; MONOTONIC_RAW sleep still returns
 OperationNotSupported. Raw signed values remain available for diagnostics only.
 Timerfd creation maps the accepted enum to the backend's `TimerFdClock`, which
 is retained through construction and arming; raw ABI IDs do not enter the backend.
+`parse_timerfd_clock_id` additionally accepts the timerfd-only alarm clocks
+`CLOCK_REALTIME_ALARM`(8) and `CLOCK_BOOTTIME_ALARM`(9), mapping them to the
+Realtime/Boottime domains: bring-up has no suspend path, so an alarm timer fires
+on its base clock and only the wakeup-source accounting is missing. The alarm
+IDs stay rejected by `clock_gettime/getres/settime/nanosleep` (Linux-faithful);
+Android `AlarmManagerService`/`health@2.1` need them for `timerfd_create`.
 `ut-tests/time_clock_id.rs` checks ABI identity, negative/unknown rejection before
-user-memory access and operation-specific restrictions.
+user-memory access, operation-specific restrictions and the alarm-clock mapping.
 
 ### Kernel log read-back (`syslog`)
 
@@ -852,3 +917,122 @@ Order of operations and failure handling:
 
 The return value is the number of bytes copied (`isize`), so `dmesg`,
 `dmesg -c` and `dmesg -r` work unchanged.
+
+## Boot-stall diagnostics (gated, default off)
+
+Three cmdline-gated probes localize an Android boot stall without perturbing the
+hot path when disabled (each is a single cached relaxed-atomic load):
+
+- `xkernel.g42log=1` (`g42cap`): copies the first ≤512 bytes of user
+  `write`/`writev`/`sendto`/`sendmsg` payloads (fault-protected `osvm` reads) and
+  prints those carrying boot-progress markers (`OnBootPhase`, `Watchdog`,
+  `Subject:`, `Long monitor`, ART `runtime.cc` thread-dump lines). This recovers
+  system_server's logcat-only diagnostics on the kernel console. The first four
+  iovecs of a vectored write are inspected (liblog splits header/body).
+- `xkernel.g42futex=1` (`sync::futex`): traces timed futex wait entry/return
+  (tid, uaddr, timeout, result) so a timeout that never fires is visible. The
+  gate is cached at init (`register_g42_futex_trace`), never parsed per wait.
+- `xkernel.g42snap=1` (`memtrace`): the periodic heap monitor also calls
+  `ktask::trigger_task_snapshot` every 60 s, dumping every task's symbolized
+  kernel backtrace (needs `KFEAT_SNAPSHOT`/`KFEAT_SYMTAB`). This pins a silent
+  task to its exact blocking syscall (binder reply wait, folio bit wait, PI
+  futex, page-fault admission).
+
+All three are read-only with respect to user/kernel state and emit console
+output only; they retain no per-call allocation. See
+`docs/android/xkernel-boot-gap.md` §63 for the G42 stall analysis they produced.
+
+### Sched wake/switch history in the stall snapshot
+
+`xkernel.schedtrace=1` (requires `xkernel.snaponly=1` or `xkernel.memtrace=1`)
+arms the `ktracing` `sched_wakeup`/`sched_switch` tracepoints from the spawned
+`ksnaponly`/`kmemtrace` task before its sleep window, so the bounded 16384-event
+ring holds the history leading into the stall. Arming runs in sleepable task
+context because event enablement patches kernel text through the address-space
+mutex (`ktracing::write_event_enable`); it must not be moved to early initcall
+or IRQ context.
+
+The one-shot snapshot (`snapshot_oneshot`, and the `xkernel.snapat=N` window of
+the periodic monitor) ends with `dump_sched_trace()`: a `[sched]` stats line
+(retained/overwritten/oversized/uninitialized counters from
+`ktracing::trace_capture_stats()`) followed by every parsed ring record prefixed
+`[sched] `. This lets the PMS-style lock-holder diagnosis distinguish the three
+wake failure classes directly from the snapshot log: no `sched_wakeup` for the
+holder (nobody woke it), a wakeup without a following `sched_switch` into it
+(woke but never ran), or repeated wake/park cycles without progress (lost or
+ineffective wake). With the gate off the dump prints a single disabled notice
+and never initializes tracing. Per-event capture is the allocation-free
+`ktracing` ring path; the gate defaults off so the boot hot path is unperturbed.
+
+### ART monitor-owner user stacks (`dump_owner_stacks`)
+
+The PMS-style deadlock holder keeps a Java monitor while blocked in
+`epoll_wait`/binder (not a futex waiter), so its Java call chain is only visible
+on its *user* stack. `dump_futex_owners` → `dump_art_thread_map` →
+`dump_user_stacks` → `dump_owner_stacks` resolve each thread's ART
+`Thread*` from its persistent FS_BASE (`posix_process::g43inv::fs_base_for_tid`,
+recorded per user-return under `xkernel.snaponly=1`), keep the plausible ART
+owners (`*(fs_base+0x38)` heap pointer, small `thin_lock_thread_id`, matching OS
+tid), and scan their user stacks for executable return addresses. Those oat code
+addresses are reverse-looked-up offline (`/tmp/xksvc/revlookup.py`, runtime base =
+the `services.odex` executable VMA start from `dump_exe_mappings`) to name the
+method holding the lock, feeding a targeted oat patch.
+
+`dump_one_userstack` takes the user RSP from the thread's retained ptrace register
+snapshot (`ptrace_regs()[REG_RSP]`). Two regressions previously zeroed its output:
+
+- **RSP source gate mismatch.** The snapshot was published only under
+  `xkernel.ptrace_regs=1`, but the snaponly probe sets `xkernel.snaponly=1`
+  without that flag, so `ptrace_regs()` was `None` for every thread and all dumps
+  returned false (0 lines) while the snaponly-gated FS_BASE map still resolved
+  (`artthread ok`). The runtime now publishes the snapshot under either gate
+  (`posix/process::runtime::publish_ptrace_snapshot`); a blocked thread's last
+  trap is its blocking syscall entry, so the retained RSP is the live stack.
+- **No-fault stack read.** `MmSpace::read` is no-fault: it fails on any
+  non-present page, and a blocked/idle thread's stack pages may be reclaimed or
+  never demand-populated. A single read also straddles pages when RSP is
+  unaligned, so one missing page aborted the whole scan. The dump now reads
+  page-granular and fault-resolves each missing page (`read_user_slice` →
+  `LiveAddressSpace::resolve_page_fault(READ)`), which is legal in the sleepable
+  snapshot ktask (the MM mutex is dropped before resolving). A page that still
+  cannot be read is skipped, not fatal to the scan. The scan spans 32 KiB above
+  RSP (clamped to the user canonical boundary) and retains up to 200 return
+  addresses: the deepest libart native frames sit just above RSP, while the
+  `services.odex` boot-task caller chain (`startOtherServices → systemReady →
+  binder call`) is 8-16 KiB higher and was missed by the old 4 KiB window.
+
+### Futex-uaddr → Java-monitor identity (`dump_monitor_identity`)
+
+The owner-stack dump names *where* a holder blocks, but not *which lock* a waiter
+waits on. `dump_monitor_identity` (called from `snapshot_oneshot` and the
+`xkernel.snapat=N` window) resolves the identity of every contended futex word,
+distinguishing the three kinds that all surface as `wait_futex → sys_futex`:
+
+- **`kind=park`** — the uaddr equals the waiter's own `art::Thread + 56`
+  (`tls32_.park_state_`): `LockSupport.park` / java.util.concurrent AQS
+  (`CompletableFuture.get`, `CountDownLatch.await`, …), **not** a Java monitor.
+  The expected word is `kNoPermitWaiterWaiting = 2`.
+- **`kind=fat-monitor`** — the uaddr is `&Monitor::monitor_lock_.state_and_contenders_`
+  (ART inflates a contended thin lock to a fat monitor; the blocking futex is on the
+  monitor, never on the object lock word). The decode is confirmed structurally: the
+  guarded object's lock word must be fat (`(word>>30)&3 == 1`) and encode the same
+  `monitor_id`. It then prints the guarded object address, its class descriptor
+  (`object → klass_@+0 → Class::name_@+28 → String`), and the owner OS tid
+  (`Monitor::monitor_lock_.exclusive_owner_`).
+- **`kind=object-lockword`** (defensive) / **`kind=other`** — bionic libc
+  mutex/condvar (`expected = 0xfffffffe` or small counts) or other native futex.
+
+Offsets are taken **relative to the futex uaddr** (`exclusive_owner_` @ +4, `owner_`
+Thread* @ +32, `obj_` GcRoot @ +44, `monitor_id_` @ +112), which is independent of the
+`art::Mutex`/`BaseMutex` prefix size (vptr + zero-size contention log). Heap
+references are decompressed unshifted/unpoisoned first (the release image maps the
+managed heap below 4 GiB), with legacy `<<3` and negated fallbacks, each validated by
+a fat-lock-word/monitor-id match or a sane class descriptor so a wrong candidate is
+rejected. Layouts were verified against the image's ART (Android 12 / API 32,
+`sc-release`); see `docs/android/xkernel-boot-gap.md` §97 for the source citations and
+the decisive result (the PMS "mLock circular wait" is falsified: main parks on AQS,
+the handler idles holding no monitor). `dump_park_blocker_objects` additionally scans
+the parked system_server main thread's stack for 32-bit compressed heap references to
+name the AQS/boot-task object it awaits. All reads reuse the fault-resolving
+`read_user_slice`; the probe is observation-only, gated by `KFEAT_MEMTRACE`, no
+`unsafe`.

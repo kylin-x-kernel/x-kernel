@@ -10,7 +10,8 @@
 
 mod futex;
 mod membarrier;
+mod rseq;
 
 pub(crate) use futex::{FutexWaitRestartBlock, resume_futex_wait};
 
-pub(crate) use self::{futex::*, membarrier::*};
+pub(crate) use self::{futex::*, membarrier::*, rseq::*};

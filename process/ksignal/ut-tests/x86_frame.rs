@@ -32,3 +32,17 @@ fn signal_context_rejects_kernel_or_noncanonical_return_addresses() {
         }
     }
 }
+
+#[def_test]
+fn fault_address_is_recorded_in_cr2_for_fault_handlers() {
+    let user = UserContext::new(0x1000, memaddr::VirtAddr::from_usize(0x2000), 0);
+    let mut frame = MContext::new(&user);
+    // A fresh context has no fault address (non-fault signals leave CR2 zero).
+    assert_eq!(frame.gregs[MContext::REG_CR2], 0);
+    // Linux exposes the page-fault address in uc_mcontext.gregs[REG_CR2] so an
+    // ART-style SIGSEGV handler can recover it alongside siginfo.si_addr.
+    frame.set_fault_addr(0x7fff_0000_0000);
+    assert_eq!(frame.gregs[MContext::REG_CR2], 0x7fff_0000_0000_i64);
+    // Recording the fault address must not disturb the validated return state.
+    assert!(frame.validate().is_ok());
+}

@@ -43,12 +43,15 @@ mod elf_image;
 mod elf_mem_loader;
 mod loader;
 mod lru_cache;
+mod vdso;
+mod vdso_image;
 
 #[cfg(unittest)]
 pub use elf_image::tests::executable_bytes as test_executable_bytes;
 pub use filemap::PrivateFileViewSpec;
 #[cfg(unittest)]
 pub use loader::PartialInstallProbe;
+pub use vdso::{VdsoProvider, install_vdso_provider, map_vdso};
 
 pub use self::{
     elf_mem_loader::load_user_elf_image,

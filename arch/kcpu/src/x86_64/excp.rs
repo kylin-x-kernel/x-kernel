@@ -57,6 +57,12 @@ fn x86_trap_handler(tf: &mut ExceptionContext) {
     let _tf_guard = crate::ExceptionContextGuard::new(tf);
     match tf.vector as u8 {
         PAGE_FAULT_VECTOR => handle_page_fault(tf),
+        DEBUG_VECTOR => {
+            // G43 hardware watchpoint #DB taken in kernel mode (rare: DR0 holds a
+            // user TLS slot). Acknowledge DR6 so the debug status does not latch;
+            // user-mode watchpoint hits are handled in the user-return loop.
+            let _ = super::g43wp::on_debug_exception(tf.rip, 0, tf.rbx, tf.rcx, tf.rax);
+        }
         BREAKPOINT_VECTOR => debug!("#BP @ {:#x} ", tf.rip),
         GENERAL_PROTECTION_FAULT_VECTOR => {
             panic!(

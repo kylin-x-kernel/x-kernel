@@ -11,6 +11,7 @@ description = "Process management for X-Kernel"
 [features]
 tee = ["dep:tee_task_iface"]
 tipc = ["dep:tipc_handle"]
+aosp-selinux = ["dep:kselinux"]
 
 [dependencies]
 kalloc-types.workspace = true
@@ -48,6 +49,7 @@ memaddr.workspace = true
 memspace.workspace = true
 tee_task_iface = { workspace = true, optional = true }
 tipc_handle = { workspace = true, optional = true }
+kselinux = { workspace = true, optional = true }
 weak-map.workspace = true
 unittest.workspace = true
 

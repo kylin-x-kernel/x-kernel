@@ -97,6 +97,10 @@ bitflags::bitflags! {
         const FIXED_NOREPLACE = MAP_FIXED_NOREPLACE;
         /// Don't use a file.
         const ANONYMOUS = MAP_ANONYMOUS;
+        /// Restrict the mapping to the low 2 GiB of the address space (x86-64).
+        /// ART uses this for the non-moving space so compressed references fit
+        /// in a 32-bit offset.
+        const MAP_32BIT = 0x40;
         /// Stack segment should grow down.
         const GROWSDOWN = MAP_GROWSDOWN;
         /// Legacy ignored flag.
@@ -205,6 +209,10 @@ impl MmapFlags {
 
     fn is_anonymous(self) -> bool {
         self.contains(Self::ANONYMOUS)
+    }
+
+    fn is_32bit(self) -> bool {
+        self.contains(Self::MAP_32BIT)
     }
 
     fn is_hugetlb(self) -> bool {
@@ -367,6 +375,8 @@ impl MmapRequest {
         let is_fixed = matches!(self.flags.addr_policy(), AddrPolicy::Fixed);
         let start = if is_fixed {
             hint
+        } else if self.flags.is_32bit() {
+            aspace.mmap_resolve_addr_low32(length_bytes, page_size as usize)?
         } else {
             aspace.mmap_resolve_addr(
                 hint,
@@ -641,7 +651,7 @@ pub fn sys_mmap(
                     observer: mapping.observer(),
                     invalidate,
                 };
-                let (vma, runtime) = if request.map_type.is_shared() {
+                let outcome = if request.map_type.is_shared() {
                     mmap_shared_file(req)?
                 } else {
                     mmap_private_file(FileMmapRequest {
@@ -649,15 +659,15 @@ pub fn sys_mmap(
                         ..req
                     })?
                 };
-                length = vma.size();
-                Some((vma, runtime))
+                length = outcome.vma.size();
+                Some((outcome.vma, outcome.runtime, outcome.populate))
             }
         };
 
-        if let Some((vma, runtime)) = file_vma {
+        if let Some((vma, runtime, populate)) = file_vma {
             mapping.aspace_mut().map_runtime_vma(
                 vma.with_noreserve(request.flags.contains(MmapFlags::NORESERVE)),
-                false,
+                populate,
                 runtime,
             )?;
         } else {
@@ -780,7 +790,7 @@ pub fn sys_mremap(
                 // Linux unmaps the fixed destination before charging the
                 // retained source for MREMAP_DONTUNMAP, even on admission failure.
                 mapping.aspace_mut().unmap(target_addr, new_size)?;
-                source = mapping.aspace().resolve_mremap_source(addr, old_size)?;
+                source = mapping.aspace_mut().resolve_mremap_source(addr, old_size)?;
                 check_address_space_limit(mapping.aspace(), new_size, None, address_space_limit)?;
             }
             let retained = if mremap_flags.keeps_source_mapping() {

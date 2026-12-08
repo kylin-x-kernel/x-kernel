@@ -258,6 +258,20 @@ fn init_scheduler_with_cpu_num(cpu_num: usize) {
 
     crate::run_queue::init();
 
+    // G43 wakeup preemption protection (Linux sched_wakeup_granularity
+    // analogue): `xkernel.wakeprotect_us=N` gives a freshly-woken task N µs of
+    // protected runtime so it can finish a user-space critical section (ART
+    // mutator re-acquisition) before a peer preempts it. Default off.
+    if let Some(us) = khal::firmware::cmdline()
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .find_map(|arg| arg.strip_prefix("xkernel.wakeprotect_us="))
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        ksched::set_wake_protect_ns(us.saturating_mul(1_000));
+        info!("  wakeup preemption protection: {us}us");
+    }
+
     info!("  use Fair/Idle class arbitrator.");
 }
 
@@ -693,6 +707,18 @@ pub fn signal_task(task: &KtaskRef) {
             true,
         );
     }
+}
+
+/// Reports whether the current task has an unblockable termination request
+/// (`SIGKILL` / `exit_group`) pending, without consuming it.
+///
+/// Killable waits recheck this after each wake to decide whether to return
+/// early. Kernel tasks without a user runtime return false.
+pub fn current_fatal_signal_pending() -> bool {
+    current_may_uninit().is_some_and(|task| {
+        task.user_runtime()
+            .is_some_and(|runtime| runtime.fatal_signal_pending())
+    })
 }
 
 /// Spawns a PID-less kernel worker thread with the given parameters.

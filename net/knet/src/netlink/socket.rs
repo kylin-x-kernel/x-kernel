@@ -11,9 +11,10 @@ use kio::prelude::*;
 use kpoll::{IoEvents, PollContext, PollRegisterError, PollSet, Pollable};
 
 use super::{
-    NETLINK_AUDIT, NETLINK_GROUP_COUNT, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, NLM_F_ACK,
-    NLM_F_REQUEST, NLMSG_HDR_LEN, NLMSG_MIN_TYPE, NetlinkAddr, NetlinkPacket, NetlinkRxQueue,
-    NetlinkSocketInner, UEVENT_SEQNUM, port,
+    NETLINK_AUDIT, NETLINK_GROUP_COUNT, NETLINK_INET_DIAG, NETLINK_KOBJECT_UEVENT,
+    NETLINK_NETFILTER, NETLINK_NFLOG, NETLINK_ROUTE, NLM_F_ACK, NLM_F_REQUEST, NLMSG_HDR_LEN,
+    NLMSG_MIN_TYPE, NetlinkAddr, NetlinkPacket, NetlinkRxQueue, NetlinkSocketInner, UEVENT_SEQNUM,
+    port,
     rtnetlink::{
         build_ack_response, build_error_response_with_cap, handle_rtnetlink_request_with_cred,
         normalize_reply_ports,
@@ -516,6 +517,40 @@ impl NetlinkSocket {
             // `NLMSG_ERROR` ack. A caller that set `NLM_F_ACK` waits for that
             // reply, so every rejection must be acknowledged.
             let responses = self.push_audit_replies(&request, audit);
+            self.push_responses(responses);
+        } else if matches!(
+            self.inner.protocol,
+            NETLINK_INET_DIAG | NETLINK_NFLOG | NETLINK_NETFILTER
+        ) {
+            // Sink protocols with no kernel subsystem (sock_diag / nflog /
+            // nfnetlink). netd's SkDestroyListener and NFLogListener bind and
+            // send configuration here; the requests are inert. Ack any message
+            // that set `NLM_F_ACK` with a zero-error `NLMSG_ERROR` so an
+            // ack-waiting sender does not block; `NLM_F_REQUEST`-only sends
+            // (netd's `cfgCmdPfUnbind`) are swallowed silently.
+            let mut responses = Vec::new();
+            let mut remaining = request.as_slice();
+            while let Some(header) = NlMsgHeader::read(remaining) {
+                let message_len = header.len as usize;
+                if message_len < NLMSG_HDR_LEN || message_len > remaining.len() {
+                    break;
+                }
+                if header.flags & NLM_F_ACK != 0 {
+                    let data = build_ack_response(remaining);
+                    if !data.is_empty() {
+                        responses.push(NetlinkPacket {
+                            from: NetlinkAddr { pid: 0, groups: 0 },
+                            data,
+                            credentials: None,
+                        });
+                    }
+                }
+                let step = align(message_len).min(remaining.len());
+                if step == 0 {
+                    break;
+                }
+                remaining = &remaining[step..];
+            }
             self.push_responses(responses);
         } else {
             // Linux always ends `netlink_sendmsg` with a unicast to the

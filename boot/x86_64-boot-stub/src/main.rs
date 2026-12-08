@@ -84,15 +84,23 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 /// pointers, and the physical image containing this stub must stay valid until
 /// control is transferred to the loaded kernel image.
 unsafe extern "C" fn rust_entry(magic: usize, mbi: usize, source_image_paddr: usize) -> ! {
-    let (loaded, protocol, protocol_info_paddr, rsdp_paddr, cmdline) = if magic == MAGIC as usize {
-        let (loaded, protocol, protocol_info_paddr, rsdp_paddr) =
-            load_multiboot_kernel(mbi, source_image_paddr);
-        (loaded, protocol, protocol_info_paddr, rsdp_paddr, None)
-    } else if magic == X86_LINUX_BOOT_MAGIC as usize {
-        load_linuxboot_kernel(mbi, source_image_paddr)
-    } else {
-        panic!("unsupported boot magic {magic:#x}");
-    };
+    let (loaded, protocol, protocol_info_paddr, rsdp_paddr, cmdline, ramdisk) =
+        if magic == MAGIC as usize {
+            let (loaded, protocol, protocol_info_paddr, rsdp_paddr) =
+                load_multiboot_kernel(mbi, source_image_paddr);
+            (
+                loaded,
+                protocol,
+                protocol_info_paddr,
+                rsdp_paddr,
+                None,
+                None,
+            )
+        } else if magic == X86_LINUX_BOOT_MAGIC as usize {
+            load_linuxboot_kernel(mbi, source_image_paddr)
+        } else {
+            panic!("unsupported boot magic {magic:#x}");
+        };
     let mut page_allocator = StaticPageAllocator { next: 0 };
     let pml4 = match build_page_tables(
         &mut page_allocator,
@@ -129,6 +137,13 @@ unsafe extern "C" fn rust_entry(magic: usize, mbi: usize, source_image_paddr: us
         }
         if let Some(cmdline) = cmdline {
             BOOT_INFO = BOOT_INFO.with_cmdline(cmdline.addr + PAGE_OFFSET, cmdline.len);
+        }
+        if let Some((addr, size)) = ramdisk {
+            // The initrd lives in physical RAM; expose it through the kernel
+            // direct map (PAGE_OFFSET) just like the command line. Its pages
+            // are reserved in load_linuxboot_elf_image so the loaded kernel
+            // image never overlaps them.
+            BOOT_INFO = BOOT_INFO.with_ramdisk(addr + PAGE_OFFSET, size);
         }
         switch_page_table(pml4, 0);
         jump_to_kernel(
@@ -184,6 +199,7 @@ fn load_linuxboot_kernel(
     usize,
     usize,
     Option<BootCmdline>,
+    Option<(usize, usize)>,
 ) {
     // SAFETY: `boot.S` reaches this path in two ways, and both hand over a
     // complete 4 KiB zeropage at `boot_params_paddr`:
@@ -215,6 +231,7 @@ fn load_linuxboot_kernel(
     let payload =
         unsafe { slice::from_raw_parts(payload_start as *const u8, payload_length as usize) };
 
+    let ramdisk = params.ramdisk_range();
     let loaded = load_linuxboot_elf_image(
         payload,
         params,
@@ -235,6 +252,7 @@ fn load_linuxboot_kernel(
         boot_params_paddr,
         params.acpi_rsdp_addr() as usize,
         cmdline,
+        ramdisk,
     )
 }
 
@@ -361,12 +379,17 @@ fn load_linuxboot_elf_image(
         let start = start as u64;
         (start & !0xfff, align_up(start + len as u64, 0x1000))
     });
+    let ramdisk_pages = params.ramdisk_range().map_or((0, 0), |(start, len)| {
+        let start = start as u64;
+        (start & !0xfff, align_up(start + len as u64, 0x1000))
+    });
     let reserved = [
         (
             boot_params_paddr,
             align_up(boot_params_paddr + 0x1000, 0x1000),
         ),
         cmdline_pages,
+        ramdisk_pages,
         (payload_start, align_up(payload_end, 0x1000)),
         (linked_image_start, align_up(linked_image_end, 0x1000)),
         (source_image_paddr, align_up(source_image_end, 0x1000)),

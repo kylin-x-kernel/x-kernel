@@ -25,6 +25,7 @@ use super::{
     excp::{IRQ_VECTOR_END, IRQ_VECTOR_START, LEGACY_SYSCALL_VECTOR, err_code_to_flags},
     gdt,
 };
+use crate::excp::PageFaultFlags;
 pub use crate::userspace_common::{ExceptionKind, ReturnReason};
 
 kcpu_slot::cpu_slot_cell! {
@@ -191,6 +192,28 @@ impl UserContext {
         self.gs_base = 0;
     }
 
+    /// Programs this thread's validated TLS base into hardware `FS_BASE`.
+    ///
+    /// G43 root cause: the previous per-CPU cache-skip (`if cache != fs_base`)
+    /// let a thread resume with a stale hardware `FS_BASE` — another thread's
+    /// TLS base — whenever the cache==hardware invariant was broken across
+    /// context switch/migration (`hw_fs != saved_fs` observed at ART nterp
+    /// faults). The thread then ran with the wrong `%fs`, so ART's
+    /// `RegisterAsLocked` held-store landed in the wrong thread's
+    /// `held_mutexes`, `IsInGeneratedCode` declined the implicit null check,
+    /// and system_server fell into a SIGSEGV crash loop.
+    ///
+    /// Always write the MSR on user return (Linux `switch_to` unconditionally
+    /// saves/restores FS). Local IRQs are masked by `run`, so nothing can
+    /// preempt between this write and user entry; the per-return `wrmsr` cost
+    /// is negligible versus a wrong-TLS crash. The cache is kept only as a
+    /// diagnostic record of the last base programmed on this CPU.
+    fn program_fs_base(&self) {
+        // SAFETY: `self.fs_base` is the validated user TLS base for this thread.
+        unsafe { karch::write_thread_pointer(self.fs_base as _) };
+        APPLIED_FS_BASE.store_current(self.fs_base);
+    }
+
     /// Enters user space.
     ///
     /// It restores the user registers and jumps to the user entry point
@@ -219,26 +242,57 @@ impl UserContext {
         karch::disable_local_irq();
 
         on_user_enter();
-        // The kernel does not use `FS_BASE`, and every path that changes the
-        // user bases (`arch_prctl`, exec, signal restore) updates these fields
-        // directly, so nothing needs to be read back from hardware. Only publish
-        // a base when this CPU is not already running with it, which makes a
-        // syscall loop on one task free of MSR accesses entirely.
-        if APPLIED_FS_BASE.load_current() != self.fs_base {
-            // SAFETY: `self.fs_base` is the validated user TLS base for this thread.
-            unsafe { karch::write_thread_pointer(self.fs_base as _) };
-            APPLIED_FS_BASE.store_current(self.fs_base);
-        }
-        if APPLIED_GS_BASE.load_current() != self.gs_base {
-            KernelGsBase::write(x86_64::VirtAddr::new_truncate(self.gs_base));
-            APPLIED_GS_BASE.store_current(self.gs_base);
-        }
 
-        // SAFETY: `enter_user` uses `&self.kernel_rsp` as its private frame and
-        // `self.tf` in place as the user trap stack. `self.tf` was initialized
-        // by `new()` or restored from validated signal state with user segment
-        // selectors, and the hardware trap frame stays inside `tf`.
-        unsafe { enter_user(self) };
+        const DEBUG_VECTOR: u8 = ExceptionVector::Debug as u8;
+        loop {
+            self.program_fs_base();
+            if APPLIED_GS_BASE.load_current() != self.gs_base {
+                KernelGsBase::write(x86_64::VirtAddr::new_truncate(self.gs_base));
+                APPLIED_GS_BASE.store_current(self.gs_base);
+            }
+            super::g43wp::arm(self.fs_base);
+            // G43 TF forward-trace: single-step the target thread's next
+            // instructions after the state-CAS watchpoint hit (KVM execute
+            // breakpoints do not fire, so RFLAGS.TF #DB DR6.BS traces the flow).
+            if super::g43wp::tf_should_arm(self.fs_base) {
+                self.rflags |= 0x100;
+            } else {
+                self.rflags &= !0x100;
+            }
+
+            // SAFETY: `enter_user` uses `&self.kernel_rsp` as its private frame and
+            // `self.tf` in place as the user trap stack. `self.tf` was initialized
+            // by `new()` or restored from validated signal state with user segment
+            // selectors, and the hardware trap frame stays inside `tf`.
+            unsafe { enter_user(self) };
+
+            // G43 hardware watchpoint #DB is a diagnostic trap, not a user signal:
+            // record the writing RIP and resume the same instruction stream without
+            // involving the signal path (zero console hot-path overhead).
+            if self.vector as u8 == DEBUG_VECTOR {
+                super::g43wp::capture_store_regs(
+                    self.rip,
+                    self.fs_base,
+                    self.rbx,
+                    self.rcx,
+                    self.rax,
+                );
+                let dbg_n = super::g43wp::dbg_count();
+                if dbg_n == 0 {
+                    log::warn!("G43WP runloop DEBUG vec rip={:#x}", self.rip);
+                }
+                if super::g43wp::on_debug_exception(
+                    self.rip,
+                    self.fs_base,
+                    self.rbx,
+                    self.rcx,
+                    self.rax,
+                ) {
+                    continue;
+                }
+            }
+            break;
+        }
 
         on_user_exit();
 
@@ -255,6 +309,21 @@ impl UserContext {
 
         let ret = match vector {
             PAGE_FAULT_VECTOR if let Ok(flags) = err_code_to_flags(self.error_code) => {
+                // G43: a user null-dereference (VA0) is the ART Nterp implicit
+                // null-check crash. Dump the held[72] write watchpoint ring so the
+                // RegisterAsLocked/RegisterAsUnlocked RIP sequence is captured.
+                if cr2 == 0 && flags.contains(PageFaultFlags::USER) && super::g43wp::enabled() {
+                    // Capture the runtime libart base from the Nterp fault RIP
+                    // (nterp_op_invoke_interface+0x40 = file offset 0x387340) so
+                    // file-offset exec breakpoints track ASLR. The futex return
+                    // RIP is in libc's syscall wrapper, not libart, so it cannot
+                    // serve as the libart base anchor.
+                    let rip = self.rip;
+                    if rip & 0xfffff == 0x87340 {
+                        super::g43wp::set_libart_base(rip.wrapping_sub(0x387340));
+                    }
+                    super::g43wp::dump();
+                }
                 ReturnReason::PageFault(va!(cr2), flags)
             }
             LEGACY_SYSCALL_VECTOR => ReturnReason::Syscall,

@@ -602,6 +602,16 @@ positive `SEGV_*`/`BUS_*` code. Generic kernel-originated delivery keeps
 `new_kernel`/`SI_KERNEL` semantics and must not be used for faults, because
 handlers that recover a fault rely on both `si_addr` and the precise code.
 
+On x86_64 the signal frame additionally exposes the faulting address in
+`uc_mcontext.gregs[REG_CR2]`. `setup_signal_frame` copies
+`SignalInfo::fault_address()` into the machine context via
+`MContext::set_fault_addr`, mirroring Linux's population of `thread.cr2` for
+synchronous faults. Non-fault signals leave CR2 zero. This lets a fault handler
+(such as ART's `FaultManager`, which converts implicit null-check traps in
+generated code into a Java `NullPointerException`) recover the address from the
+machine context as well as from `siginfo.si_addr`. `sigreturn` does not restore
+CR2 into the user context; it is handler-visible metadata only.
+
 No independently counted no-information instance survives beside a detailed
 record. As in Linux `collect_signal`, an ordinary owner OOM followed by a
 prepared timer enqueue can be represented solely by the timer record and the

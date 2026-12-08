@@ -20,6 +20,12 @@ pub enum PciHostCam {
     Cam,
     /// PCI Express enhanced configuration access mechanism (4 KiB per device).
     Ecam,
+    /// Legacy x86 port-I/O config access (0xCF8 address / 0xCFC data).
+    ///
+    /// Used by i440fx-style machines (e.g. the Android emulator `ranchu`
+    /// board) that expose no MCFG/ECAM memory window. Configuration space is
+    /// reached through I/O ports rather than a memory-mapped window.
+    PortIo,
 }
 
 /// ECAM/CAM config-space window.

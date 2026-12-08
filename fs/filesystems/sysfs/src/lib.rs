@@ -75,6 +75,8 @@ static SYSFS: Once<(Arc<SuperBlock>, Arc<Mount>)> = Once::new();
 static DEVICE_PROJECTION_INITIALIZATION: Once<()> = Once::new();
 static DEVICE_PROJECTION: LazyInit<Mutex<DeviceProjection>> = LazyInit::new();
 static DEVICE_PROJECTION_EVENTS: LazyInit<Mutex<()>> = LazyInit::new();
+/// Userspace-written overrides for static pseudo-files (`/sys/power/state` etc.).
+static STATIC_FILES: LazyInit<Mutex<BTreeMap<String, Vec<u8>>>> = LazyInit::new();
 
 #[derive(Debug)]
 struct ProjectedDevice {
@@ -151,6 +153,14 @@ enum TreeEntry {
         kind: SystemAttributeKind,
         permission: NodePermission,
     },
+    /// A static pseudo-file (e.g. `/sys/power/state`) with a default value and
+    /// an optional global stored override written by userspace. Android's
+    /// system_suspend HAL opens these at startup and aborts if they are absent.
+    StaticFile {
+        path: String,
+        default: Vec<u8>,
+        permission: NodePermission,
+    },
 }
 
 impl TreeEntry {
@@ -205,6 +215,22 @@ impl TreeEntry {
             ) => {
                 left_device == right_device
                     && left_kind == right_kind
+                    && left_permission.bits() == right_permission.bits()
+            }
+            (
+                Self::StaticFile {
+                    path: left_path,
+                    default: left_default,
+                    permission: left_permission,
+                },
+                Self::StaticFile {
+                    path: right_path,
+                    default: right_default,
+                    permission: right_permission,
+                },
+            ) => {
+                left_path == right_path
+                    && left_default == right_default
                     && left_permission.bits() == right_permission.bits()
             }
             _ => false,
@@ -1166,24 +1192,159 @@ fn build_tree_with_systems(
     blocks: &[Arc<block::BlockDevice>],
 ) -> BTreeMap<String, TreeEntry> {
     let mut tree = BTreeMap::new();
+    // Pseudo-filesystem mountpoints (`fs/cgroup`, `fs/bpf`, `fs/selinux`) are
+    // projected as empty directories so init can mount over them without a
+    // prior mkdir. Linux pre-creates these in each subsystem's init via
+    // `kernfs_create_mount_point(fs_kobj, ...)`; Android first-stage init mounts
+    // selinuxfs at /sys/fs/selinux directly after sysfs and never mkdirs it, so
+    // the mountpoint must already exist or the mount fails ENOENT and aborts.
     for directory in [
         "devices",
         "devices/system",
         "class/input",
         "class/drm",
+        // netd's trafficcontroller opens /sys/class/net to enumerate network
+        // interfaces ("Cannot open iface directory" -> ENOENT aborts netd,
+        // restarting zygote, G32). Project the directory; with no registered
+        // netdev it is empty and the controller initializes with zero ifaces.
+        "class/net",
         "dev/char",
         "block",
         "class/block",
         "dev/block",
         "fs/cgroup",
         "fs/bpf",
+        "fs/selinux",
+        // tracefs mountpoints: Android's atrace HAL mounts tracefs at
+        // /sys/kernel/tracing (or /sys/kernel/debug/tracing) and CHECKs the
+        // events directory. The mountpoint must pre-exist or the mount fails
+        // ENOENT, same as the fs/selinux mountpoint above.
+        "kernel/tracing",
+        "kernel/debug/tracing",
+        // fusectl mountpoint: vold enumerates /sys/fs/fuse/connections with a
+        // C++ directory_iterator; the mountpoint must pre-exist or the mount
+        // fails ENOENT and the iterator throws, aborting vold.
+        "fs/fuse/connections",
         "bus/pci/drivers",
         "bus/platform/drivers",
     ] {
         add_directory(&mut tree, directory);
     }
 
+    // Android power-management pseudo-files. system_suspend HAL opens these at
+    // startup and aborts (SIGABRT) if any is absent. Bring-up provides static
+    // defaults; writes are stored but not acted on by a real PM subsystem.
+    for directory in [
+        "power",
+        "power/suspend_stats",
+        "class/wakeup",
+        "kernel/wakeup_reasons",
+    ] {
+        add_directory(&mut tree, directory);
+    }
+    for (path, default, permission) in [
+        ("power/state", "mem\n", UEVENT_PERMISSION),
+        ("power/wakeup_count", "0\n", UEVENT_PERMISSION),
+        // system_suspend's ISystemSuspend::acquireWakeLock/releaseWakeLock write
+        // the wake-lock name here; absent files make the HAL's wake-lock path
+        // fail. Bring-up stores the written name (no real wakeup-source tracking).
+        ("power/wake_lock", "\n", UEVENT_PERMISSION),
+        ("power/wake_unlock", "\n", UEVENT_PERMISSION),
+        ("power/suspend_stats/success", "0\n", READ_ONLY_PERMISSION),
+        ("power/suspend_stats/fail", "0\n", READ_ONLY_PERMISSION),
+        (
+            "power/suspend_stats/last_failed_dev",
+            "\n",
+            READ_ONLY_PERMISSION,
+        ),
+        (
+            "kernel/wakeup_reasons/last_resume_reason",
+            "\n",
+            READ_ONLY_PERMISSION,
+        ),
+        (
+            "kernel/wakeup_reasons/last_suspend_time",
+            "0\n",
+            READ_ONLY_PERMISSION,
+        ),
+    ] {
+        add_entry(
+            &mut tree,
+            path.to_string(),
+            TreeEntry::StaticFile {
+                path: path.to_string(),
+                default: append_line(default.trim_end_matches('\n')),
+                permission,
+            },
+        );
+    }
+
     block_nodes::add_entries(&mut tree, blocks);
+
+    // Android power-supply class. healthd enumerates /sys/class/power_supply to
+    // find battery devices ("Could not open /sys/class/power_supply" / "No
+    // battery devices found" when absent), and BatteryService/PowerManagerService
+    // read battery properties during bootstrap. Bring-up projects a static
+    // battery (full, present) and AC (online) supply so the services initialize;
+    // values are stored defaults, not driven by a real fuel-gauge/charger.
+    for directory in [
+        "class/power_supply",
+        "class/power_supply/battery",
+        "class/power_supply/ac",
+        "devices/virtual/power_supply",
+        "devices/virtual/power_supply/battery",
+        "devices/virtual/power_supply/ac",
+    ] {
+        add_directory(&mut tree, directory);
+    }
+    for (path, default) in [
+        ("class/power_supply/battery/type", "Battery\n"),
+        ("class/power_supply/battery/status", "Full\n"),
+        ("class/power_supply/battery/health", "Good\n"),
+        ("class/power_supply/battery/present", "1\n"),
+        ("class/power_supply/battery/capacity", "100\n"),
+        ("class/power_supply/battery/capacity_level", "Full\n"),
+        ("class/power_supply/battery/technology", "Li-ion\n"),
+        ("class/power_supply/battery/voltage_now", "4200000\n"),
+        ("class/power_supply/battery/current_now", "0\n"),
+        ("class/power_supply/battery/charge_counter", "4200000\n"),
+        ("class/power_supply/battery/energy_full", "4200000\n"),
+        ("class/power_supply/battery/temp", "250\n"),
+        ("class/power_supply/ac/type", "Mains\n"),
+        ("class/power_supply/ac/online", "1\n"),
+    ] {
+        add_entry(
+            &mut tree,
+            path.to_string(),
+            TreeEntry::StaticFile {
+                path: path.to_string(),
+                default: append_line(default.trim_end_matches('\n')),
+                permission: READ_ONLY_PERMISSION,
+            },
+        );
+    }
+    // class/power_supply/<name> are symlinks to the device nodes on Linux;
+    // healthd follows them. Project the device-side uevent attributes too.
+    for (name, kind) in [("battery", "Battery"), ("ac", "Mains")] {
+        let leaf = format!("devices/virtual/power_supply/{name}");
+        add_entry(
+            &mut tree,
+            format!("{leaf}/type"),
+            TreeEntry::StaticFile {
+                path: format!("{leaf}/type"),
+                default: append_line(kind),
+                permission: READ_ONLY_PERMISSION,
+            },
+        );
+        add_entry(
+            &mut tree,
+            format!("class/power_supply/{name}/device"),
+            TreeEntry::Symlink(relative_symlink(
+                &format!("class/power_supply/{name}/device"),
+                &leaf,
+            )),
+        );
+    }
 
     for registration in characters {
         if !registration.is_registered() {
@@ -1206,19 +1367,26 @@ fn build_tree_with_systems(
                 append_line(&format!("{}:{}", device.major(), device.minor())),
             ),
         );
+        // The `uevent` attribute must be writable: Android's
+        // `UeventListener::RegenerateUeventsForPath` writes "add" to it and then
+        // reads the resulting netlink uevent. A read-only attribute makes init's
+        // `InitDeviceMapper`/`InitDmDevice` regeneration time out. `RawUevent`
+        // republishes the device's properties through the same netlink pipeline
+        // as a real kobject uevent (`DEVPATH=/devices/virtual/<class>/<name>`).
+        let uevent_properties = vec![
+            ("MAJOR".to_string(), device.major().to_string()),
+            ("MINOR".to_string(), device.minor().to_string()),
+            ("DEVNAME".to_string(), registration.name().to_string()),
+        ];
         add_entry(
             &mut tree,
             format!("{leaf}/uevent"),
-            TreeEntry::CharacterAttribute(
-                registration.clone(),
-                format!(
-                    "MAJOR={}\nMINOR={}\nDEVNAME={}\n",
-                    device.major(),
-                    device.minor(),
-                    registration.name()
-                )
-                .into_bytes(),
-            ),
+            TreeEntry::RawUevent {
+                path: leaf.clone(),
+                subsystem: registration.class().to_string(),
+                contents: render_uevent(&uevent_properties),
+                properties: uevent_properties,
+            },
         );
         for (source, target) in [
             (format!("{class}/{}", registration.name()), leaf.clone()),
@@ -1549,6 +1717,41 @@ impl SimpleDirOps for SysfsDirectory {
                             system_attribute_contents(device, kind).map(Some)
                         }
                         SimpleFileOperation::Write { .. } => Err(VfsError::OperationNotPermitted),
+                    }
+                });
+                lookup.file(
+                    name,
+                    SimpleFile::new_regular_with_permission(self.fs.clone(), permission, file),
+                )
+            }
+            TreeEntry::StaticFile {
+                path,
+                default,
+                permission,
+            } => {
+                let file = CommandFile::new(move |operation| -> VfsResult<Option<Vec<u8>>> {
+                    // Idempotent: every StaticFile read/write runs this closure,
+                    // so the store must be initialized at most once across all
+                    // accesses. `init_once` panics "Already initialized" on the
+                    // second call; `call_once` is a no-op once initialized.
+                    STATIC_FILES.call_once(|| Mutex::new(BTreeMap::new()));
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "CG-021-no-panic-on-reachable-failure: static file store is \
+                                  initialized immediately above before this access"
+                    )]
+                    let store = STATIC_FILES.get().expect("static file store initialized");
+                    match operation {
+                        SimpleFileOperation::Read => {
+                            let guard = store.lock();
+                            Ok(Some(
+                                guard.get(&path).cloned().unwrap_or_else(|| default.clone()),
+                            ))
+                        }
+                        SimpleFileOperation::Write { data, .. } => {
+                            store.lock().insert(path.clone(), data.to_vec());
+                            Ok(None)
+                        }
                     }
                 });
                 lookup.file(

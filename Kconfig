@@ -392,6 +392,7 @@ source "tee/Kconfig"
 source "task/Kconfig"
 source "sync/krcu/Kconfig"
 source "core/kbpf/Kconfig"
+source "aosp/Kconfig"
 source "virt/Kconfig"
 
 source "drivers/Kconfig"

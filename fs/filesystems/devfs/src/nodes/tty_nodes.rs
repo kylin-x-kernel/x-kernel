@@ -34,6 +34,20 @@ pub(crate) fn add_root_entries(
         }
         Err(error) => warn!("devtmpfs: cannot register fixed VTs: {error:?}"),
     }
+    // Linux `ttyS0` (major 4, minor 64) aliases the native serial console so
+    // Android's `console=ttyS0` init/console service can open `/dev/ttyS0`.
+    match tty::register_fixed_serial_devices() {
+        Ok(devices) => {
+            for registration in devices {
+                add_device_entry(
+                    root,
+                    registration.name(),
+                    DeviceFile::from_registration(fs.clone(), &registration),
+                );
+            }
+        }
+        Err(error) => warn!("devtmpfs: cannot register ttyS0: {error:?}"),
+    }
     add_device_entry(
         root,
         "tty",

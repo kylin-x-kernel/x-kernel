@@ -6,6 +6,7 @@
 
 use alloc::{
     collections::vec_deque::VecDeque,
+    string::String,
     sync::{Arc, Weak},
     task::Wake,
     vec::Vec,
@@ -26,7 +27,7 @@ use kpoll::{IoEvents, PollContext, PollRegisterError, PollRegistrations, PollSet
 use kspin::{SpinNoIrq, SpinNoPreempt};
 use ksync::Mutex;
 use kvfs::{FMode, FileOperations, FilePollSource, OpenFlags, VfsFile, VfsInode};
-use linux_raw_sys::general::{EPOLLET, EPOLLONESHOT};
+use linux_raw_sys::general::{EPOLLET, EPOLLEXCLUSIVE, EPOLLONESHOT, EPOLLWAKEUP};
 use posix_types::k_epoll_event;
 
 /// A ready event returned by an [`Epoll`] instance.
@@ -46,6 +47,14 @@ bitflags! {
         const EDGE_TRIGGER = EPOLLET;
         /// Disable an interest after one event until MOD rearms it.
         const ONESHOT = EPOLLONESHOT;
+        /// Keep a wakeup source active while events are pending. X-Kernel
+        /// bring-up has no suspend path, so this is accepted but inert; Android
+        /// `HealthLoop`/`AlarmManagerService` arm wakealarm epoll interests with
+        /// it and `epoll_ctl` must not reject the bit.
+        const WAKEUP = EPOLLWAKEUP;
+        /// Exclusive wakeup on a shared wait queue (avoid thundering herd).
+        /// Accepted but inert for bring-up: interests are notified individually.
+        const EXCLUSIVE = EPOLLEXCLUSIVE;
     }
 }
 
@@ -840,6 +849,62 @@ impl Epoll {
             _ => Ok(count),
         }
     }
+
+    /// Read-only diagnostic snapshot of every registered interest.
+    ///
+    /// Boot deadlock triage: an epoll waiter parked in `epoll_wait` holds a Java
+    /// monitor while its event source never becomes ready. Dumping each interest's
+    /// fd, file description, interested vs. current events, and ready-queue state
+    /// identifies which source (eventfd/pipe/binder/socket) the waiter is stuck on.
+    /// The interest table lock is released before touching file poll hooks so no
+    /// source lock nests under it.
+    pub fn interest_diag(&self) -> Vec<EpollInterestDiag> {
+        let snapshot: Vec<(i32, Option<Arc<VfsFile>>, Arc<EpollInterest>)> = {
+            let interests = self.inner.interests.lock();
+            interests
+                .iter()
+                .map(|(key, interest)| (key.fd, key.get_file(), Arc::clone(interest)))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(snapshot.len());
+        for (fd, file, interest) in snapshot {
+            let (desc, current) = match &file {
+                Some(f) => (
+                    f.path()
+                        .display_path()
+                        .unwrap_or_else(|_| String::from("<err>")),
+                    f.poll(),
+                ),
+                None => (String::from("<gone>"), IoEvents::empty()),
+            };
+            let config = interest.config.lock();
+            out.push(EpollInterestDiag {
+                fd,
+                file: desc,
+                interested: config.event.events.bits(),
+                current: current.bits(),
+                in_ready_queue: interest.is_in_queue(),
+                enabled: config.mode.is_enabled(),
+            });
+        }
+        out
+    }
+}
+
+/// One registered epoll interest, captured for read-only boot diagnostics.
+pub struct EpollInterestDiag {
+    /// The fd number the interest was registered under.
+    pub fd: i32,
+    /// Human-readable file description (`pipe:[N]`, `anon_inode:[eventfd]`, ...).
+    pub file: String,
+    /// `IoEvents` bits the waiter registered interest in.
+    pub interested: u32,
+    /// `IoEvents` bits the source currently reports.
+    pub current: u32,
+    /// Whether the interest sits in the ready queue.
+    pub in_ready_queue: bool,
+    /// Whether the interest is enabled (not ONESHOT-disarmed).
+    pub enabled: bool,
 }
 
 impl Pollable for Epoll {

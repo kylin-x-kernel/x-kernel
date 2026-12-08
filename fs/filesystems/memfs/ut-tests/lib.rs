@@ -765,3 +765,35 @@ fn mqueue_root_rejects_child_creation() {
         "mkdir is refused on the sealed mqueue root"
     );
 }
+
+#[def_test]
+fn tmpfs_stores_security_selinux_xattr() {
+    // bionic fsetxattr(security.selinux) on property area files must succeed
+    // on tmpfs (Android init PropertyInit / restorecon).
+    let fs = shmem::new_tmpfs(SuperBlockFlags::empty()).unwrap();
+    let root = Mount::new_root(&fs).root_path();
+    let cred = kcred::initial_cred();
+    let file = kvfs::Filename::new("prop_area")
+        .open_with_flags_at(
+            &root,
+            &root,
+            O_RDWR | O_CREAT | O_EXCL,
+            NodePermission::from_bits_truncate(0o444),
+            NodePermission::empty(),
+            cred.clone(),
+        )
+        .unwrap();
+    let path = file.path();
+    let name = XattrName::new(b"security.selinux".to_vec()).unwrap();
+    let label = b"u:object_r:properties_serial:s0\0";
+    path.set_xattr(&name, label, XattrSetFlags::empty(), &cred).unwrap();
+    assert_eq!(path.get_xattr(&name, &cred).unwrap(), label.to_vec());
+    // CREATE on an existing attribute is EEXIST; REPLACE on absent is ENODATA.
+    assert!(path
+        .set_xattr(&name, label, XattrSetFlags::CREATE, &cred)
+        .is_err());
+    let absent = XattrName::new(b"security.absent".to_vec()).unwrap();
+    assert!(path.get_xattr(&absent, &cred).is_err());
+    path.remove_xattr(&name, &cred).unwrap();
+    assert!(path.get_xattr(&name, &cred).is_err());
+}

@@ -14,16 +14,24 @@ dma-heap = ["dep:dmabuf", "dmabuf/heap"]
 input = ["kclass/input", "dep:inputdev"]
 serial = ["kclass/char", "dep:console_driver"]
 memtrack = ["kalloc/tracking", "dep:gimli"]
+aosp-ashmem = ["dep:kashmem"]
+aosp-binder = ["dep:kbinder"]
+goldfish = ["dep:kgoldfish"]
 dev-log = []
 dice = ["dep:dice_driver", "dep:tee_crypto"]
 vmm = ["dep:kvmm-api"]
 
 [dependencies]
 dmabuf = { workspace = true, optional = true }
+kashmem = { workspace = true, optional = true }
+kbinder = { workspace = true, optional = true }
+kgoldfish = { workspace = true, optional = true }
 kalloc-types.workspace = true
 memaddr.workspace = true
 pagecache.workspace = true
 block.workspace = true
+fs_block.workspace = true
+log.workspace = true
 iov_iter.workspace = true
 kalloc.workspace = true
 kcred.workspace = true

@@ -1,0 +1,22 @@
+# Starry Test Harness case: binder-raw-test
+#
+# Prebuilt/scripted guest case (see docs/ai/skills/test-harness/references/
+# starry-test-harness.md "Adding a Prebuilt or Scripted Guest Case").
+#
+# The four freestanding aarch64 suites + runner are built by
+# `make uapps UAPPS=binder-raw-test` (uapp.toml prepare) and live in
+# uapps/binder-raw-test/out/. Copy them into the harness case directory before
+# registering (see README.md), then add the [[cases]] block below to the target
+# suite.toml (tests/ci/suite.toml or a dedicated android suite).
+#
+# Success: guest_command exits 0 and prints "ALL BINDER RAW TESTS PASSED".
+
+[[cases]]
+name = "binder-raw-test"
+runner = "guest-test"
+guest_command = "chmod +x /usr/tests/binder-raw-test/bin/* && /usr/tests/binder-raw-test/bin/binder-raw-test"
+verify_guest_command = "/usr/tests/binder-raw-test/bin/binder-raw-test"
+
+[[cases.inject]]
+src = "tests/cases/binder-raw-test/${ARCH}/bin"
+dest = "/usr/tests/binder-raw-test/bin"

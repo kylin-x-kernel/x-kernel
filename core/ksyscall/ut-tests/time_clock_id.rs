@@ -29,7 +29,7 @@ fn supported_clock_ids_keep_their_signed_abi_identity() {
 fn negative_fd_and_unknown_clock_ids_fail_before_user_memory_access() {
     // CLOCKFD uses low bits 3; -29 encodes fd 3. Dynamic clocks are not
     // implemented, and must remain rejected instead of wrapping to unsigned IDs.
-    for raw in [i32::MIN, -29, -1, 8, 9, 11, i32::MAX] {
+    for raw in [i32::MIN, -29, -1, 11, i32::MAX] {
         assert_eq!(parse_clock_id(raw), None);
         assert_eq!(
             super::super::sys_clock_gettime(raw, UserPtr::default()),
@@ -52,6 +52,47 @@ fn negative_fd_and_unknown_clock_ids_fail_before_user_memory_access() {
             Err(KError::InvalidInput)
         );
     }
+}
+
+#[def_test]
+fn alarm_clocks_are_timerfd_only_and_map_to_their_base_domain() {
+    // CLOCK_REALTIME_ALARM(8)/CLOCK_BOOTTIME_ALARM(9) are accepted by timerfd
+    // (Android AlarmManagerService / health@2.1) but remain invalid for the
+    // clock_gettime/getres/settime/nanosleep query paths, matching Linux.
+    for (raw, base) in [
+        (CLOCK_REALTIME_ALARM as i32, TimerFdClock::Realtime),
+        (CLOCK_BOOTTIME_ALARM as i32, TimerFdClock::Boottime),
+    ] {
+        assert_eq!(parse_timerfd_clock_id(raw), Some(base));
+        assert_eq!(parse_clock_id(raw), None);
+        assert_eq!(
+            super::super::sys_clock_gettime(raw, UserPtr::default()),
+            Err(KError::InvalidInput)
+        );
+        assert_eq!(
+            super::super::sys_clock_getres(raw, UserPtr::default()),
+            Err(KError::InvalidInput)
+        );
+        assert_eq!(
+            super::super::sys_clock_settime(raw, UserConstPtr::default()),
+            Err(KError::InvalidInput)
+        );
+    }
+    // Non-alarm timerfd clocks keep their existing mapping.
+    assert_eq!(
+        parse_timerfd_clock_id(CLOCK_REALTIME as i32),
+        Some(TimerFdClock::Realtime)
+    );
+    assert_eq!(
+        parse_timerfd_clock_id(CLOCK_MONOTONIC as i32),
+        Some(TimerFdClock::Monotonic)
+    );
+    assert_eq!(
+        parse_timerfd_clock_id(CLOCK_BOOTTIME as i32),
+        Some(TimerFdClock::Boottime)
+    );
+    assert_eq!(parse_timerfd_clock_id(CLOCK_MONOTONIC_RAW as i32), None);
+    assert_eq!(parse_timerfd_clock_id(11), None);
 }
 
 #[def_test]

@@ -38,6 +38,7 @@ pub fn finish_thread_exit(
     exit_code: i32,
     record_status: bool,
 ) -> bool {
+    crate::selinux_hooks::exit_thread(task.task_number().map_or(0, |h| h.root_nr()));
     process.exit_thread(task, exit_code, record_status)
 }
 
@@ -56,6 +57,11 @@ pub fn finalize_process_exit_with_publication(
     process: &Arc<Process>,
     publication: ProcessExitPublication,
 ) {
+    // Subsystem per-process teardown (e.g. Binder) runs before mm/files retire,
+    // while peers' address spaces are still observable. Hooks run without the
+    // registry lock held; see exit_hook.rs.
+    crate::exit_hook::notify_process_exit(process.pid());
+    crate::selinux_hooks::exit_process(process.pid());
     process.exit_with_publication(publication);
 }
 

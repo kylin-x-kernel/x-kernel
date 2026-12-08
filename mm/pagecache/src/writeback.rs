@@ -162,7 +162,7 @@ impl WritebackCompletion<'_> {
         owner: Arc<O>,
         pages: fn(&O) -> &MappingPages,
     ) -> KResult<OwnedWritebackCompletion<O>> {
-        if !core::ptr::eq(self.state, &pages(&owner).state) {
+        if !core::ptr::eq(self.state, &*pages(&owner).state) {
             return Err(KError::InvalidInput);
         }
         Ok(OwnedWritebackCompletion {

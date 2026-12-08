@@ -1,18 +1,29 @@
 //! Driver for VirtIO block devices.
 
-use crate::config::{ReadOnly, read_config};
-use crate::hal::Hal;
-use crate::queue::VirtQueue;
-use crate::transport::{DeviceStatus, InterruptStatus, Transport};
-use crate::{Error, Result};
 use bitflags::bitflags;
 use log::info;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+
+use crate::{
+    Error, Result,
+    config::{ReadOnly, read_config},
+    hal::Hal,
+    queue::VirtQueue,
+    transport::{DeviceStatus, InterruptStatus, Transport},
+};
 
 const QUEUE: u16 = 0;
 const QUEUE_SIZE: u16 = 16;
 /// Maximum data descriptors after reserving the header and status descriptors.
 pub const MAX_DATA_SEGMENTS: usize = QUEUE_SIZE as usize - 2;
+
+/// Rings a cached block-queue doorbell (G46). The notify value is the block
+/// queue index; the doorbell address already selects that queue's slot. Free
+/// function so the driver can ring it without naming the device's Hal/Transport
+/// type parameters.
+pub fn ring_doorbell(doorbell: crate::transport::Doorbell) {
+    doorbell.ring(QUEUE);
+}
 const SUPPORTED_FEATURES: BlkFeature = BlkFeature::RO
     .union(BlkFeature::SEG_MAX)
     .union(BlkFeature::SIZE_MAX)
@@ -34,12 +45,15 @@ const SUPPORTED_FEATURES: BlkFeature = BlkFeature::RO
 /// ```
 /// # use kvirtiodrivers::{Error, Hal};
 /// # use kvirtiodrivers::transport::Transport;
-/// use kvirtiodrivers::device::blk::{VirtIOBlk, SECTOR_SIZE};
+/// use kvirtiodrivers::device::blk::{SECTOR_SIZE, VirtIOBlk};
 ///
 /// # fn example<HalImpl: Hal, T: Transport>(transport: T) -> Result<(), Error> {
 /// let mut disk = VirtIOBlk::<HalImpl, _>::new(transport)?;
 ///
-/// println!("VirtIO block device: {} kB", disk.capacity() * SECTOR_SIZE as u64 / 2);
+/// println!(
+///     "VirtIO block device: {} kB",
+///     disk.capacity() * SECTOR_SIZE as u64 / 2
+/// );
 ///
 /// // Read sector 0 and then copy it to sector 1.
 /// let mut buf = [0; SECTOR_SIZE];
@@ -130,8 +144,10 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
             return Err(Error::Unsupported);
         }
         let capacity = self.transport.read_consistent(|| {
-            Ok((read_config!(self.transport, BlkConfig, capacity_low)? as u64)
-                | ((read_config!(self.transport, BlkConfig, capacity_high)? as u64) << 32))
+            Ok(
+                (read_config!(self.transport, BlkConfig, capacity_low)? as u64)
+                    | ((read_config!(self.transport, BlkConfig, capacity_high)? as u64) << 32),
+            )
         })?;
         if capacity != self.capacity {
             return Err(Error::Unsupported);
@@ -159,6 +175,26 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
     /// Returns true if there was an interrupt to acknowledge.
     pub fn ack_interrupt(&mut self) -> InterruptStatus {
         self.transport.ack_interrupt()
+    }
+
+    /// Unconditionally kicks the device queue.
+    ///
+    /// The event-index/flag notification suppression in [`Self::should_notify`]
+    /// can race with the device going idle: the driver observes suppression and
+    /// skips the kick, while the device published its event index before the
+    /// driver's `avail.idx` update became visible and then idled without seeing
+    /// the new buffer. A final unconditional kick after publishing the avail
+    /// ring forces the device to re-read `avail.idx`, closing that lost-notify
+    /// window (G42). The device lock serializes this against submission.
+    pub fn kick(&mut self) {
+        self.transport.notify(QUEUE);
+    }
+
+    /// Returns a copyable doorbell for the block queue so the driver can notify
+    /// the device outside its IRQ-disabled lock (G46). `None` if the transport
+    /// cannot expose a fixed doorbell; the driver then kicks under the lock.
+    pub fn doorbell(&mut self) -> Option<crate::transport::Doorbell> {
+        self.transport.doorbell(QUEUE)
     }
 
     /// Enables interrupts from the device.
@@ -295,12 +331,12 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
     /// assert_eq!(blk.peek_used(), Some(token));
     ///
     /// unsafe {
-    ///   blk.complete_read_blocks(token, &request, &mut buffer, &mut response)?;
+    ///     blk.complete_read_blocks(token, &request, &mut buffer, &mut response)?;
     /// }
     /// if response.status() == RespStatus::OK {
-    ///   println!("Successfully read block.");
+    ///     println!("Successfully read block.");
     /// } else {
-    ///   println!("Error {:?} reading block.", response.status());
+    ///     println!("Error {:?} reading block.", response.status());
     /// }
     /// # Ok(())
     /// # }
@@ -471,9 +507,15 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
             self.queue
                 .add(&[req.as_bytes()], &mut outputs[..count + 1])?
         };
-        if self.queue.should_notify() {
-            self.transport.notify(QUEUE);
-        }
+        // Notification is the caller's responsibility, deferred OUTSIDE the
+        // IRQ-off device lock (G46/G50). Ringing the slow notify VM-exit here
+        // — under the SpinNoIrq state lock held across dispatch/reclaim — lets
+        // other vCPUs spin IRQ-disabled on the lock and livelock the guest
+        // during concurrent I/O bursts (the residual G46 freeze at graphics
+        // start). The IRQ-driven caller kicks via the cached doorbell after
+        // releasing the lock (`notify_device`); polling mode kicks under the
+        // lock single-CPU (`queue_rq`). This submission only publishes the
+        // descriptor and avail.idx.
         Ok(token)
     }
 
@@ -530,9 +572,15 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
             self.queue
                 .add(&inputs[..buffers.len() + 1], &mut [resp.as_mut_bytes()])?
         };
-        if self.queue.should_notify() {
-            self.transport.notify(QUEUE);
-        }
+        // Notification is the caller's responsibility, deferred OUTSIDE the
+        // IRQ-off device lock (G46/G50). Ringing the slow notify VM-exit here
+        // — under the SpinNoIrq state lock held across dispatch/reclaim — lets
+        // other vCPUs spin IRQ-disabled on the lock and livelock the guest
+        // during concurrent I/O bursts (the residual G46 freeze at graphics
+        // start). The IRQ-driven caller kicks via the cached doorbell after
+        // releasing the lock (`notify_device`); polling mode kicks under the
+        // lock single-CPU (`queue_rq`). This submission only publishes the
+        // descriptor and avail.idx.
         Ok(token)
     }
 
@@ -592,9 +640,15 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
             self.queue
                 .add(&[req.as_bytes()], &mut [resp.as_mut_bytes()])?
         };
-        if self.queue.should_notify() {
-            self.transport.notify(QUEUE);
-        }
+        // Notification is the caller's responsibility, deferred OUTSIDE the
+        // IRQ-off device lock (G46/G50). Ringing the slow notify VM-exit here
+        // — under the SpinNoIrq state lock held across dispatch/reclaim — lets
+        // other vCPUs spin IRQ-disabled on the lock and livelock the guest
+        // during concurrent I/O bursts (the residual G46 freeze at graphics
+        // start). The IRQ-driven caller kicks via the cached doorbell after
+        // releasing the lock (`notify_device`); polling mode kicks under the
+        // lock single-CPU (`queue_rq`). This submission only publishes the
+        // descriptor and avail.idx.
         Ok(Some(token))
     }
 
@@ -625,6 +679,13 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
     /// removing it from the used ring. If there are no pending completed requests returns `None`.
     pub fn peek_used(&mut self) -> Option<u16> {
         self.queue.peek_used()
+    }
+
+    /// G43 diagnostic: snapshot producer/consumer ring indices (see
+    /// [`crate::queue::VirtQueue::ring_state`]). Used by the block layer to
+    /// classify a stalled queue as a notify gap versus an unclaimed completion.
+    pub fn ring_state(&self) -> [u16; 6] {
+        self.queue.ring_state()
     }
 
     /// Returns the size of the device's VirtQueue.
@@ -698,12 +759,12 @@ impl BlkResp {
 #[repr(u32)]
 #[derive(Debug, Immutable, IntoBytes, KnownLayout)]
 enum ReqType {
-    In = 0,
-    Out = 1,
-    Flush = 4,
-    GetId = 8,
+    In          = 0,
+    Out         = 1,
+    Flush       = 4,
+    GetId       = 8,
     GetLifetime = 10,
-    Discard = 11,
+    Discard     = 11,
     WriteZeroes = 13,
     SecureErase = 14,
 }
@@ -714,14 +775,14 @@ enum ReqType {
 pub struct RespStatus(u8);
 
 impl RespStatus {
-    /// Ok.
-    pub const OK: RespStatus = RespStatus(0);
     /// IoErr.
     pub const IO_ERR: RespStatus = RespStatus(1);
-    /// Unsupported yet.
-    pub const UNSUPPORTED: RespStatus = RespStatus(2);
     /// Not ready.
     pub const NOT_READY: RespStatus = RespStatus(3);
+    /// Ok.
+    pub const OK: RespStatus = RespStatus(0);
+    /// Unsupported yet.
+    pub const UNSUPPORTED: RespStatus = RespStatus(2);
 }
 
 impl From<RespStatus> for Result {
@@ -806,6 +867,10 @@ bitflags! {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{sync::Arc, vec};
+    use core::mem::size_of;
+    use std::{sync::Mutex, thread};
+
     use super::*;
     use crate::{
         hal::fake::FakeHal,
@@ -814,9 +879,6 @@ mod tests {
             fake::{FakeTransport, QueueStatus, State},
         },
     };
-    use alloc::{sync::Arc, vec};
-    use core::mem::size_of;
-    use std::{sync::Mutex, thread};
 
     #[test]
     fn resume_waits_for_delayed_reset_acknowledgment() {
@@ -848,7 +910,13 @@ mod tests {
             blk.resume().unwrap();
             let state = state.lock().unwrap();
             assert_eq!(state.reset_reads_remaining, 0);
-            assert!(state.status_history.last().unwrap().contains(DeviceStatus::DRIVER_OK));
+            assert!(
+                state
+                    .status_history
+                    .last()
+                    .unwrap()
+                    .contains(DeviceStatus::DRIVER_OK)
+            );
             assert_eq!(state.queues[0].size, QUEUE_SIZE.into());
         }
     }

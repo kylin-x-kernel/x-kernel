@@ -24,13 +24,20 @@ extern crate alloc;
 mod arch;
 mod cpuset;
 mod dispatch;
+mod g42cap;
+mod g50loop;
+mod g57cap;
 mod io_mpx;
 mod ipc;
+#[cfg(feature = "memtrace")]
+mod memtrace;
+mod mm;
 mod notify;
 mod sync;
 mod sys;
 mod task;
 mod time;
+mod tombcap;
 mod vfs;
 
 pub use dispatch::handle_syscall;
@@ -39,3 +46,23 @@ pub use posix_fs::file;
 pub use sys::sys_getrandom;
 #[cfg(feature = "tee")]
 pub use tee_kernel::tee;
+
+/// Gated diagnostic (`xkernel.nftrace=1`): log a failed `execve` path lookup so
+/// an iptables/netutils-wrapper `exit 127` (command not found) can be matched to
+/// the exact path and errno. Zero hot-path cost beyond one relaxed load when off.
+pub(crate) fn nftrace_exec_fail(path: &str, err: &kerrno::KError) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    static ON: AtomicBool = AtomicBool::new(false);
+    if !CHECKED.load(Ordering::Relaxed) {
+        let on = khal::firmware::cmdline()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .any(|arg| arg == "xkernel.nftrace=1");
+        ON.store(on, Ordering::Relaxed);
+        CHECKED.store(true, Ordering::Relaxed);
+    }
+    if ON.load(Ordering::Relaxed) {
+        warn!("NFTRACE execve FAIL path={path:?} err={err:?}");
+    }
+}

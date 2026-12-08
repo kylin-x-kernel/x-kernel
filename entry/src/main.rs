@@ -96,11 +96,14 @@ fn kernel_main() {
     #[cfg(target_arch = "aarch64")]
     apploader_service::start(launch_dynamic_ta);
 
-    let args = CMDLINE
-        .iter()
-        .copied()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let args = match fs_boot::init_argv() {
+        Some(argv) => argv,
+        None => CMDLINE
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    };
     let envs = [];
 
     // Spawn PID 1 as a fresh user task and return. This runs on the PID-less

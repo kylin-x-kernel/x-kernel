@@ -61,4 +61,9 @@ config KFEAT_FS_DEVPTS
       Paired with devfs, which stays unconditionally linked as the /dev
       backbone.
 
+source "fs/filesystems/kerofs/Kconfig"
+source "fs/filesystems/cgroupfs/Kconfig"
+source "fs/filesystems/tracefs/Kconfig"
+source "fs/filesystems/fusectl/Kconfig"
+
 endmenu

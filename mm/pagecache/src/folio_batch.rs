@@ -79,6 +79,7 @@ impl FolioBatch {
         let Some(folio) = self.entries.get(slot).and_then(Option::as_ref) else {
             return Ok(None);
         };
+        let _read_wait = crate::folio::ReadWaitGuard::new(folio);
         let mut locked = folio.lock_killable()?;
         if locked.is_invalidated() || !locked.is_uptodate() {
             return Ok(None);

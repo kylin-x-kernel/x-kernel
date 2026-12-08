@@ -88,7 +88,8 @@ fn task_exit_without_external_owner_reclaims_after_stack_switch() {
             while !worker_exit.load(Ordering::Acquire) {
                 crate::yield_now();
             }
-        }).expect("test entry preparation"),
+        })
+        .expect("test entry preparation"),
         "exit-without-owner".into(),
         kidentity::allocate_root_pid_handle().expect("test task identity"),
         KBox::new(DeferredRuntimeProbe(destroyed.clone())).unwrap(),
@@ -104,7 +105,7 @@ fn task_exit_without_external_owner_reclaims_after_stack_switch() {
     assert!(weak.upgrade().is_none());
 }
 
-#[def_test]
+#[def_test(serial)]
 fn exited_task_last_external_owner_can_release_under_irq_guard() {
     let destroyed = Arc::new(AtomicBool::new(false));
     let task = crate::prepare_task(crate::TaskInner::new_user(
@@ -173,14 +174,18 @@ fn test_fp_state_switch() {
         0.0,
         0.618033988749895,
     ];
-    let tasks: Vec<_> = FLOATS.into_iter().enumerate().map(|(i, float)| {
-        ktask::spawn(move || {
-            let mut value = core::hint::black_box(float) + i as f64;
-            ktask::yield_now();
-            value = core::hint::black_box(value) - i as f64;
-            core::assert!((value - float).abs() < 1e-9);
+    let tasks: Vec<_> = FLOATS
+        .into_iter()
+        .enumerate()
+        .map(|(i, float)| {
+            ktask::spawn(move || {
+                let mut value = core::hint::black_box(float) + i as f64;
+                ktask::yield_now();
+                value = core::hint::black_box(value) - i as f64;
+                core::assert!((value - float).abs() < 1e-9);
+            })
         })
-    }).collect();
+        .collect();
     for task in tasks {
         assert_eq!(task.join(), 0);
     }
@@ -192,17 +197,23 @@ fn test_wait_queue() {
     let release = Arc::new(WaitQueue::new());
     let counter = Arc::new(AtomicUsize::new(0));
     let is_released = Arc::new(AtomicBool::new(false));
-    let tasks: Vec<_> = (0..10).map(|_| {
-        let (ready, release, counter, is_released) =
-            (ready.clone(), release.clone(), counter.clone(), is_released.clone());
-        ktask::spawn(move || {
-            counter.fetch_add(1, Ordering::Release);
-            ready.notify_one(true);
-            // The persistent predicate also handles release before enrollment.
-            release.wait_until(|| is_released.load(Ordering::Acquire));
-            counter.fetch_sub(1, Ordering::Release);
+    let tasks: Vec<_> = (0..10)
+        .map(|_| {
+            let (ready, release, counter, is_released) = (
+                ready.clone(),
+                release.clone(),
+                counter.clone(),
+                is_released.clone(),
+            );
+            ktask::spawn(move || {
+                counter.fetch_add(1, Ordering::Release);
+                ready.notify_one(true);
+                // The persistent predicate also handles release before enrollment.
+                release.wait_until(|| is_released.load(Ordering::Acquire));
+                counter.fetch_sub(1, Ordering::Release);
+            })
         })
-    }).collect();
+        .collect();
     ready.wait_until(|| counter.load(Ordering::Acquire) == 10);
     assert_eq!(counter.load(Ordering::Acquire), 10);
     is_released.store(true, Ordering::Release);
@@ -215,12 +226,14 @@ fn test_wait_queue() {
 
 #[def_test]
 fn test_task_join() {
-    let tasks: Vec<_> = (0..10).map(|i| {
-        ktask::spawn(move || {
-            ktask::yield_now();
-            ktask::exit(i);
+    let tasks: Vec<_> = (0..10)
+        .map(|i| {
+            ktask::spawn(move || {
+                ktask::yield_now();
+                ktask::exit(i);
+            })
         })
-    }).collect();
+        .collect();
     for (i, task) in tasks.into_iter().enumerate() {
         assert_eq!(task.join(), i as i32);
     }
@@ -232,10 +245,12 @@ fn test_prepare_task_requires_activation() {
     let worker_executed = executed.clone();
     let task = ktask::prepare_task(
         crate::TaskInner::new_kthread_with_entry(
-            crate::PreparedTaskEntry::new(move || worker_executed.store(true, Ordering::Release)).unwrap(),
+            crate::PreparedTaskEntry::new(move || worker_executed.store(true, Ordering::Release))
+                .unwrap(),
             "prepared-task".into(),
             0x1000,
-        ).expect("fixture kernel thread identity allocation succeeds"),
+        )
+        .expect("fixture kernel thread identity allocation succeeds"),
     );
     ktask::yield_now();
     assert!(!executed.load(Ordering::Acquire));

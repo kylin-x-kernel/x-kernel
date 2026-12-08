@@ -135,7 +135,8 @@ impl VmRuntimeOps for SleepableBacking {
         }
     }
 
-    fn wait_for_fault(&self) -> KResult<()> {
+    fn wait_for_fault(&self, page_index: u64) -> KResult<()> {
+        let _ = page_index;
         let curr = current();
         let space = curr.as_thread().process().address_space()?;
         // Taking this lock proves that the retry released MM serialization.

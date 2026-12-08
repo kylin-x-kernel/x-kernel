@@ -4,12 +4,21 @@
 
 //! devfs device node definitions.
 
+#[cfg(feature = "aosp-ashmem")]
+pub(crate) mod ashmem;
+#[cfg(feature = "aosp-binder")]
+pub(crate) mod binder;
+pub(crate) mod block;
 pub(crate) mod cpu_dma_latency;
+pub(crate) mod dm;
 #[cfg(feature = "dma-heap")]
 pub(crate) mod dma_heap;
 pub(crate) mod dri;
 pub(crate) mod dtb;
 pub(crate) mod fb;
+#[cfg(feature = "goldfish")]
+pub(crate) mod goldfish;
+pub(crate) mod kmsg;
 pub(crate) mod r#loop;
 pub(crate) mod null_zero_full;
 pub(crate) mod pts;

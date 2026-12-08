@@ -30,7 +30,7 @@ pub use kplat::sys::SystemSleepIf;
 #[cfg(feature = "smp")]
 pub use kplat::sys::boot_ap;
 pub use kplat::sys::{
-    halt as platform_halt, power_off as platform_power_off,
+    halt as platform_halt, power_off as platform_power_off, reset as platform_reset,
     suspend_to_ram as platform_suspend_to_ram,
 };
 
@@ -81,6 +81,16 @@ pub fn power_off() -> ! {
     SmpStopIf::stop_other_cpus();
     crate::quiesce_nmi();
     platform_power_off()
+}
+
+/// Stops every other CPU, then restarts the system.
+///
+/// See the module documentation for the terminal contract; this never
+/// returns. A platform without a reset agent degrades to a halt.
+pub fn reset() -> ! {
+    SmpStopIf::stop_other_cpus();
+    crate::quiesce_nmi();
+    platform_reset()
 }
 
 /// Requests suspend-to-RAM through the platform sleep agent.

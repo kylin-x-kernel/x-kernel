@@ -21,13 +21,11 @@ use knet::{
     sock_from_file,
 };
 use linux_raw_sys::net::{
-    SO_ATTACH_FILTER, SO_BINDTODEVICE, SO_DETACH_FILTER, SO_DOMAIN, SO_PEERCRED, SO_PROTOCOL,
-    SO_TYPE, SOL_NETLINK, SOL_SOCKET, socklen_t,
+    SO_ATTACH_FILTER, SO_BINDTODEVICE, SO_DETACH_FILTER, SO_DOMAIN, SO_PEERCRED, SO_PEERSEC,
+    SO_PROTOCOL, SO_TYPE, SOL_NETLINK, SOL_SOCKET, socklen_t,
 };
 use osvm::VirtPtr;
 use posix_types::{UserConstPtr, UserPtr, UserRead, UserWrite};
-
-use crate::legacy_iptables::{LegacyGetOption, LegacySetOption};
 
 const PROTO_TCP: u32 = linux_raw_sys::net::IPPROTO_TCP as u32;
 
@@ -325,6 +323,7 @@ macro_rules! call_dispatch {
                 // flow. Keep it at trace: its frequency is caller-controlled,
                 // so even debug would drown useful diagnostics.
                 trace!("sockopt rejected: level={other_level}, optname={other_optname}");
+                crate::legacy_iptables::nftrace_reject(other_level, other_optname);
                 return Err(KError::from(LinuxError::ENOPROTOOPT));
             }
         }
@@ -435,9 +434,7 @@ pub fn sys_getsockopt(
         return Err(KError::InvalidInput);
     }
 
-    if level == PROTO_IP
-        && let Some(option) = LegacyGetOption::from_raw(optname)
-    {
+    if let Some(option) = crate::legacy_iptables::legacy_get_option(level, optname) {
         option.get(socket.as_ref(), optval, optlen as usize)?;
         optlen_ptr.write_vm(optlen)?;
         return Ok(0);
@@ -479,6 +476,13 @@ pub fn sys_getsockopt(
             .active_pid_namespace();
         let value = peer.resolve_in(&namespace);
         put_truncated_ucred(optval, &mut optlen, &value)?;
+    } else if level == SOL_SOCKET && optname == SO_PEERSEC {
+        // `SO_PEERSEC` copies the socket's SELinux context (NUL-terminated) with
+        // the same truncating rule as other variable-length socket options. An
+        // empty label (personality off / unlabeled) reports length 0.
+        let mut label: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        socket.get_option(GetSocketOption::PeerSecurity(&mut label))?;
+        put_truncated_bytes(optval, &mut optlen, &label)?;
     } else if let Some(identity) = identity {
         put_truncated(optval, &mut optlen, identity)?;
     } else if level == SOL_SOCKET && optname == SO_BINDTODEVICE {
@@ -725,9 +729,7 @@ pub fn sys_setsockopt(
     if (optlen as i32) < 0 {
         return Err(KError::InvalidInput);
     }
-    if level == PROTO_IP
-        && let Some(option) = LegacySetOption::from_raw(optname)
-    {
+    if let Some(option) = crate::legacy_iptables::legacy_set_option(level, optname) {
         option.set(socket.as_ref(), optval, optlen as usize)?;
         return Ok(0);
     }

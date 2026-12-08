@@ -11,6 +11,7 @@ repository.workspace = true
 [features]
 cgroup2 = ["dep:cgroup2fs"]
 ebpf = ["dep:posix-bpf", "posix-bpf/cgroup2"]
+memtrace = ["kalloc/tracking", "dep:ktracing"]
 vsock = ["posix-net/vsock"]
 tipc = ["dep:tipc", "posix-process/tipc"]
 tee = [
@@ -37,6 +38,7 @@ kaddr_layout.workspace = true
 kfd_objects.workspace = true
 kfutex.workspace = true
 kbuild_config = { workspace = true }
+kbinder.workspace = true
 kcred.workspace = true
 kerrno.workspace = true
 kio.workspace = true
@@ -44,11 +46,13 @@ khal.workspace = true
 ktime_types.workspace = true
 ktime.workspace = true
 klogger.workspace = true
+macros.workspace = true
 kns.workspace = true
 knet.workspace = true
 kpoll.workspace = true
 ktask.workspace = true
 ktimer.workspace = true
+ktracing = { workspace = true, optional = true }
 bitflags.workspace = true
 linux-raw-sys = { workspace = true, features = ["general", "ioctl", "loop_device"] }
 kprocess.workspace = true
@@ -57,8 +61,10 @@ kseccomp.workspace = true
 krlimit.workspace = true
 ksignal.workspace = true
 kspin.workspace = true
+ksync.workspace = true
 memaddr.workspace = true
 memspace.workspace = true
+pagecache.workspace = true
 osvm.workspace = true
 linux_sysno.workspace = true
 tee_kernel = { workspace = true, optional = true }

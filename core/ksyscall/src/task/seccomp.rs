@@ -15,7 +15,8 @@ use linux_raw_sys::ptrace::{
     SECCOMP_FILTER_FLAG_TSYNC_ESRCH, SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES,
     SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD,
     SECCOMP_RET_LOG, SECCOMP_RET_TRACE, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
-    SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT,
+    SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT, seccomp_data, seccomp_notif,
+    seccomp_notif_resp,
 };
 use osvm::read_vm_bytes;
 
@@ -51,7 +52,7 @@ pub(crate) fn sys_seccomp(op: u32, flags: u32, args: *const ()) -> KResult<isize
         SECCOMP_SET_MODE_STRICT => set_strict(flags),
         SECCOMP_SET_MODE_FILTER => set_filter(flags, args),
         SECCOMP_GET_ACTION_AVAIL => get_action_avail(flags, args),
-        SECCOMP_GET_NOTIF_SIZES => Err(KError::from(LinuxError::ENOSYS)),
+        SECCOMP_GET_NOTIF_SIZES => get_notif_sizes(flags, args),
         _ => Err(KError::InvalidInput),
     }
 }
@@ -254,6 +255,28 @@ fn get_action_avail(flags: u32, args: *const ()) -> KResult<isize> {
         return Err(KError::from(LinuxError::ENOSYS));
     }
     Err(KError::InvalidInput)
+}
+
+/// Implements `SECCOMP_GET_NOTIF_SIZES`: reports the byte sizes of the
+/// user-notification ABI structures so a listener can allocate them.
+///
+/// Linux writes `struct seccomp_notif_sizes { __u16 seccomp_notif;
+/// __u16 seccomp_notif_resp; __u16 seccomp_data; }`. The values are derived
+/// from the UAPI layouts rather than hard-coded, so they track the headers.
+/// The six bytes are written field-wise (the foreign UAPI struct does not
+/// implement `UserWrite`, and a byte slice does).
+fn get_notif_sizes(flags: u32, args: *const ()) -> KResult<isize> {
+    if flags != 0 || args.is_null() {
+        return Err(KError::InvalidInput);
+    }
+    let notif = (size_of::<seccomp_notif>() as u16).to_le_bytes();
+    let resp = (size_of::<seccomp_notif_resp>() as u16).to_le_bytes();
+    let data = (size_of::<seccomp_data>() as u16).to_le_bytes();
+    let bytes = [notif[0], notif[1], resp[0], resp[1], data[0], data[1]];
+    posix_types::UserPtr::<u8>::from(args as usize)
+        .write_vm_slice(&bytes)
+        .map_err(|_| KError::BadAddress)?;
+    Ok(0)
 }
 
 /// Compile-time check that the field-wise decoding above matches the UAPI

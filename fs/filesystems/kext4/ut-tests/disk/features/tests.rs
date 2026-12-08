@@ -35,3 +35,22 @@ fn unknown_incompatible_bits_are_retained_and_rejected() {
         })
     );
 }
+
+#[def_test]
+fn encrypt_feature_flag_is_tolerated_for_mount() {
+    // Android libfs_mgr enables INCOMPAT_ENCRYPT on /data via `tune2fs -O
+    // encrypt` before the RW mount. The flag advertises fscrypt capability; a
+    // fresh /data has no encrypted inodes, so mount must succeed. Encrypted
+    // inodes remain rejected separately at inode load (EXT4_ENCRYPT_FL).
+    let features = FeatureSet::new(
+        CompatFeatures::HAS_JOURNAL.bits(),
+        IncompatFeatures::EXTENTS
+            .union(IncompatFeatures::ENCRYPT)
+            .bits(),
+        0,
+    );
+
+    assert!(features.incompat().contains(IncompatFeatures::ENCRYPT));
+    assert_eq!(features.validate_read_only(), Ok(()));
+    assert_eq!(features.validate_writable(), Ok(()));
+}

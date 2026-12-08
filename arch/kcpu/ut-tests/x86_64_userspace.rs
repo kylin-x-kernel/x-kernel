@@ -77,3 +77,40 @@ fn test_restore_masks_unsupported_mxcsr_bits() {
         "unsupported MXCSR bits must be cleared before FXRSTOR"
     );
 }
+
+/// G43 regression: `FS_BASE` must be re-programmed on every user return even
+/// when the per-CPU cache already claims the base is applied.
+///
+/// The old cache-skip (`if cache != fs_base { wrmsr }`) let a thread resume
+/// with a stale hardware base — another thread's TLS — once the
+/// cache==hardware invariant broke across context switch/migration. ART's
+/// `RegisterAsLocked` held-store then landed in the wrong thread's
+/// `held_mutexes`, declining the Nterp implicit null check (system_server
+/// SIGSEGV loop). This reproduces the broken invariant directly: hardware
+/// holds `stale` while the cache records `target`, and `program_fs_base` must
+/// still force hardware back to `target`.
+#[def_test(serial)]
+fn test_fs_base_reprogrammed_despite_matching_cache() {
+    let mut ctx = UserContext::new(0x1004, VirtAddr::from_usize(0x2000), 7);
+    let target: u64 = 0x1234_5000;
+    let stale: u64 = 0x9abc_d000;
+    ctx.set_tls(target as usize);
+
+    // SAFETY: publishing a test TLS base into FS_BASE; the kernel uses GS, not
+    // FS, so this cannot disturb kernel per-CPU access. Restored below.
+    unsafe { karch::write_thread_pointer(stale as usize) };
+    APPLIED_FS_BASE.store_current(target);
+
+    ctx.program_fs_base();
+
+    assert_eq!(
+        karch::read_thread_pointer() as u64,
+        target,
+        "FS_BASE must be re-programmed even when the cache matches (G43)"
+    );
+
+    // SAFETY: resetting FS_BASE to a neutral value so later tests are
+    // unaffected; the kernel uses GS, not FS.
+    unsafe { karch::write_thread_pointer(0) };
+    APPLIED_FS_BASE.store_current(u64::MAX);
+}

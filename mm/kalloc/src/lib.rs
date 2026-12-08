@@ -40,6 +40,19 @@ const MIN_HEAP_SIZE: usize = 0x8000; // 32 K
 /// transferred from the page allocator instead of requiring a new high-order block.
 const LARGE_ALLOC_THRESHOLD_BYTES: usize = 1024 * 1024;
 
+/// Upper bound on a single byte-heap growth increment. Without a cap the heap
+/// doubles its total each grow (`next_power_of_two(old_total)`), requesting a
+/// multi-GiB contiguous high-order block once the heap is large. Under a long
+/// Android boot the buddy allocator is fragmented, so that request fails even
+/// with hundreds of MiB of free pages, causing premature kalloc OOM (G40, §62).
+///
+/// The increment must also stay well above `heap_total / MAX_REGIONS`: the slab
+/// heap's internal buddy caps its region table at 64 entries, so too-small
+/// increments exhaust the table while free pages remain. 256 MiB (order 18) is
+/// satisfiable from fragmented GiB-scale free memory and keeps the region count
+/// under 64 for heaps up to ~16 GiB.
+const MAX_HEAP_GROW_INCREMENT: usize = 256 * 1024 * 1024;
+
 fn pages_to_bytes(num_pages: usize) -> usize {
     num_pages
         .checked_mul(PAGE_SIZE_4K)
@@ -65,6 +78,13 @@ pub use page_meta::UsageKind;
 mod tracking;
 #[cfg(feature = "tracking")]
 pub use tracking::*;
+
+#[cfg(feature = "tracking")]
+mod allocprof;
+#[cfg(feature = "tracking")]
+pub use allocprof::{
+    dump as allocprof_dump, sample as allocprof_sample, set_enabled as allocprof_set_enabled,
+};
 
 /// Exclusive access capability for the current CPU's allocator caches.
 ///
@@ -268,6 +288,25 @@ pub fn current_cpu_allocated_bytes_for_test(guard: &NoPreemptIrqSave) -> usize {
         .load(Ordering::Relaxed)
 }
 
+/// Live Rust-heap bytes bucketed by allocation size (power-of-two classes),
+/// for diagnosing which object size dominates kernel heap growth. Updated with
+/// relaxed atomics on the allocation path; no global lock.
+#[cfg(feature = "tracking")]
+static SIZE_BUCKETS: [AtomicUsize; 20] = [const { AtomicUsize::new(0) }; 20];
+
+/// Maps a nonzero allocation size to its power-of-two bucket index.
+#[cfg(feature = "tracking")]
+fn size_bucket(size: usize) -> usize {
+    (size.ilog2() as usize).min(SIZE_BUCKETS.len() - 1)
+}
+
+/// Returns live Rust-heap bytes per size class as `(class_min_bytes, live)`
+/// pairs, ascending. Diagnostic only (requires the `tracking` feature).
+#[cfg(feature = "tracking")]
+pub fn size_histogram() -> [(usize, usize); 20] {
+    core::array::from_fn(|i| (1usize << i, SIZE_BUCKETS[i].load(Ordering::Relaxed)))
+}
+
 impl fmt::Debug for Usages {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("UsageStats");
@@ -454,7 +493,7 @@ impl GlobalAllocator {
             .next_power_of_two()
             .max(PAGE_SIZE_4K);
 
-        let mut req_size = exp_size;
+        let mut req_size = exp_size.min(MAX_HEAP_GROW_INCREMENT);
         let min_size = if heap_ready {
             PAGE_SIZE_4K.max(layout.size())
         } else {
@@ -717,11 +756,21 @@ impl GlobalAllocator {
     /// Add diagnostic usage without placing allocation paths behind a usage lock.
     fn record_usage_alloc(&self, kind: UsageKind, size_bytes: usize) {
         with_current_usage_counters(|counters| counters.alloc(kind, size_bytes));
+        #[cfg(feature = "tracking")]
+        if matches!(kind, UsageKind::RustHeap) && size_bytes > 0 {
+            let bucket = size_bucket(size_bytes);
+            SIZE_BUCKETS[bucket].fetch_add(size_bytes, Ordering::Relaxed);
+            allocprof::sample(bucket);
+        }
     }
 
     /// Record freed bytes for aggregate diagnostic accounting.
     fn record_usage_dealloc(&self, kind: UsageKind, size_bytes: usize) {
         with_current_usage_counters(|counters| counters.dealloc(kind, size_bytes));
+        #[cfg(feature = "tracking")]
+        if matches!(kind, UsageKind::RustHeap) && size_bytes > 0 {
+            SIZE_BUCKETS[size_bucket(size_bytes)].fetch_sub(size_bytes, Ordering::Relaxed);
+        }
     }
 
     fn init_or_extend_page_allocator(&self, va: usize, size: usize) -> AllocResult {

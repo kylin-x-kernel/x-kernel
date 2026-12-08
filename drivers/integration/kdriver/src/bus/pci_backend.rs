@@ -24,7 +24,12 @@ use kdevice::{
     NeverMatcher, PciIdentity, PlatformIdentity, ResourceDesc, ResourceSet,
 };
 use lazyinit::LazyInit;
-use pci::{Cam, HeaderType, PciBus, PciConfigSource};
+#[cfg(target_arch = "x86_64")]
+use pci::PortIoCam;
+use pci::{
+    Cam, ConfigurationAccess, HeaderType, MmioCam, PciBus, PciConfigAccess, PciConfigSource,
+    PciRoot,
+};
 use smallvec::SmallVec;
 
 use super::{backend::BusBackend, pci_support::configure_pci_device_if_needed};
@@ -145,6 +150,67 @@ struct BridgeEntry {
     subordinate_bus: u8,
 }
 
+/// CAM-agnostic access to a brought-up [`PciBus`].
+///
+/// `PciBus` exposes `parts_mut`/`source`/`config_base`/`bus_end` only on its
+/// concrete `MmioCam` and `PortIoCam` impls. This local trait lets the
+/// enumeration body be generic over the CAM without touching the `pci` crate:
+/// the ECAM (q35) and port-I/O (i440fx/ranchu) buses share one enumeration path.
+pub(crate) trait PciBusAccess {
+    /// The configuration-access method this bus uses.
+    type Cam: ConfigurationAccess;
+
+    /// Mutable access to the root and the checked configuration accessor.
+    fn parts_mut(&mut self) -> (&mut PciRoot<Self::Cam>, &mut PciConfigAccess);
+    /// Where the configuration window description came from.
+    fn source(&self) -> PciConfigSource;
+    /// Physical base of the config window (0 for port-I/O).
+    fn config_base(&self) -> u64;
+    /// Last bus number scanned.
+    fn bus_end(&self) -> u8;
+}
+
+impl PciBusAccess for PciBus<MmioCam<'static>> {
+    type Cam = MmioCam<'static>;
+
+    fn parts_mut(&mut self) -> (&mut PciRoot<Self::Cam>, &mut PciConfigAccess) {
+        self.parts_mut()
+    }
+
+    fn source(&self) -> PciConfigSource {
+        self.source()
+    }
+
+    fn config_base(&self) -> u64 {
+        self.config_base()
+    }
+
+    fn bus_end(&self) -> u8 {
+        self.bus_end()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PciBusAccess for PciBus<PortIoCam> {
+    type Cam = PortIoCam;
+
+    fn parts_mut(&mut self) -> (&mut PciRoot<Self::Cam>, &mut PciConfigAccess) {
+        self.parts_mut()
+    }
+
+    fn source(&self) -> PciConfigSource {
+        self.source()
+    }
+
+    fn config_base(&self) -> u64 {
+        self.config_base()
+    }
+
+    fn bus_end(&self) -> u8 {
+        self.bus_end()
+    }
+}
+
 /// PCI bus discovery backend.
 pub(crate) struct PciBackend {
     cam: Cam,
@@ -189,20 +255,42 @@ impl BusBackend for PciBackend {
         Some((self.host_driver.clone(), self.bridge_driver.clone()))
     }
 
+    fn enumerate(&mut self, context: &mut EnumerationContext, bus_id: BusId) -> DriverResult {
+        // ranchu/i440fx machines expose PCI config only through legacy port-I/O
+        // (0xCF8/0xCFC), with no MCFG/ECAM window. Select the port-I/O CAM there;
+        // q35/ECAM keeps the MmioCam path unchanged.
+        #[cfg(target_arch = "x86_64")]
+        if pci::pci_uses_portio() {
+            match PciBus::<PortIoCam>::new_portio() {
+                Ok(bus) => return self.enumerate_bus(bus, context, bus_id),
+                Err(err) => {
+                    log::error!("PCI backend: failed to init port-I/O bus: {:?}", err);
+                    return Ok(());
+                }
+            }
+        }
+        match PciBus::new(self.cam) {
+            Ok(bus) => self.enumerate_bus(bus, context, bus_id),
+            Err(err) => {
+                log::error!("PCI backend: failed to init bus: {:?}", err);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl PciBackend {
     #[expect(
         clippy::too_many_lines,
         reason = "CG-028-focused-functions: TODO(cg): legacy PCI enumeration; split bus scan, BAR \
                   allocation and device registration"
     )]
-    fn enumerate(&mut self, context: &mut EnumerationContext, bus_id: BusId) -> DriverResult {
-        let mut bus = match PciBus::new(self.cam) {
-            Ok(bus) => bus,
-            Err(err) => {
-                log::error!("PCI backend: failed to init bus: {:?}", err);
-                return Ok(());
-            }
-        };
-
+    fn enumerate_bus<B: PciBusAccess>(
+        &mut self,
+        mut bus: B,
+        context: &mut EnumerationContext,
+        bus_id: BusId,
+    ) -> DriverResult {
         let source = bus.source();
         let origin = match source {
             PciConfigSource::RuntimeOverride | PciConfigSource::Static => {

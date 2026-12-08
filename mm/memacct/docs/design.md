@@ -83,10 +83,20 @@ cgroup controller teardown path; it takes the same accounting lock as a charge.
 `max` is enforced at charge time. A rejected charge increments `max` once on
 the node whose limit was hit and propagates `NoMemory`.
 
-`low` and `high` are retained as thresholds for a future reclaim implementation.
-This kernel has no reclaim path, so charging does not fabricate `low`/`high`
-events. `oom` and `oom_kill` remain zero because no OOM killer is invoked by
-this crate.
+`low` and `high` are reclaim thresholds. `high` now has a consumer: the PSI
+layer's fault-path direct-reclaim throttle (`kpsi::direct_reclaim`, installed into
+`memspace::direct_reclaim`) reads `high`/`hierarchical_usage` and reclaims a bounded
+batch when a faulting task's cgroup is over `high`. Charging itself still does not
+fabricate `low`/`high` events; `oom` and `oom_kill` remain zero because no OOM
+killer is invoked by this crate.
+
+PSI: charging never blocks (a `max` rejection returns `NoMemory` immediately), so
+the charge path itself has no memory stall to sample. The `memory.high` throttle is
+a *pre-fault* direct reclaim in the sleepable fault path, not a charge-path block;
+its reclaim wait takes `ktask::stall_guard(ktask::StallResource::Memory)` in
+`kpsi::direct_reclaim::throttle`. A future charge-path block (e.g. a blocking
+`memory.max`/`memory.high` retry) would likewise need the guard at its wait site,
+not in the non-blocking charge path.
 
 Peaks are monotonic high-water marks and can be reset under `CHARGE_LOCK`.
 Stats distinguish anonymous and file-backed charges using the allocation class

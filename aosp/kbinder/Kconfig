@@ -1,0 +1,19 @@
+menu "Android Binder IPC"
+
+config KFEAT_AOSP_BINDER
+    bool "Android Binder IPC driver"
+    depends on KFEAT_FS
+    default n
+    help
+      Enable the Android Binder IPC driver (crate `kbinder`), which provides
+      /dev/binder, /dev/hwbinder and /dev/vndbinder for AOSP userspace.
+
+      This is currently a skeleton: only the Linux Binder UAPI (ioctl numbers,
+      BC_/BR_ commands and wire structures) is present. The driver state
+      machine, per-process mmap arena, fd translation, death notifications and
+      looper protocol are not yet implemented; enabling this option only links
+      the UAPI crate into the kernel build.
+
+      Say N unless you are developing the Android Binder stack.
+
+endmenu

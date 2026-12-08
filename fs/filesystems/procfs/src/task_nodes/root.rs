@@ -25,7 +25,7 @@ use ktime_types::SystemTime;
 #[cfg(feature = "tee")]
 use kvfs::DirMapping;
 use kvfs::{
-    CommandFile, Dentry, DeviceId, FileOperations, GetattrQueryFlags, GetattrRequestMask,
+    CommandFile, Dentry, DeviceId, FileOperations, Filename, GetattrQueryFlags, GetattrRequestMask,
     InodeOperations, InodeSymlinkOperations, LookupFlags, LookupIntent, MagicLinkOps, Metadata,
     MetadataUpdate, MountIdmap, NodeFlags, NodePermission, NodeType, Path, ResolvedObject,
     SeqFileInode, SeqIterator, SimpleDir, SimpleDirLookup, SimpleDirOps, SimpleFile,
@@ -52,7 +52,7 @@ pub(super) fn upgrade_task(task_weak: &WeakKtaskRef) -> VfsResult<KtaskRef> {
 /// `Cred` stores UID/GID in initial-namespace coordinates and
 /// `SimpleFile::new_regular_with_owner` expects those same global values, so
 /// no namespace projection belongs here.
-fn procfs_inode_owner(task: &WeakKtaskRef) -> (u32, u32) {
+pub(super) fn procfs_inode_owner(task: &WeakKtaskRef) -> (u32, u32) {
     task.upgrade().map_or((0, 0), |task| {
         let cred = task.as_thread().real_cred();
         (cred.euid(), cred.egid())
@@ -547,7 +547,16 @@ impl SeqIterator for MapsIter {
         let aspace = self.aspace.lock();
         for vma in aspace.vmas() {
             let start = vma.start().as_usize();
-            let end = vma.end().as_usize();
+            let mut end = vma.end().as_usize();
+            // The exec loader extends the stack VMA a few pages past
+            // USER_STACK_TOP (populated) to back bionic's non-temporal stores
+            // past the stack end. Clamp the reported end back to USER_STACK_TOP
+            // so bionic derives the main-thread stack top = USER_STACK_TOP and
+            // its overshoot lands inside the populated extension rather than
+            // chasing the real VMA end.
+            if start == USER_STACK_TOP - USER_STACK_SIZE && end > USER_STACK_TOP {
+                end = USER_STACK_TOP;
+            }
             let (offset, inode, path) = backend_file_mapping(vma).unwrap_or((0, 0, None));
             self.entries.push(MapsEntry {
                 start,
@@ -1479,6 +1488,43 @@ impl FileOperations for NsProcFile {
     fn read(&self, _file: &VfsFile, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
+
+    fn magic_link(self: Arc<Self>) -> Option<Arc<dyn MagicLinkOps>> {
+        Some(self)
+    }
+}
+
+impl MagicLinkOps for NsProcFile {
+    fn readlink_display(&self) -> VfsResult<String> {
+        // Linux nsfs magic links display "<type>:<inode>", e.g. "mnt:[4026531840]".
+        // Android init's GetMountNamespaceId readlinks /proc/self/ns/mnt and
+        // parses this string; the inode is the namespace identity.
+        Ok(alloc::format!("{}:[{}]", self.kind.name(), self.inode))
+    }
+
+    fn follow(&self, _intent: LookupIntent, _flags: LookupFlags) -> VfsResult<ResolvedObject> {
+        // Opening a namespace file must land on the NsProcFile itself so its
+        // FileOperations::open attaches the NsFd for setns(2). Resolve the
+        // owning task's /proc/<tid>/ns/<kind> with a no-follow lookup (which
+        // returns the magic-link path without re-following) and hand that
+        // location back; follow_magic_link consumes it directly.
+        let task = self.task.upgrade().ok_or(VfsError::NoSuchProcess)?;
+        let tid = task.as_thread().tid();
+        let fs = kprocess::current_user_process_fs_context();
+        let fs = fs.lock();
+        let root = fs.root();
+        let name = alloc::format!("/proc/{}/ns/{}", tid, self.kind.name());
+        let filename = Filename::new(name);
+        let cred = kprocess::current_cred();
+        let path = filename.lookup_at(
+            root,
+            root,
+            LookupIntent::Open,
+            LookupFlags::no_follow(),
+            &cred,
+        )?;
+        Ok(ResolvedObject::location(path))
+    }
 }
 
 struct ThreadNsDir {
@@ -1529,6 +1575,10 @@ impl SimpleDirOps for ThreadDir {
                 "root",
                 "fd",
                 "fdinfo",
+                "attr",
+                "wchan",
+                "stack",
+                "syscall",
             ]
             .into_iter()
             .map(Cow::Borrowed),
@@ -1827,6 +1877,9 @@ impl SimpleDirOps for ThreadDir {
             ),
             "exe" => proc_exe_link_child(lookup, name, ProcExeLink::new(fs.clone(), task_weak)),
             "root" => proc_root_link_child(lookup, name, ProcRootLink::new(fs.clone(), task_weak)),
+            "wchan" => lookup.file(name, super::diag::wchan_file(fs.clone(), task_weak)),
+            "stack" => lookup.file(name, super::diag::stack_file(fs.clone(), task_weak)),
+            "syscall" => lookup.file(name, super::diag::syscall_file(fs.clone(), task_weak)),
             "fd" => {
                 let task = task_weak.upgrade().ok_or(VfsError::NotFound)?;
                 Ok(lookup.dir(
@@ -1864,6 +1917,13 @@ impl SimpleDirOps for ThreadDir {
                     ),
                 ))
             }
+            #[cfg(feature = "aosp-selinux")]
+            "attr" => {
+                let task = task_weak.upgrade().ok_or(VfsError::NotFound)?;
+                Ok(super::attr::make_attr_dir(lookup, name, fs.clone(), &task))
+            }
+            #[cfg(not(feature = "aosp-selinux"))]
+            "attr" => Err(VfsError::NotFound),
             _ => Err(VfsError::NotFound),
         }
     }

@@ -33,6 +33,9 @@ make symbolize LOG=panic.log
 - ⚡ **Always-on frame-pointer unwinding** - raw addresses without DWARF
 - 🔍 **Optional DWARF symbolication** - in-kernel gimli/addr2line (`dwarf`)
 - 🏷️ **Optional compact symbol table** - kallsyms-style annotations (`symtab`)
+- 🔎 **Public symbol lookup** - `lookup_symbol(ip) -> Option<Symbol>` for
+  diagnostic interfaces (procfs `wchan`/`stack`); `Symbol::demangled_name()`
+  resolves Rust mangling
 - ⚙️ **Configurable** - depth limits, memory ranges, validation
 
 ## Quick Start

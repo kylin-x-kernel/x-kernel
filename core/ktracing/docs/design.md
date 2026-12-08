@@ -7,14 +7,20 @@ Consumers use the embedded timestamp: the third-party text formatter's outer
 CPU and timestamp describe the reader. A global stream cannot currently be
 split into per-CPU streams using those outer fields.
 
-The trace ring retains 4096 events in a pre-reserved bounded
+The trace ring retains 16384 events in a pre-reserved bounded
 `VecDeque<TraceRecord>`. Every record embeds 64 raw bytes (`MAX_RECORD_BYTES`),
 its actual length, the capturing task's numeric ID and a 16-byte name prefix.
 The current wakeup and switch records occupy 24 and 40 bytes respectively,
 including the unchanged 8-byte upstream header. Records are 8-byte aligned so
 both the upstream header and u64 payload parser see aligned storage.
 Initialization reserves the entire ring before installing scheduler hooks.
-Capture and oldest-record eviction copy inline data and neither allocate nor
+The scheduler hooks drop idle/internal-only events: a wakeup whose `woken_tid`
+is 0, and a switch whose `prev_tid` and `next_tid` are both 0. The timer tick
+wakes the per-CPU idle task and switches idle→idle every tick; those events
+carry no task-level stall information and would otherwise evict the useful
+history within ~100ms. Switches with at least one nonzero endpoint are kept, so
+a task's last run (`next_tid`) and last block (`prev_tid` + `prev_state`) stay
+visible. Capture and oldest-record eviction copy inline data and neither allocate nor
 free memory. Insertion/eviction is O(1); snapshot output uses linear iteration,
 avoiding repeated front removal in the measurement path. `/proc/tracing/trace` captures a stable,
 read-only snapshot per open; `/proc/tracing/snapshot_abi` advertises version 1.
@@ -54,6 +60,12 @@ Both entries-in-buffer and entries-written are retained record counts, not
 cumulative drop counters. Leave-decision states are passed through switch
 callbacks so a wake-before-switch cannot overwrite a Blocked reason.
 
+The `ksyscall` one-shot stall snapshot (`xkernel.snaponly=1` +
+`xkernel.schedtrace=1`) is a second consumer of `dump_trace_records()`: it
+prints the retained ring as `[sched] `-prefixed console lines after the futex
+dumps, so a boot deadlock snapshot carries the recent wake/switch history
+without a shell or a mounted trace filesystem.
+
 ## Locked trace-pipe dependency contract
 
 The workspace requirement is `ktracepoint = "0.5"`; Cargo.lock selects 0.5.5.
@@ -92,7 +104,7 @@ records in the text snapshot, and restores both prior event enable states.
 
 Each independently opened trace description freezes its own generation; N
 readable opens therefore retain N buffers and perform N formatting passes.
-The 4096-record ring bounds each pass only. This PR accepts linear retention
+The 16384-record ring bounds each pass only. This PR accepts linear retention
 until close rather than silently regenerating on read, which would invalidate
 the snapshot ABI. It does not introduce a per-inode aggregate quota, change
 the default simple-file permissions, or treat descriptor limits as a byte
@@ -101,7 +113,9 @@ budget. Sharing an existing snapshot through clone keeps one allocation.
 ## Kernel text protection
 
 Static-key text patching requires sleepable task context after runtime kernel
-mapping admission. The current control path is the procfs event-enable write;
+mapping admission. The control paths are the procfs event-enable write and the
+`ksyscall` memtrace boot gate (`xkernel.schedtrace=1`), which arms both scheduler
+events from its spawned sleepable snapshot/monitor task before the stall window;
 scheduler/IRQ capture does not patch text. One kernel address-space mutex covers
 PTE edits and synchronous TLB completion. Early boot and IRQ/NMI callers must
 not invoke this control operation; IRQ root reads use the cached root.

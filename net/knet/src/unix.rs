@@ -249,6 +249,25 @@ lazy_static! {
     static ref ABSTRACT_BINDINGS: Mutex<HashMap<Arc<[u8]>, AbstractBindEntry>> =
         Mutex::new(HashMap::new());
     static ref PATH_BINDINGS: Mutex<HashMap<usize, PathBindEntry>> = Mutex::new(HashMap::new());
+    static ref PATH_TAKEOVER: Mutex<HashMap<Arc<str>, fn()>> = Mutex::new(HashMap::new());
+}
+
+/// Registers a one-shot takeover hook for a pathname socket.
+///
+/// Kernel-side bring-up services (for example the Android logd stand-in) bind
+/// their endpoints before userspace starts. When a later bind succeeds on the
+/// same path, the hook runs once so the kernel service can stop and let the
+/// real userspace daemon own the endpoint. The hook is removed before it runs;
+/// a failing bind does not trigger it.
+pub fn register_path_takeover(path: &str, hook: fn()) {
+    PATH_TAKEOVER.lock().insert(Arc::from(path), hook);
+}
+
+fn notify_path_takeover(path: &str) {
+    let hook = PATH_TAKEOVER.lock().remove(path);
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 fn path_inode_key(loc: &Path) -> usize {
@@ -369,6 +388,7 @@ fn lookup_or_create_bind_entry(
                     .clone()
             };
             f(entry.as_ref())?;
+            notify_path_takeover(path.as_ref());
             Ok(None)
         }
     }

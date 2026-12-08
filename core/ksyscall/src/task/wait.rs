@@ -17,7 +17,7 @@ use core::{future::poll_fn, task::Poll};
 use bitflags::bitflags;
 use kerrno::{KError, KResult, LinuxError};
 use kpoll::PollRegistrations;
-use kprocess::{Pid, Process, wait_reap, wait_reap::WaitedChild};
+use kprocess::{AsThread, Pid, Process, wait_reap, wait_reap::WaitedChild};
 use ktask::{current, future::block_on};
 use linux_raw_sys::general::{
     __WALL, __WCLONE, __WNOTHREAD, P_ALL, P_PGID, P_PID, P_PIDFD, WCONTINUED, WEXITED, WNOHANG,
@@ -147,6 +147,53 @@ fn scan_waitable_child(
     }
 }
 
+/// Scans the tracer's ptrace children for a tracee in a signal-delivery-stop.
+///
+/// Linux reparents a ptrace tracee to its tracer for wait purposes; a stopped
+/// tracee reports `WIFSTOPPED` through the tracer's `waitpid`. The stop is not
+/// consumed (the tracee stays attached until `PTRACE_CONT`/`DETACH`). Only
+/// `WUNTRACED`/`__WALL` waits request stop reports; a plain exit wait skips them.
+fn scan_ptrace_stop(
+    proc: &Arc<Process>,
+    selector: WaitPid,
+    options: WaitOptions,
+) -> Option<WaitedChild> {
+    if !options.contains(WaitOptions::WUNTRACED) && !options.contains(WaitOptions::WALL) {
+        return None;
+    }
+    for tracee in proc.ptrace_children() {
+        let matches = match selector {
+            WaitPid::Any => true,
+            WaitPid::Pid(pid) => tracee.pid() == pid,
+            WaitPid::Pgid(pgid) => tracee.group().pgid() == pgid,
+        };
+        if !matches {
+            continue;
+        }
+        if let Ok(task) = kprocess::task_by_tid(tracee.pid())
+            && let Some(thr) = task.try_as_thread()
+        {
+            let signo = thr.ptrace_stop_signal();
+            if signo != 0 {
+                return Some(WaitedChild::ptrace_stop(&tracee, signo));
+            }
+        }
+    }
+    None
+}
+
+/// Returns whether the tracer has any attached ptrace child matching `selector`.
+///
+/// Used to keep a `waitpid` blocking for a tracee stop when the tracer has no
+/// real children (the exit scan would otherwise report `ECHILD`).
+fn has_matching_ptrace_child(proc: &Arc<Process>, selector: WaitPid) -> bool {
+    proc.ptrace_children().iter().any(|tracee| match selector {
+        WaitPid::Any => true,
+        WaitPid::Pid(pid) => tracee.pid() == pid,
+        WaitPid::Pgid(pgid) => tracee.group().pgid() == pgid,
+    })
+}
+
 unittest::path_mod_test!(wait_test_sync, "../../ut-tests/task/wait/wait_test_sync.rs");
 
 /// Translates a caller-supplied child PID into the root number the wait
@@ -178,22 +225,49 @@ fn wait_on_matching_children_with(
 ) -> KResult<isize> {
     let current = current();
 
-    let mut check_children = || match scan_waitable_child(proc, selector, options)? {
-        WaitScanResult::Ready(waited) => {
+    let mut check_children = || {
+        // G43 ptrace: a stopped tracee reports WIFSTOPPED before the exit scan.
+        if let Some(waited) = scan_ptrace_stop(proc, selector, options) {
             on_ready(&waited)?;
-            // Linux reports the reaped child's number in the caller's active
-            // PID namespace (pid_nr_ns), keeping the wait→kill round trip in
-            // one number space; the child keeps its root number internally.
             let observer = proc.active_pid_namespace();
             let reported = waited
                 .process()
                 .number_in_namespace(&observer)
                 .unwrap_or_else(|| waited.pid());
-            Ok(Some(reported as _))
+            return Ok(Some(reported as _));
         }
-        WaitScanResult::NoMatchingChild => Err(KError::from(LinuxError::ECHILD)),
-        WaitScanResult::NoWaitableChild if options.contains(WaitOptions::WNOHANG) => Ok(Some(0)),
-        WaitScanResult::NoWaitableChild => Ok(None),
+        match scan_waitable_child(proc, selector, options)? {
+            WaitScanResult::Ready(waited) => {
+                on_ready(&waited)?;
+                // Linux reports the reaped child's number in the caller's active
+                // PID namespace (pid_nr_ns), keeping the wait→kill round trip in
+                // one number space; the child keeps its root number internally.
+                let observer = proc.active_pid_namespace();
+                let reported = waited
+                    .process()
+                    .number_in_namespace(&observer)
+                    .unwrap_or_else(|| waited.pid());
+                Ok(Some(reported as _))
+            }
+            WaitScanResult::NoMatchingChild => {
+                // A tracer with attached ptrace children but no real children
+                // must block for a tracee stop, not fail ECHILD: the exit scan
+                // sees no real child, yet a ptrace child exists.
+                if has_matching_ptrace_child(proc, selector) {
+                    if options.contains(WaitOptions::WNOHANG) {
+                        Ok(Some(0))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Err(KError::from(LinuxError::ECHILD))
+                }
+            }
+            WaitScanResult::NoWaitableChild if options.contains(WaitOptions::WNOHANG) => {
+                Ok(Some(0))
+            }
+            WaitScanResult::NoWaitableChild => Ok(None),
+        }
     };
 
     let mut registrations = PollRegistrations::new();
@@ -207,6 +281,10 @@ fn wait_on_matching_children_with(
 
         let mut context = registrations.context(cx);
         if context.register(proc.child_exit_event()).is_err() {
+            return Poll::Ready(Err(KError::NoMemory));
+        }
+        // G43 ptrace: also wake on a tracee entering a ptrace signal-stop.
+        if context.register(proc.ptrace_child_event()).is_err() {
             return Poll::Ready(Err(KError::NoMemory));
         }
         drop(context);

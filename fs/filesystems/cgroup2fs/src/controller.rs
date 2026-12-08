@@ -5,11 +5,20 @@
 use alloc::{format, sync::Arc, vec::Vec};
 
 use kcgroup::{Cgroup, ControllerKind};
-use kvfs::{CommandFile, SimpleFile, SimpleFileOperation, SimpleFs, VfsError};
+use kvfs::{CommandFile, SimpleFile, SimpleFileOperation, SimpleFs, VfsError, VfsInode};
 
 use crate::{command, control, cpu, cpuset, memory, pids};
 
 type ControllerFiles = Vec<(&'static str, Arc<SimpleFile>)>;
+
+/// Custom (non-`SimpleFile`) inodes a controller contributes, such as the
+/// per-memcg `memory.pressure` node. Visibility is re-checked on every lookup
+/// exactly like the `SimpleFile` control files.
+type ControllerExtraFiles = Vec<(&'static str, Arc<VfsInode>)>;
+
+fn no_extra_files(_fs: Arc<SimpleFs>, _cgroup: Arc<Cgroup>) -> ControllerExtraFiles {
+    Vec::new()
+}
 
 /// One controller exposed by cgroup2fs.
 ///
@@ -21,6 +30,7 @@ type ControllerFiles = Vec<(&'static str, Arc<SimpleFile>)>;
 pub(crate) struct ControllerAdapter {
     pub(crate) kind: ControllerKind,
     pub(crate) files: fn(Arc<SimpleFs>, Arc<Cgroup>) -> ControllerFiles,
+    pub(crate) extra_files: fn(Arc<SimpleFs>, Arc<Cgroup>) -> ControllerExtraFiles,
 }
 
 impl ControllerAdapter {
@@ -33,18 +43,22 @@ const CONTROLLERS: &[ControllerAdapter] = &[
     ControllerAdapter {
         kind: ControllerKind::Pids,
         files: pids::files,
+        extra_files: no_extra_files,
     },
     ControllerAdapter {
         kind: ControllerKind::Cpu,
         files: cpu::files,
+        extra_files: no_extra_files,
     },
     ControllerAdapter {
         kind: ControllerKind::Cpuset,
         files: cpuset::files,
+        extra_files: no_extra_files,
     },
     ControllerAdapter {
         kind: ControllerKind::Memory,
         files: memory::files,
+        extra_files: memory::extra_files,
     },
 ];
 

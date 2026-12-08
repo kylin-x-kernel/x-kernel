@@ -262,6 +262,18 @@ pub(crate) fn next_owner<H: PiHost>(lock: &LockState<H>, token: &GraphToken) -> 
         .map(|waiter| waiter.task.clone())
 }
 
+/// Diagnostic: clone every queued waiter task in priority order.
+pub(crate) fn waiter_tasks<H: PiHost>(
+    lock: &LockState<H>,
+    token: &GraphToken,
+) -> alloc::vec::Vec<H::Task> {
+    lock.inner(token)
+        .waiters
+        .iter()
+        .map(|waiter| waiter.task.clone())
+        .collect()
+}
+
 fn donor_boost<H: PiHost>(task: &H::Task, token: &GraphToken) -> u8 {
     H::node(task)
         .donors(token)

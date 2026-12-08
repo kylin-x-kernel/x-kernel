@@ -402,14 +402,19 @@ fn transferred_read_completes_without_task_or_mapping_lock_ownership() {
 #[def_test]
 fn split_read_publishes_only_after_all_parts_retire() {
     use alloc::sync::Arc;
+
     use kerrno::KError;
 
     for outcome in 0..3 {
         let folio = Arc::new(crate::Folio::new_zeroed(7).unwrap());
         let read = folio.lock().unwrap().into_read(&folio);
         let read = read.split_at(0).err().unwrap();
-        let (mut first, tail) = read.split_at(1024).unwrap_or_else(|_| panic!("valid split"));
-        let (mut middle, mut last) = tail.split_at(1024).unwrap_or_else(|_| panic!("valid split"));
+        let (mut first, tail) = read
+            .split_at(1024)
+            .unwrap_or_else(|_| panic!("valid split"));
+        let (mut middle, mut last) = tail
+            .split_at(1024)
+            .unwrap_or_else(|_| panic!("valid split"));
         assert_eq!(first.offset(), 0);
         assert_eq!(middle.offset(), 1024);
         assert_eq!(last.offset(), 2048);
@@ -430,7 +435,10 @@ fn split_read_publishes_only_after_all_parts_retire() {
             }
         });
         assert_eq!(completion.join(), 0);
-        assert!(folio.try_lock().is_none(), "first part still owns device access");
+        assert!(
+            folio.try_lock().is_none(),
+            "first part still owns device access"
+        );
         first.complete(Ok(())).unwrap();
         let mut guard = folio.try_lock().expect("last part must release the lock");
         assert_eq!(guard.is_uptodate(), outcome == 0);
@@ -440,6 +448,27 @@ fn split_read_publishes_only_after_all_parts_retire() {
             assert!(guard.data()[2048..].iter().all(|&byte| byte == 0x33));
         }
     }
+}
+
+#[def_test(serial)]
+fn abandoned_read_lock_is_force_released_for_waiter() {
+    use alloc::sync::Arc;
+
+    // Simulate an initializing token abandoned by its owning task dying mid-read
+    // (stack freed without Drop): the folio stays locked with no live owner.
+    let folio = Arc::new(crate::Folio::new_zeroed(9).unwrap());
+    let read = folio.lock().unwrap().into_read(&folio);
+    core::mem::forget(read);
+    assert!(folio.try_lock().is_none(), "abandoned token keeps the lock");
+
+    let target = folio.clone();
+    let waiter = ktask::spawn(move || {
+        // The wait safety net must invalidate and release the abandoned lock so
+        // this waiter proceeds with a fresh identity instead of wedging forever.
+        let guard = target.lock().unwrap();
+        assert!(guard.is_invalidated(), "force-released folio is invalidated");
+    });
+    assert_eq!(waiter.join(), 0);
 }
 
 #[def_test(serial)]

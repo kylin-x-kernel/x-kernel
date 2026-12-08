@@ -8,6 +8,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::sync::atomic::{AtomicI64, Ordering};
 
 use vmobj::{
     MappingView, MappingViewId, MappingViewNotifier, MappingViewRange, MappingViewSpec,
@@ -15,6 +16,14 @@ use vmobj::{
 };
 
 use super::AddressSpace;
+
+/// Live registered-view count, for byte-heap leak isolation (diagnostic).
+static VIEW_LIVE: AtomicI64 = AtomicI64::new(0);
+
+/// Live VMA views registered across all inode address spaces.
+pub(crate) fn live_view_count() -> i64 {
+    VIEW_LIVE.load(Ordering::Relaxed)
+}
 
 struct AddressSpaceViewRegistration {
     address_space: Weak<AddressSpace>,
@@ -93,6 +102,7 @@ impl AddressSpace {
         // alias created between PTE revocation and inode policy publication.
         let _invalidate_guard = self.invalidate_lock.read();
         let id = next_mapping_view_id();
+        VIEW_LIVE.fetch_add(1, Ordering::Relaxed);
         self.views.lock().insert(
             id,
             RegisteredView {
@@ -119,7 +129,9 @@ impl AddressSpace {
     }
 
     fn unregister_view(&self, id: MappingViewId) {
-        self.views.lock().remove(&id);
+        if self.views.lock().remove(&id).is_some() {
+            VIEW_LIVE.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Returns the object ranges of all registered views, for tests.

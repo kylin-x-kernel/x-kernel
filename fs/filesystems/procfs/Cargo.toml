@@ -22,8 +22,11 @@ lock_stat = ["dep:klockstat", "klockstat/stats"]
 sched_stat = ["ktask/sched_stat"]
 smp = []
 vmm = ["dep:kvmm"]
+psi = ["dep:kpsi", "dep:kpoll"]
+aosp-selinux = ["dep:kselinux"]
 
 [dependencies]
+backtrace.workspace = true
 kalloc-types.workspace = true
 kfd_objects.workspace = true
 iov_iter.workspace = true
@@ -32,6 +35,9 @@ kirq.workspace = true
 kerrno.workspace = true
 kcred.workspace = true
 knet = { workspace = true, optional = true }
+kpoll = { workspace = true, optional = true }
+kpsi = { workspace = true, optional = true }
+kselinux = { workspace = true, optional = true }
 kns.workspace = true
 kvfs.workspace = true
 macros.workspace = true

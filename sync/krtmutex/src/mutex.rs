@@ -452,6 +452,19 @@ impl<H: PiHost> RawRtMutex<H> {
     pub fn is_locked(&self) -> bool {
         with_graph(|token| self.mutex.state().inner(token).owner.is_some())
     }
+
+    /// Diagnostic snapshot: the current owner (if any) and every queued waiter
+    /// task, in priority order. Read-only; used by the gated PI stall tracer to
+    /// reveal a lost handoff wake (owner idle/runnable while waiters sleep) or a
+    /// circular wait (owner blocked on a waiter). Allocates a `Vec`.
+    pub fn debug_state(&self) -> (Option<H::Task>, alloc::vec::Vec<H::Task>) {
+        with_graph(|token| {
+            let state = self.mutex.state();
+            let owner = state.inner(token).owner.clone();
+            let waiters = graph::waiter_tasks(state, token);
+            (owner, waiters)
+        })
+    }
 }
 
 /// Task-bound enrollment in a [`RawRtMutex`]; success retains ownership.

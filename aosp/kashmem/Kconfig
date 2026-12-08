@@ -1,0 +1,21 @@
+menu "Android ashmem"
+
+config KFEAT_AOSP_ASHMEM
+    bool "Android ashmem shared-memory shim"
+    depends on KFEAT_FS
+    default n
+    help
+      Enable the Android ashmem driver (crate `kashmem`), which provides
+      /dev/ashmem for AOSP userspace (libcutils). Each open creates a named,
+      sized shared-memory region backed by a memfd; the descriptor travels
+      over Binder so every mapping shares the same pages.
+
+      The ioctl surface (SET_NAME/GET_NAME/SET_SIZE/GET_SIZE/SET_PROT_MASK/
+      GET_PROT_MASK/PIN/UNPIN/GET_PIN_STATUS/PURGE_ALL_CACHES/GET_FILE_ID) is
+      implemented. Mapping the region through the ashmem descriptor itself
+      requires a VFS device-backing mmap hook that is not yet available; see
+      the crate WIRING.md.
+
+      Say N unless you are developing the Android shared-memory stack.
+
+endmenu

@@ -3,6 +3,10 @@
 mod cam;
 mod hypercalls;
 
+pub use cam::HypCam;
+use hypercalls::HypIoRegion;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
 use super::{
     DeviceStatus, DeviceType, Transport,
     pci::{
@@ -14,9 +18,6 @@ use super::{
     },
 };
 use crate::{Error, hal::PhysAddr, transport::InterruptStatus};
-pub use cam::HypCam;
-use hypercalls::HypIoRegion;
-use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 macro_rules! configread {
     ($common_cfg:expr, $field:ident) => {
@@ -258,7 +259,8 @@ impl Transport for HypPciTransport {
     fn read_config_space<T: FromBytes>(&self, offset: usize) -> Result<T, Error> {
         assert!(
             align_of::<T>() <= 4,
-            "Driver expected config space alignment of {} bytes, but VirtIO only guarantees 4 byte alignment.",
+            "Driver expected config space alignment of {} bytes, but VirtIO only guarantees 4 \
+             byte alignment.",
             align_of::<T>()
         );
         assert_eq!(offset % align_of::<T>(), 0);
@@ -278,7 +280,8 @@ impl Transport for HypPciTransport {
     ) -> Result<(), Error> {
         assert!(
             align_of::<T>() <= 4,
-            "Driver expected config space alignment of {} bytes, but VirtIO only guarantees 4 byte alignment.",
+            "Driver expected config space alignment of {} bytes, but VirtIO only guarantees 4 \
+             byte alignment.",
             align_of::<T>()
         );
         assert_eq!(offset % align_of::<T>(), 0);

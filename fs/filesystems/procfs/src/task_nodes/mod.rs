@@ -4,6 +4,9 @@
 
 //! Process and thread related procfs nodes.
 
+#[cfg(feature = "aosp-selinux")]
+pub(crate) mod attr;
+pub(crate) mod diag;
 pub(crate) mod mounts;
 pub(crate) mod root;
 #[cfg(feature = "tee")]

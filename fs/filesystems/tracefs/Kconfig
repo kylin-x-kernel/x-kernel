@@ -1,0 +1,16 @@
+menu "tracefs filesystem"
+
+config KFEAT_FS_TRACEFS
+    bool "tracefs filesystem (Android atrace bring-up)"
+    depends on KFEAT_FS
+    default y
+    help
+      Enable the tracefs mount ABI (crate `tracefs`, `mount -t tracefs`).
+      Android's atrace HAL mounts tracefs at /sys/kernel/tracing (or
+      /sys/kernel/debug/tracing) and CHECKs that the events directory exists;
+      without the type the mount fails ENODEV and atrace aborts. Bring-up:
+      a static tree with events/, trace_marker and the standard tracer control
+      files; writes are accepted no-ops and reads return Linux-shaped defaults.
+      Real ftrace event recording stays out of scope.
+
+endmenu

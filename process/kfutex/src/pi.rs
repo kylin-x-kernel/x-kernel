@@ -30,6 +30,26 @@ pub(super) struct PiState {
     user: Option<UserPiOwner>,
 }
 
+impl PiState {
+    /// Gated PI stall diagnostic: print the owner TID and queued waiter TIDs.
+    /// A non-zero owner with sleeping waiters whose owner is itself idle/runnable
+    /// reveals a lost handoff wake; an owner blocked on a waiter reveals a cycle.
+    pub(super) fn debug_dump(&self, idx: &PiIndex) {
+        let (owner, waiters) = self.lock.debug_state();
+        if owner.is_none() && waiters.is_empty() {
+            return;
+        }
+        let otid = owner.as_ref().map_or(0, |t| t.trace_id() as u32);
+        let wtids: alloc::vec::Vec<u32> = waiters.iter().map(|t| t.trace_id() as u32).collect();
+        let user_tid = self.user.as_ref().map_or(0, |u| u.word_tid);
+        log::warn!(
+            "[pitrace] pi={idx:?} owner_tid={otid} user_tid={user_tid} owner_died={} \
+             waiters={wtids:?}",
+            self.user.as_ref().is_some_and(|u| u.owner_died),
+        );
+    }
+}
+
 #[path = "pi_user.rs"]
 mod user;
 pub use user::PiFutexContext;

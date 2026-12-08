@@ -819,3 +819,45 @@ fn file_lock_context_allocation_failure_is_retryable() {
     assert!(core::ptr::eq(context, reused));
     assert!(core::ptr::eq(context, inode.existing_file_locks().unwrap()));
 }
+
+/// `VfsInode::open_file` forwards an open into an existing builder using the
+/// inode's own file operations. This is the delegation hook the bare
+/// `/dev/ptmx` character node uses to forward into the opener's devpts
+/// instance (Linux `devpts_acquire()`), so the resolved inode's opener runs
+/// rather than the fallback's.
+#[def_test]
+fn open_file_forwards_to_the_resolved_inode_operations() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    struct RecordingOpen {
+        opened: AtomicBool,
+    }
+    impl FileOperations for RecordingOpen {
+        fn open(self: Arc<Self>, _inode: &VfsInode, _file: &mut VfsFileBuilder) -> VfsResult<()> {
+            self.opened.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let operations = Arc::new(RecordingOpen {
+        opened: AtomicBool::new(false),
+    });
+    let inode = VfsInode::new_file_with_operations(
+        Arc::new(()),
+        crate::empty_inode_operations(),
+        operations.clone(),
+        NodeFlags::NON_CACHEABLE,
+        VfsInodeInit::new(
+            44,
+            0,
+            Umode::new(
+                NodeType::CharacterDevice,
+                NodePermission::from_bits_truncate(0o666),
+            ),
+        ),
+    );
+    let mut builder =
+        VfsFileBuilder::allocate(OpenFlags::READ_WRITE, kcred::initial_cred()).unwrap();
+    inode.open_file(&mut builder).unwrap();
+    assert!(operations.opened.load(Ordering::SeqCst));
+}

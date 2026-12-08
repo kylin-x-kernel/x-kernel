@@ -33,6 +33,17 @@ pub(crate) use wire::route::{
 
 pub const NETLINK_ROUTE: i32 = 0;
 pub(super) const NETLINK_USERSOCK: i32 = 2;
+/// `NETLINK_INET_DIAG` (also `NETLINK_SOCK_DIAG`). netd's `SkDestroyListener`
+/// opens it to subscribe to socket-destroy multicast notifications. This kernel
+/// has no inet_diag subsystem, so it is accepted as a sink: the socket binds and
+/// connects but never receives destroy events (cookie-tag cleanup stays inert).
+pub(super) const NETLINK_INET_DIAG: i32 = 4;
+/// `NETLINK_NFLOG` (legacy xt_quota2 quota events) and `NETLINK_NETFILTER`
+/// (nfnetlink: NFLogListener / strict socket). netd opens both; this kernel has
+/// no netfilter subsystem, so they are accepted as sinks (socket/bind/connect
+/// succeed, config sends are swallowed, no events are delivered).
+pub(super) const NETLINK_NFLOG: i32 = 5;
+pub(super) const NETLINK_NETFILTER: i32 = 12;
 pub(super) const NETLINK_AUDIT: i32 = 9;
 pub(super) const NETLINK_KOBJECT_UEVENT: i32 = 15;
 /// Number of netlink protocol slots, matching Linux `MAX_LINKS`.
@@ -43,13 +54,21 @@ pub const NETLINK_MAX_LINKS: i32 = 32;
 /// protocol's `ngroups` in `netlink_setsockopt`; the group mask kept on the
 /// socket address is 32 bits wide, so the accepted range is 1..=32.
 pub(super) const NETLINK_GROUP_COUNT: i32 = 32;
-/// Protocols accepted by `socket(AF_NETLINK, ...)`. `NETLINK_AUDIT` has no
-/// kernel handler here; it is a sink so audit emitters (systemd-resolved) can
-/// open their audit socket and send best-effort messages.
+/// Protocols accepted by `socket(AF_NETLINK, ...)`. `NETLINK_AUDIT`,
+/// `NETLINK_INET_DIAG`, `NETLINK_NFLOG` and `NETLINK_NETFILTER` have no kernel
+/// handler here; they are sinks so audit emitters (systemd-resolved), netd's
+/// `SkDestroyListener` and `NFLogListener`/strict sockets can open, bind and
+/// connect without `EPROTONOSUPPORT`.
 pub fn netlink_protocol_supported(protocol: i32) -> bool {
     matches!(
         protocol,
-        NETLINK_ROUTE | NETLINK_USERSOCK | NETLINK_AUDIT | NETLINK_KOBJECT_UEVENT
+        NETLINK_ROUTE
+            | NETLINK_USERSOCK
+            | NETLINK_INET_DIAG
+            | NETLINK_NFLOG
+            | NETLINK_AUDIT
+            | NETLINK_NETFILTER
+            | NETLINK_KOBJECT_UEVENT
     )
 }
 pub(super) const NLM_F_REQUEST: u16 = 0x0001;

@@ -131,6 +131,15 @@ impl PlatformPowerIf {
         karch::stop_cpu()
     }
 
+    fn reset() -> ! {
+        info!("Restarting system...");
+        // No firmware reset agent is wired on this platform yet; degrade to a
+        // halt with power kept so the caller terminates instead of looping.
+        // A GED/ACPI reset register is a follow-up.
+        warn!("no platform reset agent; halting instead of restarting");
+        karch::stop_cpu()
+    }
+
     fn suspend_to_ram() -> KResult {
         // The GED sleep-control register could express S3 here, but no
         // wakeup path exists.

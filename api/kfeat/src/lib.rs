@@ -78,6 +78,25 @@ extern crate kworkng as _;
 #[cfg(feature = "fs_devpts")]
 extern crate devpts as _;
 
+// Linked for its `register_init` entry: atrace mounts tracefs by name at
+// runtime, and no other crate references its symbols (same pattern as devpts).
+#[cfg(feature = "fs_tracefs")]
+extern crate tracefs as _;
+
+// Linked for its `register_init` entry: vold mounts fusectl by name at
+// /sys/fs/fuse/connections; no other crate references its symbols.
+#[cfg(feature = "fs_fusectl")]
+extern crate fusectl as _;
+
+// Linked for their `register_init` late-init entries: the Android property and
+// logd services are activated only through the feature edge (`dep:`), and no
+// other crate references their symbols, so the linker would otherwise drop the
+// rlib members holding the `.init_array` statics (same pattern as devpts).
+#[cfg(feature = "aosp_logd")]
+extern crate klogd as _;
+#[cfg(feature = "aosp_properties")]
+extern crate kproperties as _;
+
 #[cfg(feature = "fs_fat")]
 extern crate fat as _;
 #[cfg(feature = "fs_ext4")]

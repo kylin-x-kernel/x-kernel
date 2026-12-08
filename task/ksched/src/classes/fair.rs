@@ -22,6 +22,7 @@ use intrusive_collections::{Adapter, DefaultLinkOps, KeyAdapter};
 use crate::{
     class::{ClassOps, EnqueueKind, LeaveReason},
     clock::RqClock,
+    config::wake_protect_ns,
     entity::{QueueSeat, RqLocked, SchedTask},
     fair_tree::{DeadlineKey, FairLink, FairTree, FairTreeAdapter},
     owner::{OwnerPointerOps, SharedOwner},
@@ -672,6 +673,15 @@ impl<T, Owner: SharedOwner<SchedTask<T>>> FairClass<T, Owner> {
         !is_eligible(curr.fair().vruntime.get(tok), avg) || !Self::entity_before(curr, peer, tok)
     }
 
+    /// Whether `curr` is inside its freshly-woken preemption-protection window
+    /// (Linux `sched_wakeup_granularity` analogue). Lets a woken task finish a
+    /// user-space critical section before a peer preempts it. No-op when the
+    /// window is disabled (`wake_protect_ns() == 0`).
+    fn wake_protected(&self, curr: &SchedTask<T>, clk: &RqClock, tok: RqLocked) -> bool {
+        let until = curr.fair().wake_protect_until_ns.get(tok);
+        until != 0 && clk.now_ns() < until
+    }
+
     fn is_unplaced(task: &SchedTask<T>, tok: RqLocked) -> bool {
         let fair = task.fair();
         fair.vlag.get(tok) == 0 && fair.vruntime.get(tok) == 0 && fair.deadline.get(tok) == 0
@@ -720,7 +730,15 @@ impl<T, Owner: SharedOwner<SchedTask<T>>> ClassOps<T, Owner> for FairClass<T, Ow
                 self.place_new_entity(&task, curr, tok);
                 self.enqueue_tree(task, curr, tok);
             }
-            EnqueueKind::Wake { sync } => self.enqueue_wake(task, curr, sync, tok),
+            EnqueueKind::Wake { sync } => {
+                let protect_ns = wake_protect_ns();
+                if protect_ns > 0 {
+                    task.fair()
+                        .wake_protect_until_ns
+                        .set(clk.now_ns().saturating_add(protect_ns), tok);
+                }
+                self.enqueue_wake(task, curr, sync, tok)
+            }
             EnqueueKind::MigrateIn => self.enqueue_wake(task, curr, false, tok),
             EnqueueKind::ClassChange => {
                 // Keep the lag saved by dequeue / switched_from. Do not
@@ -874,13 +892,19 @@ impl<T, Owner: SharedOwner<SchedTask<T>>> ClassOps<T, Owner> for FairClass<T, Ow
         self.update_deadline(curr, tok)
     }
 
-    fn tick_preempts(&mut self, curr: &SchedTask<T>, _clk: &RqClock, tok: RqLocked) -> bool {
+    fn tick_preempts(&mut self, curr: &SchedTask<T>, clk: &RqClock, tok: RqLocked) -> bool {
+        if self.wake_protected(curr, clk, tok) {
+            return false;
+        }
         self.peer_preempts(curr, tok)
     }
 
-    fn wakeup_preempts(&mut self, curr: &SchedTask<T>, _clk: &RqClock, tok: RqLocked) -> bool {
+    fn wakeup_preempts(&mut self, curr: &SchedTask<T>, clk: &RqClock, tok: RqLocked) -> bool {
         // Same body as `tick_preempts` today. Keep the mouth so a later wake
         // probe can refuse to clear `has_sync_wake` independently of tick.
+        if self.wake_protected(curr, clk, tok) {
+            return false;
+        }
         self.peer_preempts(curr, tok)
     }
 

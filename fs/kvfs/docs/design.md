@@ -99,6 +99,32 @@ time, so child mounts such as `/dev/shm` and `/dev/pts` remain visible. The
 containment test is intentionally one-way: a request that would loosen a flag
 is not treated as a remount; callers must use `MS_REMOUNT` to change flags.
 
+## Mount propagation across namespace clones
+
+Linux defaults mount-namespace clones to private and propagates new mounts only
+through explicit `MS_SHARED`/`MS_SLAVE` peer groups. KVFS uses a bring-up model:
+`clone_mount_tree` links each cloned mount to its source as a bidirectional
+propagation peer (`Mount::mnt_peers`) and records the source as `mnt_master`.
+`graft_tree`/`graft_tree_arc` propagate a newly installed child mount to every
+peer of the parent mount, indexing the same child `Mount` under the mountpoint
+dentry key (identical across clones because dentries belong to the superblock).
+This keeps a mount added after `unshare(CLONE_NEWNS)` visible in the clone —
+Android init mounts `/data` after `SetupMountNamespaces`, and without
+propagation `post-fs-data` mkdir resolved `/data` on the read-only root instead
+of the writable `/data` mount (EROFS).
+
+`make_mount_private` detaches a mount subtree from its peers (restoring Linux
+private isolation); `make_mount_slave`/`make_mount_shared` re-attach a subtree to
+its clone-source group via `mnt_master`. The propagated child mount object is
+shared across namespaces (bring-up): unmounting it in one namespace affects the
+peers, and the propagated mount is not registered in each peer namespace's mount
+map. Full Linux propagation semantics (per-mount peer groups, slave-only
+one-way propagation, recursive bind propagation, unmount propagation) remain a
+follow-up. Lock order: `mnt_peers` is taken before a peer's `mnt_mounts` during
+propagation; `make_mount_*` walks `collect_subtree` (`mnt_mounts`) before
+`mnt_peers`. These paths run in sleepable task context under the namespace mount
+lock and must not be called from non-sleepable contexts.
+
 ## Fallible directory iterators
 
 SimpleDirOps::child_names returns a fallibly allocated KBox iterator. DirMapping
@@ -1142,6 +1168,14 @@ can still use shared admission. Other writes take exclusive data protection. Sha
 write faults do not take this exclusive lock: `VfsFile::page_mkwrite()` holds
 address-space invalidate shared protection, then under the folio lock rechecks
 EOF, calls the filesystem prepare hook, dirties the folio, and publishes the PTE.
+`VfsFile::page_mkwrite_nonblocking()` (and `AddressSpace::page_mkwrite_nonblocking`
+/ `with_folio_or_create_nonblocking`) is the demand-fault variant used while the
+caller holds the address-space (`MmSpace`) mutex: it returns `WouldBlock` when the
+folio is busy or needs read-in (submitted asynchronously) instead of blocking, so
+the fault can return Linux `VM_FAULT_RETRY`, release the mutex, and complete the
+read-in through `AddressSpace::wait_for_read_in(index)` outside it. This breaks the
+folio-lock ↔ address-space-mutex ABBA; the admission and inode-data guards are
+released when `WouldBlock` is returned. Blocking callers keep `page_mkwrite`.
 `AddressSpace::writepages_control()` holds invalidate shared protection through
 enumeration and submission; synchronous implementations also cover backing I/O.
 Asynchronous filesystems must retain inode/mapping ownership separately and drain
@@ -2132,3 +2166,59 @@ Full live invalidation remains separate: invalidate_cached_pages composes the
 same revocation/writeback boundary with cache discard for callers such as quota
 backing-store transitions. Busy-MM retries precede writeback; mapped stores may
 still dirty data until all writable PTEs have been revoked.
+
+
+## SELinux access hooks (permissive default, enforcing-capable)
+
+`security.rs` exposes the VFS call sites the SELinux personality needs without
+`kvfs` depending on `kselinux` (which would cycle through the selinuxfs adapter).
+A sink (`register_access_sink`, `klazy::Once`) is installed by `kselinux` at
+init; until then `inode_access` (called from `VfsInode::permission`) and
+`xattr_access` (called from `check_xattr_permission`) are no-ops costing one
+Acquire load.
+
+The hooks pass the Linux `MAY_*` access mask (`MAY_EXEC=1`, `MAY_WRITE=2`,
+`MAY_READ=4`) plus the object class and the inode's cached label; the personality
+translates `MAY_*` into the loaded policy's class permission bits and decides
+through the AVC. The call sites **deny with `EACCES`
+(`VfsError::PermissionDenied`) when the sink returns `false`**, which only
+happens in enforcing mode with a loaded policy; the permissive default never
+denies, so boot/tests/guest are unchanged until userspace sets `enforce=1`.
+
+Object labels come from the `INODE_LABELS` cache, populated by
+`note_selinux_label` when a `security.selinux` xattr is read (`get_xattr`,
+`get_xattr_unchecked`) or written (`set_xattr`), cleared on removal
+(`remove_xattr`, `remove_xattr_unchecked`) and on inode eviction (`VfsInode::drop`).
+`INODE_LABELS` is a leaf lock, so publishing is safe under the inode/data locks
+the xattr paths hold; lock order is inode/data -> label cache -> personality.
+The cache is keyed by bare inode number (cross-superblock number aliasing is a
+documented bring-up limitation). `xattr.rs` also exports `SECURITY_SELINUX_XATTR`
+and `security_selinux_xattr(path)` for the execve domain-transition path
+(`ksyscall` → `kprocess::selinux_hooks`).
+
+## Dentry/inode cache shrinker (`shrinker`)
+
+`kvfs::shrinker::shrink_dcache(target_bytes)` is the Linux `prune_dcache_sb`
+analogue, driven by the byte-heap pressure hook in `kpsi::heap_reclaim`. The
+superblock dcache retains hashed dentries until explicit namespace eviction;
+each positive dentry pins its inode (and thus its pagecache index and
+filesystem-private inode data). Under a read-heavy boot this metadata grows
+while the page allocator stays above its watermarks, exhausting the byte heap.
+
+Selection (`SuperBlock::shrink_dentry_cache`) detaches dentries the dcache alone
+retains: `Dentry::is_dcache_only` (`Arc::strong_count == 1`, mirroring Linux
+`d_lockref.count == 0`) and not `PERSISTENT`. A live child pins its parent
+through `location.parent`, and open files/paths/mount roots hold their own
+references, so a count of one means no user is disturbed. The dcache lock is
+released before any inode is dropped, because final inode eviction is sleepable
+and takes filesystem/pagecache locks.
+
+Reclaim safety (`inode_is_reclaimable`): negative dentries carry no inode;
+unlinked inodes (`link_count == 0`) truncate correctly; linked inodes must have
+clean pagecache (`AddressSpace::nr_dirty == 0`, since final teardown discards
+dirty pages); clean resident data needs a backing block device to refault from
+(tmpfs/ramfs store content in the pages). Non-reclaimable inodes are re-cached.
+**Nodev superblocks are skipped entirely**: their dentries are boot-critical
+socket/device/property identities (property_service, `/dev/__properties__`)
+that must persist for the namespace to keep resolving. Filesystems participate
+through `SuperBlockOperations::evict_inode`; kext4 needs no separate shrinker.

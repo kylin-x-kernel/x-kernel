@@ -3,6 +3,8 @@
 // See LICENSES for license details.
 
 //! General socket options and polling helpers.
+#[cfg(feature = "aosp-selinux")]
+use core::sync::atomic::AtomicU32;
 use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     task::Waker,
@@ -49,6 +51,10 @@ pub(crate) struct GeneralOptions {
     /// Whether received messages include the peer's security label (SO_PASSSEC).
     /// No LSM is modeled, so the flag is tracked but no label is ever attached.
     pass_security: AtomicBool,
+    /// The socket's SELinux SID at creation (permissive personality). Only
+    /// present with the `aosp-selinux` feature; `0` means unlabeled.
+    #[cfg(feature = "aosp-selinux")]
+    sec_sid: AtomicU32,
     /// Whether received messages may carry SCM_RIGHTS file descriptors
     /// (SO_PASSRIGHTS). Tracked for compatibility; rights delivery is unchanged.
     pass_rights: AtomicBool,
@@ -98,6 +104,12 @@ impl GeneralOptions {
             broadcast: AtomicBool::new(false),
             pass_credentials: AtomicBool::new(false),
             pass_security: AtomicBool::new(false),
+            #[cfg(feature = "aosp-selinux")]
+            sec_sid: AtomicU32::new(
+                kprocess::try_current_user_ids()
+                    .map(|(tid, pid)| kselinux::socket_sid(tid, pid))
+                    .unwrap_or(0),
+            ),
             pass_rights: AtomicBool::new(false),
             timestamp: AtomicBool::new(false),
             timestampns: AtomicBool::new(false),
@@ -123,6 +135,32 @@ impl GeneralOptions {
 
             bound_dev_if: AtomicI32::new(0),
             device_binding_changed: PollEvent::new(),
+        }
+    }
+
+    /// The socket's SELinux SID at creation (`0` when the personality is off).
+    #[cfg(feature = "aosp-selinux")]
+    pub(crate) fn security_sid(&self) -> u32 {
+        self.sec_sid.load(Ordering::Relaxed)
+    }
+
+    /// The socket's SELinux SID at creation (`0` when the personality is off).
+    #[cfg(not(feature = "aosp-selinux"))]
+    #[allow(dead_code)] // stub consumed only by the `aosp-selinux` SO_PEERSEC path
+    pub(crate) fn security_sid(&self) -> u32 {
+        0
+    }
+
+    /// The socket's SELinux context as `SO_PEERSEC` delivers it: NUL-terminated
+    /// bytes, empty when the personality is off or the SID is unset.
+    pub(crate) fn security_label(&self) -> alloc::vec::Vec<u8> {
+        #[cfg(feature = "aosp-selinux")]
+        {
+            kselinux::context_bytes(self.security_sid()).unwrap_or_default()
+        }
+        #[cfg(not(feature = "aosp-selinux"))]
+        {
+            alloc::vec::Vec::new()
         }
     }
 
@@ -185,6 +223,11 @@ impl GeneralOptions {
                     .ok_or(KError::from(LinuxError::ENODEV))
             }
         }
+    }
+
+    /// The advertised receive-buffer size (`SO_RCVBUF`) in bytes.
+    pub(crate) fn receive_buffer_bytes(&self) -> u64 {
+        self.receive_buffer_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns the configured send timeout.
@@ -344,6 +387,9 @@ impl Configurable for GeneralOptions {
             }
             O::PassSecurity(enabled) => {
                 **enabled = self.pass_security.load(Ordering::Relaxed);
+            }
+            O::PeerSecurity(label) => {
+                **label = self.security_label();
             }
             O::PassRights(enabled) => {
                 **enabled = self.pass_rights.load(Ordering::Relaxed);

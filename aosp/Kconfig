@@ -1,0 +1,10 @@
+menu "Android (AOSP)"
+
+source "aosp/kbinder/Kconfig"
+source "aosp/kproperties/Kconfig"
+source "aosp/kashmem/Kconfig"
+source "aosp/klogd/Kconfig"
+source "aosp/kselinux/Kconfig"
+source "aosp/kgoldfish/Kconfig"
+
+endmenu

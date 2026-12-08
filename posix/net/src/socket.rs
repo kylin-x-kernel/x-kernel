@@ -61,6 +61,11 @@ fn inet_raw_protocol(proto: u32) -> KResult<IpProtocol> {
 /// The KERNEL-policy owner is allocated before fd publication; failure destroys
 /// the constructed socket and returns NoMemory. Nested transport and file
 /// allocations retain their existing behavior.
+#[expect(
+    clippy::too_many_lines,
+    reason = "socket creation dispatch across families; Android bring-up WIP, helper extraction \
+              pending"
+)]
 pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> KResult<isize> {
     // Extract the type bits (lower 8 bits, ignoring flags like SOCK_CLOEXEC)
     let ty = raw_ty & 0xFF;
@@ -99,20 +104,23 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> KResult<isize> {
             };
             knet::Socket::Udp(KBox::new(socket)?)
         }
-        (AF_INET, SOCK_RAW) => {
-            // SOCK_RAW requires CAP_NET_RAW, matching Linux semantics.
+        // SOCK_RAW requires CAP_NET_RAW. G70: IPv6 raw sockets serve
+        // `ip6tables-legacy` as a control handle (IP6T_SO_*); never send packets.
+        (AF_INET, SOCK_RAW) | (AF_INET6, SOCK_RAW) => {
             if !crate::net_capable(&cred, kcred::CAP_NET_RAW) {
                 return Err(KError::from(LinuxError::EPERM));
             }
-            let ip_proto = inet_raw_protocol(proto)?;
-            let socket = match net_ns.clone() {
-                Some(net_ns) => RawSocket::new_in(IpVersion::Ipv4, ip_proto, net_ns),
-                None => RawSocket::new(IpVersion::Ipv4, ip_proto),
+            let version = if domain == AF_INET6 {
+                IpVersion::Ipv6
+            } else {
+                IpVersion::Ipv4
+            };
+            let socket = match (inet_raw_protocol(proto)?, net_ns.clone()) {
+                (ip_proto, Some(net_ns)) => RawSocket::new_in(version, ip_proto, net_ns),
+                (ip_proto, None) => RawSocket::new(version, ip_proto),
             };
             knet::Socket::Raw(KBox::new(socket)?)
         }
-        // IPv6 is not exposed yet because the address family lacks full support.
-        // The previous raw ICMPv6-only path was removed with this policy.
         (AF_INET6, _) => return Err(KError::from(LinuxError::EAFNOSUPPORT)),
         (AF_UNIX, SOCK_STREAM) => {
             // Unix domain stream socket

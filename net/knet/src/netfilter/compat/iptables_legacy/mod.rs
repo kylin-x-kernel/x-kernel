@@ -14,7 +14,7 @@ use linux_raw_sys::net::nf_inet_hooks::{
 
 use crate::netfilter::filter::{
     chain::{Chain, ChainKind, FilterHook},
-    config::{self, FilterConfig, FilterConfigError},
+    config::{FilterConfig, FilterConfigError},
     counter::{ChainCounters, FilterCounter},
     matcher::BaseMatch,
     rule::Target,
@@ -22,8 +22,10 @@ use crate::netfilter::filter::{
 };
 
 mod abi;
+mod aux;
 mod decode;
 mod encode;
+mod ip6;
 mod query;
 mod restore;
 
@@ -32,43 +34,135 @@ pub use abi::{
     EXTENSION_NAME_LEN, IptGetEntries, IptGetInfo, IptReplace, TABLE_NAME_LEN, XtCounters,
     XtCountersInfo, XtGetRevision,
 };
+use aux::AuxTable;
 pub(super) use encode::EncodeError;
 pub use restore::LegacyFilterReplace;
-use restore::{MARKER_COUNTERS, MarkerCounters};
+use restore::MarkerCounters;
 
 const HOOK_COUNT: usize = NF_INET_NUMHOOKS as usize;
 const FILTER_VALID_HOOKS: u32 = (1 << NF_INET_LOCAL_IN as u32)
     | (1 << NF_INET_FORWARD as u32)
     | (1 << NF_INET_LOCAL_OUT as u32);
+// nat: PREROUTING, INPUT, OUTPUT, POSTROUTING. mangle: all five hooks.
+// raw: PREROUTING, OUTPUT.
+const NAT_VALID_HOOKS: u32 = (1 << linux_raw_sys::net::nf_inet_hooks::NF_INET_PRE_ROUTING as u32)
+    | (1 << NF_INET_LOCAL_IN as u32)
+    | (1 << NF_INET_LOCAL_OUT as u32)
+    | (1 << linux_raw_sys::net::nf_inet_hooks::NF_INET_POST_ROUTING as u32);
+const MANGLE_VALID_HOOKS: u32 = (1 << HOOK_COUNT) - 1;
+const RAW_VALID_HOOKS: u32 = (1 << linux_raw_sys::net::nf_inet_hooks::NF_INET_PRE_ROUTING as u32)
+    | (1 << NF_INET_LOCAL_OUT as u32);
 
-/// Access to the current legacy filter table and its counters.
+/// Access to the current legacy table and its counters.
 ///
-/// Operations require sleepable task context. The handle holds no lock or snapshot;
-/// each operation accesses the current table.
+/// Operations require sleepable task context. The `filter` table is decoded
+/// into the semantic store the packet path evaluates; the auxiliary `nat`,
+/// `mangle` and `raw` tables are bring-up blob stores that accept netd's
+/// `SET_REPLACE` and echo it back through `GET_INFO`/`GET_ENTRIES` with their
+/// native hook masks (the packet path never evaluates them).
 pub struct LegacyTableHandle<'a> {
-    config: &'a FilterConfig,
-    markers: &'a Mutex<MarkerCounters>,
+    backend: Backend<'a>,
+}
+
+enum Backend<'a> {
+    Filter {
+        config: &'a FilterConfig,
+        markers: &'a Mutex<MarkerCounters>,
+    },
+    Aux(&'static AuxTable),
+}
+
+impl<'a> LegacyTableHandle<'a> {
+    /// Builds a semantic filter handle (used by the packet-path store and tests).
+    fn semantic(config: &'a FilterConfig, markers: &'a Mutex<MarkerCounters>) -> Self {
+        Self {
+            backend: Backend::Filter { config, markers },
+        }
+    }
+
+    fn filter_parts(&self) -> Option<(&'a FilterConfig, &'a Mutex<MarkerCounters>)> {
+        match &self.backend {
+            Backend::Filter { config, markers } => Some((config, markers)),
+            Backend::Aux(_) => None,
+        }
+    }
+
+    fn aux(&self) -> Option<&'static AuxTable> {
+        match &self.backend {
+            Backend::Aux(table) => Some(table),
+            Backend::Filter { .. } => None,
+        }
+    }
 }
 
 impl LegacyTableHandle<'static> {
     /// Names of the built-in IPv4 tables served by this adapter.
+    ///
+    /// netd programs `filter`, `nat`, `mangle` and `raw`; each is backed by an
+    /// independent accept-all table so `IPT_SO_GET_INFO`/`SET_REPLACE` succeed
+    /// for every table netd touches (bring-up: rules are accepted but the
+    /// packet path only evaluates the global `filter` table).
     pub fn registered_names() -> &'static [&'static str] {
-        &["filter"]
+        &["filter", "nat", "mangle", "raw"]
     }
 
-    /// Finds the global `filter` table by its ABI name.
+    /// Finds a built-in table by its ABI name.
     ///
     /// The last name byte is reserved for NUL. Returns `ENOENT` for unknown names.
     pub fn lookup(name: &[u8; TABLE_NAME_LEN]) -> KResult<Self> {
-        if abi_name(name) != b"filter" {
-            return Err(LinuxError::ENOENT.into());
-        }
-        Ok(Self {
-            config: config::global(),
-            markers: &MARKER_COUNTERS,
-        })
+        let backend = match abi_name(name) {
+            // Bring-up: every legacy table (including `filter`) is a blob store
+            // that accepts netd's `SET_REPLACE` verbatim and echoes it back. The
+            // packet path evaluates the independent semantic accept-all global
+            // table (`config::global()`), so accepting rules with extensions the
+            // semantic decoder cannot represent no longer aborts iptables
+            // (EOPNOTSUPP -> exit 2 -> updatable_crashing restart storm).
+            b"filter" => Backend::Aux(&FILTER_BLOB_TABLE),
+            b"nat" => Backend::Aux(&NAT_TABLE),
+            b"mangle" => Backend::Aux(&MANGLE_TABLE),
+            b"raw" => Backend::Aux(&RAW_TABLE),
+            _ => return Err(LinuxError::ENOENT.into()),
+        };
+        Ok(Self { backend })
+    }
+
+    /// Finds a built-in IPv6 table by its ABI name (`ip6tables-legacy`).
+    ///
+    /// G70: the IPv6 tables are independent blob stores whose initial accept-all
+    /// blob uses the `ip6t_entry` layout; the `GET_INFO`/`SET_REPLACE` headers
+    /// and blob-store semantics are shared with IPv4. `ip6tables-restore` reads
+    /// the current table on its first `GET_ENTRIES`, so the initial blob must be
+    /// a parseable `ip6t_entry` array (otherwise "unable to initialize table").
+    pub fn lookup_ip6(name: &[u8; TABLE_NAME_LEN]) -> KResult<Self> {
+        let backend = match abi_name(name) {
+            b"filter" => Backend::Aux(&IP6_FILTER_TABLE),
+            b"nat" => Backend::Aux(&IP6_NAT_TABLE),
+            b"mangle" => Backend::Aux(&IP6_MANGLE_TABLE),
+            b"raw" => Backend::Aux(&IP6_RAW_TABLE),
+            _ => return Err(LinuxError::ENOENT.into()),
+        };
+        Ok(Self { backend })
     }
 }
+
+static FILTER_BLOB_TABLE: klazy::Lazy<AuxTable> =
+    klazy::Lazy::new(|| AuxTable::new(b"filter", FILTER_VALID_HOOKS));
+static NAT_TABLE: klazy::Lazy<AuxTable> =
+    klazy::Lazy::new(|| AuxTable::new(b"nat", NAT_VALID_HOOKS));
+static MANGLE_TABLE: klazy::Lazy<AuxTable> =
+    klazy::Lazy::new(|| AuxTable::new(b"mangle", MANGLE_VALID_HOOKS));
+static RAW_TABLE: klazy::Lazy<AuxTable> =
+    klazy::Lazy::new(|| AuxTable::new(b"raw", RAW_VALID_HOOKS));
+
+// G70: IPv6 `ip6tables-legacy` blob stores (ip6t_entry initial blob).
+static IP6_FILTER_TABLE: klazy::Lazy<AuxTable> =
+    klazy::Lazy::new(|| ip6::ip6_table(b"filter", FILTER_VALID_HOOKS));
+static IP6_NAT_TABLE: klazy::Lazy<AuxTable> =
+    klazy::Lazy::new(|| ip6::ip6_table(b"nat", NAT_VALID_HOOKS));
+static IP6_MANGLE_TABLE: klazy::Lazy<AuxTable> =
+    klazy::Lazy::new(|| ip6::ip6_table(b"mangle", MANGLE_VALID_HOOKS));
+static IP6_RAW_TABLE: klazy::Lazy<AuxTable> =
+    klazy::Lazy::new(|| ip6::ip6_table(b"raw", RAW_VALID_HOOKS));
 
 /// The extension class selected by a legacy revision query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,8 +178,16 @@ impl ExtensionKind {
     /// revisions of a known record format. A supported revision alone does not
     /// validate a rule or table.
     pub fn check_revision(self, name: &[u8; EXTENSION_NAME_LEN], revision: u8) -> KResult<()> {
-        let supported =
-            encode::extension_revision(self, abi_name(name)).ok_or(LinuxError::ENOENT)?;
+        let name_bytes = abi_name(name);
+        let supported = encode::extension_revision(self, name_bytes).ok_or(LinuxError::ENOENT)?;
+        // Bring-up extensions accept any queried revision: netd/iptables probe
+        // revision 1 for formats such as conntrack, and a strict revision-0
+        // reply aborts the command (EPROTONOSUPPORT -> exit 2) before it ever
+        // programs the table. The blob stores accept the record verbatim and
+        // the semantic filter decode validates the real format at SET_REPLACE.
+        if encode::is_bring_up_extension(self, name_bytes) {
+            return Ok(());
+        }
         if revision != supported {
             return Err(LinuxError::EPROTONOSUPPORT.into());
         }
@@ -111,6 +213,17 @@ impl LegacyFilterTable {
     fn from_table(table: &FilterTable) -> Result<Self, EncodeError> {
         let layout = TableLayout::new(table)?;
         Self::encode(table, &layout, &[])
+    }
+
+    /// Wraps an auxiliary table's echoed blob and `GET_INFO` for export.
+    fn from_aux_blob(info: IptGetInfo, entries: Vec<u8>) -> Self {
+        Self {
+            valid_hooks: info.valid_hooks,
+            hook_entry: info.hook_entry,
+            underflow: info.underflow,
+            num_entries: info.num_entries,
+            entries,
+        }
     }
 
     /// Returns the supported hook mask.

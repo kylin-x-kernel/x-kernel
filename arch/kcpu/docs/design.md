@@ -496,6 +496,34 @@ and uses `tf` in place as the temporary trap stack (TSS.rsp0 points to the end o
 Therefore the relative offset between `kernel_rsp` and `tf`
 (`KERNEL_RSP_TO_TRAPFRAME_OFFSET`) is a layout invariant of `UserContext`.
 
+#### x86_64 `FS_BASE` is programmed unconditionally on user return (G43)
+
+`UserContext::run()` calls `program_fs_base()`, which **always** writes the
+thread's validated `fs_base` into hardware `IA32_FS_BASE` (`wrmsr`) before
+entering user space, with local IRQs masked. The per-CPU `APPLIED_FS_BASE`
+cell is retained only as a diagnostic record of the last base programmed on
+this CPU; it is **not** used to skip the write.
+
+An earlier optimization skipped the `wrmsr` when `APPLIED_FS_BASE == fs_base`,
+assuming the cache==hardware invariant held across syscalls and context
+switches (the kernel itself uses `GS`, not `FS`). That invariant proved
+fragile: under concurrent load a thread could resume with a stale hardware
+`FS_BASE` belonging to another thread (`hw_fs != saved_fs` observed via
+`rdmsr` at fault time). The thread then executed with the wrong `%fs`, so
+ART's `RegisterAsLocked` held-store (`held_mutexes_[level]`, addressed relative
+to `%fs`) landed in another thread's TLS. The faulting thread's own
+`held_mutexes_[kMutatorLock]` stayed zero, so ART's `IsInGeneratedCode`
+(`IsSharedHeld == false`) declined the Nterp implicit null check and re-raised
+`SIGSEGV`, producing a system_server crash loop that blocked `boot_completed`.
+
+Always programming `FS_BASE` (as Linux `switch_to` unconditionally
+saves/restores FS) guarantees hardware matches the thread's validated base on
+every user return. The single `wrmsr` per return is negligible versus a
+wrong-TLS crash. The regression test
+`test_fs_base_reprogrammed_despite_matching_cache` reproduces the broken
+invariant (hardware holds a different base while the cache records the target)
+and asserts `program_fs_base()` still forces hardware back to the target.
+
 Signal handling does not put the full `UserContext` directly on the user stack. `UContext/MContext` carry
 the user ABI register state, and `UserRestorableContext` supplements the state not covered by the ABI context
 (supplementary state on non-x86 architectures; x86_64 uses a separate Linux fpregs area), preventing kernel-private fields such as x86_64

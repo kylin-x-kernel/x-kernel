@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 
 use kerrno::{KError, KResult, LinuxError};
-use klazy::Lazy;
+#[cfg(unittest)]
 use ksync::Mutex;
 
 use super::{
@@ -27,9 +27,6 @@ pub struct LegacyFilterReplace<'a> {
     pub(super) num_counters: u32,
 }
 
-pub(super) static MARKER_COUNTERS: Lazy<Mutex<MarkerCounters>> =
-    Lazy::new(|| Mutex::new(MarkerCounters::new()));
-
 /// Saved counters for `ERROR` entries in one table version.
 ///
 /// Packet matching never runs `ERROR` entries, so only `IPT_SO_SET_ADD_COUNTERS` updates them.
@@ -40,13 +37,6 @@ pub(super) struct MarkerCounters {
 }
 
 impl MarkerCounters {
-    pub(super) const fn new() -> Self {
-        Self {
-            generation: None,
-            values: Vec::new(),
-        }
-    }
-
     pub(super) fn for_generation(&self, generation: FilterGeneration) -> &[FilterCounter] {
         if self.generation != Some(generation) {
             return &[];
@@ -123,8 +113,12 @@ impl LegacyTableHandle<'_> {
     ///
     /// If decoding fails or the old entry count does not match, the current table and counters stay unchanged.
     pub fn replace(&self, request: LegacyFilterReplace<'_>) -> KResult<Vec<XtCounters>> {
-        let mut markers = self.markers.lock();
-        let counters = request.replace(self.config, &markers)?;
+        if let Some(aux) = self.aux() {
+            return aux.replace(&request);
+        }
+        let (config, markers) = self.filter_parts().expect("filter handle");
+        let mut markers = markers.lock();
+        let counters = request.replace(config, &markers)?;
         markers.clear();
         Ok(counters)
     }
@@ -133,10 +127,13 @@ impl LegacyTableHandle<'_> {
     ///
     /// Returns `EINVAL` without changing any counter if `counters.len()` does not match the current entry count.
     pub fn add_counters(&self, counters: &[XtCounters]) -> KResult<()> {
-        let mut markers = self.markers.lock();
+        if let Some(aux) = self.aux() {
+            return aux.add_counters(counters);
+        }
+        let (config, markers) = self.filter_parts().expect("filter handle");
+        let mut markers = markers.lock();
         let mut marker_additions = Vec::new();
-        let generation = self
-            .config
+        let generation = config
             .add_counters(|table| {
                 let (chain_additions, markers) =
                     LegacyFilterTable::split_counters(table, counters)?;

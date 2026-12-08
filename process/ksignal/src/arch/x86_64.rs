@@ -75,6 +75,17 @@ impl MContext {
         self.gregs[Self::REG_RIP] as usize
     }
 
+    /// Records the faulting virtual address in `gregs[REG_CR2]`.
+    ///
+    /// Linux fills `uc_mcontext.gregs[REG_CR2]` with the page-fault address
+    /// (x86 `thread.cr2`) so a `SIGSEGV`/`SIGBUS` handler can recover it from
+    /// the machine context as well as from `siginfo.si_addr`. ART's
+    /// `FaultManager` reads the fault address while deciding whether the trap
+    /// came from generated code; leaving CR2 zero is a Linux-fidelity gap.
+    pub fn set_fault_addr(&mut self, addr: usize) {
+        self.gregs[Self::REG_CR2] = addr as i64;
+    }
+
     /// Build machine context from a user context snapshot.
     pub fn new(uctx: &UserContext) -> Self {
         let mut gregs = [0_i64; 23];
@@ -249,6 +260,11 @@ pub(crate) fn setup_signal_frame(
         return Err(KError::BadAddress);
     }
     let mut uc = UContext::new(uctx, mask);
+    // Linux exposes the page-fault address in uc_mcontext.gregs[REG_CR2] for
+    // synchronous fault signals; non-fault signals leave it zero.
+    if let Some(addr) = sig.fault_address() {
+        uc.mcontext.set_fault_addr(addr);
+    }
     uc.stack = SignalStackAbi::from_stack(stack, uctx.sp());
     uc.flags = usize::from(kcpu::enabled_xstate_mask() != 0);
     uc.mcontext.fpregs = fp_addr;

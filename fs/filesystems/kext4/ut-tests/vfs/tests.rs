@@ -126,12 +126,57 @@ fn linux_default_acl_and_user_xattr_options_are_accepted() {
 }
 
 #[def_test]
+fn barrier_mount_options_are_accepted() {
+    // Android fstab entries (e.g. /system) pass `barrier=1`; KExt4 has no
+    // per-mount barrier state and accepts the spelling as a no-op.
+    for option in [
+        &b"barrier=1\0"[..],
+        &b"barrier=0\0"[..],
+        &b"nobarrier\0"[..],
+        &b"barrier=1,minixdf\0"[..],
+    ] {
+        assert_eq!(
+            Ext4MountOptions::parse(Some(option)).unwrap().statfs_mode,
+            if option.starts_with(b"barrier=1,") {
+                Some(Ext4StatFsMode::Minix)
+            } else {
+                None
+            }
+        );
+    }
+}
+
+#[def_test]
 fn unsupported_mount_options_are_rejected() {
-    for option in [&b"garbage\0"[..], &b"discard\0"[..], &b"nodelalloc\0"[..]] {
+    for option in [&b"garbage\0"[..], &b"not_a_real_option\0"[..]] {
         assert_eq!(
             Ext4MountOptions::parse(Some(option)).unwrap_err(),
             VfsError::InvalidInput
         );
+    }
+}
+
+#[def_test]
+fn legacy_android_mount_options_are_accepted_noops() {
+    // Android fstab / libfs_mgr pass these legacy ext4 spellings; Linux accepts
+    // them (several are deprecated no-ops). KExt4 must not reject the mount.
+    for option in [
+        &b"nomblk_io_submit\0"[..],
+        &b"discard\0"[..],
+        &b"nodiscard\0"[..],
+        &b"nodelalloc\0"[..],
+        &b"delalloc\0"[..],
+        &b"noatime\0"[..],
+        &b"nodiratime\0"[..],
+        &b"relatime\0"[..],
+        &b"lazytime\0"[..],
+        &b"commit=30\0"[..],
+        &b"data=ordered\0"[..],
+        &b"jqfmt=vfsv0\0"[..],
+        &b"resuid=0\0"[..],
+        &b"resgid=0\0"[..],
+    ] {
+        assert!(Ext4MountOptions::parse(Some(option)).is_ok());
     }
 }
 

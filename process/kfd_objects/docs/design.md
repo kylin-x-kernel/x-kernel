@@ -266,6 +266,14 @@ The ready scan is bounded by the queue length at entry and deduplicates keys,
 so synchronous requeue cannot keep one call running indefinitely. A key contains
 both fd number and weak file identity. Generation checks reject stale wakers.
 
+`EpollFlags` accepts `EDGE_TRIGGER`(EPOLLET) and `ONESHOT`(EPOLLONESHOT), which
+select `TriggerMode`, plus `WAKEUP`(EPOLLWAKEUP) and `EXCLUSIVE`(EPOLLEXCLUSIVE),
+which are orthogonal to the trigger mode. WAKEUP/EXCLUSIVE are accepted but inert
+for bring-up: there is no suspend path (so no wakeup-source is held) and interests
+are notified individually (no exclusive-wakeup throttling). Android
+`HealthLoop`/`AlarmManagerService` arm wakealarm interests with `EPOLLIN|EPOLLWAKEUP`;
+accepting the bit (rather than `epoll_ctl` EINVAL) is what lets those services arm.
+
 A failed MOD restores the previous configuration, but source registration has
 already advanced the waker generation. Enabled interests are therefore queued
 for a readiness check and rearm retry, waking epoll waiters without relying on

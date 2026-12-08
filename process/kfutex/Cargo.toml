@@ -9,7 +9,12 @@ homepage.workspace = true
 repository.workspace = true
 documentation.workspace = true
 
+[package.metadata.cargo-shear]
+# vmobj is used by ut-tests/key.rs (FutexKey::shared object ids), not production code.
+ignored = ["vmobj"]
+
 [dependencies]
+log.workspace = true
 khal.workspace = true
 ktime_types.workspace = true
 kerrno.workspace = true
@@ -19,6 +24,8 @@ ktask.workspace = true
 krtmutex.workspace = true
 kuaccess.workspace = true
 linux-raw-sys = { workspace = true, default-features = false, features = ["no_std", "general"] }
+memaddr.workspace = true
+vmobj.workspace = true
 memspace.workspace = true
 unittest.workspace = true
 

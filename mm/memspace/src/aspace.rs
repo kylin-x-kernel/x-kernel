@@ -79,6 +79,16 @@ struct PendingInvalidations {
 
 static NEXT_MM_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Live address-space count, for diagnosing kernel heap growth (an MmSpace
+/// retains page tables and VMA metadata). Incremented on construction and
+/// decremented on drop; read by the heap monitor.
+static LIVE_MMSPACE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the number of live [`MmSpace`] address spaces.
+pub fn live_mmspace_count() -> usize {
+    LIVE_MMSPACE.load(Ordering::Relaxed) as usize
+}
+
 /// Stable backing identity for one userspace futex word.
 ///
 /// Private words are scoped by address-space identity and virtual address.
@@ -471,9 +481,9 @@ impl MmSpace {
     fn page_fault_outcome_to_error(outcome: PageFaultOutcome) -> KResult<()> {
         match outcome {
             PageFaultOutcome::Resolved => Ok(()),
-            PageFaultOutcome::Retry | PageFaultOutcome::CowConflictRetry => {
-                Err(KError::ResourceBusy)
-            }
+            PageFaultOutcome::Retry
+            | PageFaultOutcome::CowConflictRetry
+            | PageFaultOutcome::Interrupted => Err(KError::ResourceBusy),
             PageFaultOutcome::Unmapped | PageFaultOutcome::BusError => Err(KError::BadAddress),
             PageFaultOutcome::AccessDenied => Err(KError::PermissionDenied),
             PageFaultOutcome::OutOfMemory | PageFaultOutcome::NoProgress => Err(KError::NoMemory),
@@ -819,6 +829,7 @@ impl MmSpace {
             unsafe { pgtbl.set_user_cpu_mask_provider(ctx, page_table_user_cpu_mask) };
             pgtbl
         };
+        LIVE_MMSPACE.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             mm_id: NEXT_MM_ID.fetch_add(1, Ordering::Relaxed),
             user_lifetime: Arc::new(MmUserLifetime::new()),
@@ -927,14 +938,28 @@ impl MmSpace {
         self.vmas.find_free_area(hint, size, limit, align)
     }
 
+    /// Top-down variant of [`Self::find_free_area`]: prefer the highest free
+    /// range at or below `top` (Linux mmap-base style).
+    pub fn find_free_area_topdown(
+        &self,
+        top: VirtAddr,
+        size: usize,
+        limit: VirtAddrRange,
+        align: usize,
+    ) -> Option<VirtAddr> {
+        self.vmas.find_free_area_topdown(top, size, limit, align)
+    }
+
     /// Finds the VMA containing `vaddr` and returns a Linux-aligned view.
     pub fn find_vma(&self, vaddr: VirtAddr) -> Option<&VmArea> {
         self.vmas.find(vaddr)
     }
 
-    pub(crate) fn fault_retry_runtime(&self, address: VirtAddr) -> Option<VmRuntimeRef> {
-        self.find_vma(address)
-            .and_then(|vma| self.runtime_for_vma(vma))
+    pub(crate) fn fault_retry_runtime(&self, address: VirtAddr) -> Option<(VmRuntimeRef, u64)> {
+        let vma = self.find_vma(address)?;
+        let page_index = vma.page_index_for(address);
+        let runtime = self.runtime_for_vma(vma)?;
+        Some((runtime, page_index))
     }
 
     fn runtime_for_vma(&self, vma: &VmArea) -> Option<VmRuntimeRef> {
@@ -1002,7 +1027,41 @@ impl MmSpace {
     ///
     /// The returned snapshot is anchored at the source VMA start and guarantees
     /// that `old_size` fits within the VMA and respects the backing page size.
-    pub fn resolve_mremap_source(&self, addr: VirtAddr, old_size: usize) -> KResult<MremapSource> {
+    pub fn resolve_mremap_source(
+        &mut self,
+        addr: VirtAddr,
+        old_size: usize,
+    ) -> KResult<MremapSource> {
+        // Linux `mremap` moves a range that may span several contiguous
+        // anonymous VMAs. bionic's `__cxa_atexit` array is split by `mprotect`
+        // into RW/RO pieces, then grown with `mremap` over the whole page-end
+        // range; the single-VMA source model below would reject that with
+        // EFAULT. Rejoin contiguous anonymous-private VMAs covering the source
+        // range (rightward only, preserving `addr` as the start) so the range
+        // resolves. The merged VMA inherits the first piece's protection; the
+        // caller re-applies per-piece protection afterwards (atexit does).
+        let target_end = addr.as_usize().saturating_add(old_size);
+        while let Some(vma) = self.find_vma(addr) {
+            let before = vma.end().as_usize();
+            let is_anon = matches!(vma.backing().kind(), VmBackingKind::AnonymousPrivate { .. });
+            if before >= target_end || !is_anon {
+                break;
+            }
+            self.vmas.merge_adjacent_where(addr, |a, b| {
+                a.start() == addr
+                    && a.is_noreserve() == b.is_noreserve()
+                    && matches!(a.backing().kind(), VmBackingKind::AnonymousPrivate { .. })
+                    && matches!(b.backing().kind(), VmBackingKind::AnonymousPrivate { .. })
+                    && a.backing().page_size() == b.backing().page_size()
+            });
+            let after = self
+                .find_vma(addr)
+                .map(|v| v.end().as_usize())
+                .unwrap_or(before);
+            if after <= before {
+                break;
+            }
+        }
         let vma = self.find_vma(addr).ok_or(KError::BadAddress)?;
         let vma = self.clone_vma_for_runtime(vma).ok_or(KError::BadAddress)?;
         if addr != vma.start() {
@@ -1051,7 +1110,40 @@ impl MmSpace {
         match policy {
             AddrPolicy::Any => {
                 let limit = VirtAddrRange::new(self.base(), self.end());
-                self.find_free_area(hint, length, limit, page_size)
+                // Linux places anonymous mappings in a top-down mmap region
+                // below the stack, not in the low address space. An unhinted
+                // mmap starts at the mmap base (stack top - stack size - gap)
+                // and searches downward.
+                let mmap_base = VirtAddr::from(
+                    kaddr_layout::USER_STACK_TOP
+                        .saturating_sub(kaddr_layout::USER_STACK_SIZE)
+                        .saturating_sub(0x1000_0000),
+                );
+                // A nonzero hint below the mmap region is honored first (Linux
+                // arch_get_unmapped_area): if [hint, hint+length) is free, map
+                // exactly there. ART reserves its boot-image space at a fixed
+                // expected low address (e.g. 0x70000000) without MAP_FIXED;
+                // searching top-down from the hint would relocate it lower and
+                // break image loading ("Failed to mmap at expected address",
+                // dex2oat G38). Hints inside the top-down mmap region keep the
+                // downward search so the library/stack layout is preserved.
+                if hint.as_usize() != 0
+                    && hint < mmap_base
+                    && let Some(addr) = self.find_free_area(hint, length, limit, page_size)
+                    && addr == hint
+                {
+                    return Ok(addr);
+                }
+                // Unhinted, or a hint in the mmap region: top-down search from
+                // the hint (or mmap base when unhinted), with a bottom-up
+                // fallback for fragmented maps.
+                let top = if hint.as_usize() == 0 {
+                    mmap_base
+                } else {
+                    hint
+                };
+                self.find_free_area_topdown(top, length, limit, page_size)
+                    .or(self.find_free_area(hint, length, limit, page_size))
                     .or(self.find_free_area(self.base(), length, limit, page_size))
                     .ok_or(KError::NoMemory)
             }
@@ -1067,6 +1159,21 @@ impl MmSpace {
                 Ok(hint)
             }
         }
+    }
+
+    /// Resolves an unhinted `MAP_32BIT` mapping in the low 2 GiB of the user
+    /// address space, searched bottom-up (Linux `arch_get_unmapped_area` with
+    /// `MAP_32BIT`). ART requests this for the non-moving space so compressed
+    /// references stay within a 32-bit offset.
+    pub fn mmap_resolve_addr_low32(
+        &mut self,
+        length: usize,
+        page_size: usize,
+    ) -> KResult<VirtAddr> {
+        let ceiling = VirtAddr::from_usize(0x8000_0000.min(self.end().as_usize()));
+        let limit = VirtAddrRange::new(self.base(), ceiling);
+        self.find_free_area(self.base(), length, limit, page_size)
+            .ok_or(KError::NoMemory)
     }
 
     /// Add a new linear mapping.
@@ -1500,6 +1607,12 @@ impl MmSpace {
         })
     }
 
+    /// Returns the backing physical address of a mapped user virtual address,
+    /// or `None` if not present. Used by diagnostics to detect VA->PA remapping.
+    pub fn query_pa(&self, vaddr: VirtAddr) -> Option<memaddr::PhysAddr> {
+        self.pgtbl.query(vaddr).ok().map(|(pa, ..)| pa)
+    }
+
     /// To write data to the address space.
     ///
     /// # Arguments
@@ -1855,6 +1968,16 @@ impl MmSpace {
             Err(err) => match KErrorKind::try_from(err.canonicalize()) {
                 Ok(KErrorKind::NoMemory) => PageFaultOutcome::OutOfMemory,
                 Ok(KErrorKind::WouldBlock) => PageFaultOutcome::Retry,
+                // A killable file-backed wait (folio lock / read-in) interrupted
+                // by a pending fatal signal is Linux `VM_FAULT_RETRY`, not a
+                // backing-store rejection. Reporting it as `BusError` would raise
+                // a spurious SIGBUS ahead of the pending SIGKILL (e.g. a zygote
+                // torn down by init mid-load faults on a code page whose folio
+                // wait is interrupted). Retry so the user-return tail delivers the
+                // fatal signal and the process exits cleanly.
+                Ok(KErrorKind::Interrupted | KErrorKind::IoWaitInterrupted) => {
+                    PageFaultOutcome::Interrupted
+                }
                 _ => PageFaultOutcome::BusError,
             },
         }
@@ -2064,6 +2187,7 @@ impl fmt::Debug for MmSpace {
 
 impl Drop for MmSpace {
     fn drop(&mut self) {
+        LIVE_MMSPACE.fetch_sub(1, Ordering::Relaxed);
         self.clear();
     }
 }

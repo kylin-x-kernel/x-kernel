@@ -10,7 +10,8 @@ use kcred::Cred;
 use kerrno::LinuxError;
 
 use crate::{
-    FileCapabilityState, NodePermission, NodeType, Path, Permission, VfsError, VfsInode, VfsResult,
+    Dentry, FileCapabilityState, NodePermission, NodeType, Path, Permission, VfsError, VfsInode,
+    VfsResult,
 };
 
 /// Publishes an absence only when no capability operation overtook the
@@ -32,6 +33,19 @@ const SECURITY_PREFIX: &[u8] = b"security.";
 const SYSTEM_PREFIX: &[u8] = b"system.";
 const POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
 const POSIX_ACL_DEFAULT: &[u8] = b"system.posix_acl_default";
+
+/// The `security.selinux` extended-attribute name carrying a file's SELinux
+/// label. The SELinux personality maps an absent value to the unlabeled context.
+pub const SECURITY_SELINUX_XATTR: &[u8] = b"security.selinux";
+
+/// Reads a file's `security.selinux` label without caller-policy checks.
+///
+/// Returns `None` when the attribute is absent or unreadable; the exec path
+/// hands the bytes to the SELinux personality, which owns the label rules.
+pub fn security_selinux_xattr(path: &Path) -> Option<Vec<u8>> {
+    let name = XattrName::new(SECURITY_SELINUX_XATTR.to_vec()).ok()?;
+    path.get_xattr_unchecked(&name).ok()
+}
 
 /// POSIX ACL attributes are rejected until KVFS parses, enforces and applies
 /// the ACL mask; a stored-but-ignored ACL would silently misrepresent access.
@@ -186,6 +200,11 @@ fn check_xattr_permission(
     access: XattrAccess,
     cred: &Cred,
 ) -> VfsResult<()> {
+    // SELinux (or any installed access sink) decides first; a denial is EACCES.
+    // Permissive/no-sink always allows, so this never denies by default.
+    if !crate::security::xattr_access(inode, name, matches!(access, XattrAccess::Write)) {
+        return Err(VfsError::PermissionDenied);
+    }
     if matches!(access, XattrAccess::Write)
         && inode
             .flags()
@@ -266,12 +285,38 @@ fn check_xattr_permission(
     inode.permission(access.permission(), cred)
 }
 
+/// Reads an xattr, substituting the SELinux initial label for an absent
+/// `security.selinux` while a personality is active. Linux initializes every
+/// inode with its initial SID, so `getxattr(security.selinux)` never reports
+/// `ENODATA` under SELinux; restorecon relies on `lgetfilecon` returning a
+/// context before it issues `lsetfilecon`.
+fn read_xattr_with_initial_label(
+    inode: &VfsInode,
+    dentry: &Dentry,
+    name: &XattrName,
+) -> VfsResult<Vec<u8>> {
+    match inode.get_xattr(dentry, name) {
+        Ok(value) => Ok(value),
+        Err(error)
+            if name.as_bytes() == SECURITY_SELINUX_XATTR
+                && error == VfsError::from(LinuxError::ENODATA) =>
+        {
+            crate::security::initial_selinux_label().ok_or(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl Path {
     /// Reads one extended attribute after applying namespace and inode policy.
     pub fn get_xattr(&self, name: &XattrName, cred: &Cred) -> VfsResult<Vec<u8>> {
         let inode = self.inode();
         check_xattr_permission(&inode, name, XattrAccess::Read, cred)?;
-        inode.get_xattr(self.dentry(), name)
+        let value = read_xattr_with_initial_label(&inode, self.dentry(), name)?;
+        if name.as_bytes() == SECURITY_SELINUX_XATTR {
+            crate::security::note_selinux_label(inode.inode(), Some(&value));
+        }
+        Ok(value)
     }
 
     /// Streams complete names of extended attributes visible to `cred`.
@@ -321,6 +366,9 @@ impl Path {
             if name.as_bytes() == kcred::SECURITY_CAPABILITY_XATTR.as_bytes() {
                 inode.mark_file_capability(crate::FileCapabilityState::Present);
             }
+            if name.as_bytes() == SECURITY_SELINUX_XATTR {
+                crate::security::note_selinux_label(inode.inode(), Some(value));
+            }
         }
         result
     }
@@ -340,6 +388,9 @@ impl Path {
         if result.is_ok() && name.as_bytes() == kcred::SECURITY_CAPABILITY_XATTR.as_bytes() {
             publish_capability_removal(&inode, observed);
         }
+        if result.is_ok() && name.as_bytes() == SECURITY_SELINUX_XATTR {
+            crate::security::note_selinux_label(inode.inode(), None);
+        }
         result
     }
 
@@ -350,7 +401,12 @@ impl Path {
     /// `vfs_getxattr_alloc()` does for `get_vfs_caps_from_disk()`: the
     /// executing task may hold no capability at all.
     pub fn get_xattr_unchecked(&self, name: &XattrName) -> VfsResult<Vec<u8>> {
-        self.inode().get_xattr(self.dentry(), name)
+        let inode = self.inode();
+        let value = read_xattr_with_initial_label(&inode, self.dentry(), name)?;
+        if name.as_bytes() == SECURITY_SELINUX_XATTR {
+            crate::security::note_selinux_label(inode.inode(), Some(&value));
+        }
+        Ok(value)
     }
 
     /// Removes one extended attribute without the caller-policy checks.
@@ -371,6 +427,9 @@ impl Path {
         let result = inode.remove_xattr(self.dentry(), name);
         if result.is_ok() && name.as_bytes() == kcred::SECURITY_CAPABILITY_XATTR.as_bytes() {
             publish_capability_removal(&inode, observed);
+        }
+        if result.is_ok() && name.as_bytes() == SECURITY_SELINUX_XATTR {
+            crate::security::note_selinux_label(inode.inode(), None);
         }
         result
     }

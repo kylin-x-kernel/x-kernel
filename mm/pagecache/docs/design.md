@@ -35,6 +35,9 @@ The implementation is split into private modules by responsibility, and the crat
 - `truncate.rs`: page removal on size change, tail-page zeroing and final teardown;
 - `invalidate.rs`: byte-range invalidation of clean resident folios, reporting
   dirty residue as busy;
+- `reclaim.rs`: the public background shrink API (`enable`, `reclaim`), the
+  weak registry of mapping indexes it walks, and the second-chance referenced
+  bit that approximates LRU eviction;
 - `writeback.rs`: dirty candidates, batch helpers, the begin/complete protocol and result types;
 - `ut-tests/`: resident storage, truncate, invalidate, and writeback tests.
 
@@ -44,7 +47,7 @@ The implementation is split into private modules by responsibility, and the crat
 VfsInode
   -> kvfs::AddressSpace { host, a_ops, object_id, mapped_views }
        -> i_pages: pagecache::MappingPages (held directly)
-            -> Mutex<MappingPagesState>
+            -> Arc<Mutex<MappingPagesState>>   (reclaim registry holds a Weak)
                  -> BTreeMap<PageIndex, Arc<Folio>> entries
                  -> optional Arc<dyn CacheResidency> (one per mapping)
                  -> BTreeSet<PageIndex> dirty_marks (derived index)
@@ -197,6 +200,25 @@ flags and index marks without the content lock or the submitter's wait handle.
 The index mutex requires sleepable task context for completion and Drop, never
 BIO IRQ/BH callbacks, and only after associated I/O has drained. Upper layers own
 error recording, background scheduling, and fsync semantics.
+
+### Background reclaim (second chance)
+
+`reclaim::reclaim(target_pages)` walks registered mappings in registration order
+and indexes ascending, detaching only folios that are resident, unlocked, clean
+and not under writeback (re-validated under the index lock, the invalidation
+protocol). It never waits for a folio another task owns.
+
+On top of that traversal it runs a second-chance clock: each folio carries a
+`REFERENCED` flag (bit 4) set by `Folio::mark_referenced` on access — one relaxed
+atomic OR in the read/write funnels (`with_folio`, `with_initialized_folio`,
+`with_write_folio`, `with_resident_folio`). `discard_if_reclaimable` calls
+`take_referenced` first: a folio marked since the last pass is cleared and skipped
+this pass (one grace pass); an unmarked folio is evicted. This approximates
+least-recently-used eviction without an intrusive LRU list or a hot-path lock. A
+true LRU (exact ordering, O(1) move-to-front) would require an intrusive per-folio
+link, a global LRU lock and changes to every folio lifecycle path; that is out of
+scope here. The access-path cost is the single relaxed OR Linux's
+`mark_page_accessed` also pays.
 
 ## Concurrency Model
 
@@ -396,7 +418,14 @@ wait buckets match folio identity and bit: unlock wakes one lock waiter;
 writeback completion wakes all matching writeback waiters. Stack-pinned wait
 entries are unlinked before destruction, and task parking happens outside the
 bucket lock. Enrollment sets the waiters hint and rechecks the predicate under
-the bucket lock; uncontended completion takes no bucket lock. Only prepared,
+the bucket lock. G43: `clear_bit_and_wake` always walks the wait bucket after
+clearing the bit instead of gating on the relaxed waiters hint. The hint can be
+stale-clear while a waiter is enrolled (a prior wake cleared it, or the hint RMW
+raced enrollment), so a hint-gated wake strands the waiter until the watchdog
+rescues it seconds later — long enough to trip the Android Watchdog. Walking the
+bucket under its lock is race-free: an enrolled waiter is either woken there or
+its post-enroll recheck acquires the freed bit. The cost is one bucket lock per
+uncontended unlock, matching Linux `unlock_page`'s waitqueue wake. Only prepared,
 IRQ-safe notifiers borrowed from `CompletionWait` run under that lock, without
 allocating or sleeping. Registration, wake storage and progress stay on the
 waiting task's stack; no per-contention owned Waker is created.
@@ -456,3 +485,77 @@ Read-only PTE publication from a PinnedFolio clones the immutable backing's
 PageRef without taking its content lock. It reads no page bytes. The retained
 content identity and its lock remain necessary for later private-file COW;
 copying, buffered writes and shared write admission keep their access protocol.
+
+## Forced reclaim (`reclaim::reclaim_force`)
+
+`reclaim_force(target_pages)` shares `reclaim_inner` with `reclaim` but bypasses
+the second-chance `REFERENCED` grace: an idle, clean, unlocked folio is evicted
+on the first pass instead of being skipped for one pass. Under severe byte-heap
+pressure (`kpsi::heap_reclaim`) a continuously-accessed boot working set would
+otherwise be re-marked referenced before every gentle pass and stay resident
+forever. Forced reclaim trades refault cost for returning folio metadata and
+index nodes to the byte heap. It still never touches dirty, locked or
+under-writeback folios, and never waits for a folio another task owns.
+`MappingPages::nr_dirty` exposes the dirty-tag count for cache-shrinker reclaim
+safety (a shrinker must not evict an inode whose final teardown discards dirty
+data).
+
+## Abandoned read-lock watchdog and waited-folio tracking (G59)
+
+A folio's `LOCKED` bit is held across read-in initialization. The initializing
+token (`FolioRead`, created by `FolioGuard::into_read`) registers the folio in
+`READ_LOCKS` via `note_read_lock`; a periodic `folio-read-watchdog` task
+(`sweep_abandoned_read_locks`) releases any folio whose registration outlives
+`abandoned_lock_threshold_ns` (default 10 s, cmdline `xkernel.foliowd_ms=N`) by
+invalidating it and clearing `LOCKED`, so a reader whose initializing task died
+mid-bio cannot wedge every later demand read of that page.
+
+A nested-bio ABBA deadlock can leave a folio locked by a plain `FolioGuard`
+holder (for example a `page_mkwrite` callback) that then blocks on the mapping
+lock, while a package-parsing thread holds the mapping lock and waits the folio.
+Because the holder never ran `into_read`, the folio is absent from `READ_LOCKS`
+and the watchdog cannot see it. `ReadWaitGuard` closes this gap: every
+`lock_killable` / `lock_killable_with` wait site in `filemap.rs` and
+`folio_batch.rs` registers the folio it is *waiting* to lock in a **separate
+`WAIT_LOCKS` registry**, and the watchdog sweeps both registries. The separation
+matters because `forget_read_lock` (the holder's `FolioRead::drop`) removes every
+`READ_LOCKS` entry for the folio, which would erase a waiter's tracking the moment
+a concurrent holder completes; `WAIT_LOCKS` is untouched by it, and a
+`ReadWaitGuard` removes only its own entry on `Drop`. After the threshold the
+watchdog invalidates + unlocks the abandoned folio and wakes the waiter, whose
+read returns `EIO` and unwinds out of `with_mapping_owner`, releasing the mapping
+lock so the folio holder can proceed — breaking the cycle.
+
+G43: the sweep collects the folios to release/wake under the `READ_LOCKS` /
+`WAIT_LOCKS` spinlock, then runs `invalidate` + `clear_bit_and_wake` /
+`wake_waiters` **outside** that lock. Those wake paths take the hashed wait-bucket
+spinlock; holding the IRQ-off registry spinlock across them would stall every
+concurrent `note_read_lock` (every folio read-in registration) system-wide for as
+long as the sweep walks the registry. The registry lock now protects only the Vec
+retain; the slow wake path runs lock-free.
+
+Diagnostics (gated `xkernel.foliostuck=1`, zero hot-path cost when off):
+`FOLIOSTUCK` names stuck `READ_LOCKS` entries; `FOLIOWAITSTUCK` names stuck
+waiters from a `STUCK_WAITS` registry populated in `wait_for_bit` and dumped by
+the watchdog sweep, so a permanently-parked waiter (whose post-park `FOLIOWAIT`
+dump never fires) is still named.
+
+The watchdog is a safety net; the primary ABBA fix removes the inversion at its
+source. A demand fault runs under the address-space (`MmSpace`) mutex, so a
+blocking folio wait inside the fault callback holds that mutex across the wait
+while a folio holder elsewhere waits for the same mutex — the cycle above.
+`with_folio_or_create_nonblocking` (and the `nonblocking` mode of
+`with_initialized_folio`) is the fault-only variant: when `try_lock` fails it
+returns `KError::WouldBlock` instead of `lock_killable`, and when the folio needs
+read-in it submits the asynchronous I/O (ownership transfers to the completion
+token, which keeps the folio locked) and likewise returns `WouldBlock`. The
+file-backed fault path translates `WouldBlock` to Linux `VM_FAULT_RETRY`
+(`finish_file_backend_fault`), `resolve_page_fault` releases the `MmSpace` mutex
+and calls `VmRuntimeOps::wait_for_fault(page_index)`, which completes the blocking
+read-in through `AddressSpace::wait_for_read_in` **outside** the mutex, then
+re-looks-up the VMA and re-faults. The folio read-in therefore never waits under
+the address-space mutex, so the folio-lock ↔ mutex order cannot invert. Blocking
+callers (buffered syscalls, `wait_for_read_in` itself, `pin_folio_or_create`) keep
+using `with_folio_or_create`, which waits in place. The shared write fault uses
+`VfsFile::page_mkwrite_nonblocking` / `AddressSpace::page_mkwrite_nonblocking`,
+which release their admission and inode-data guards when returning `WouldBlock`.

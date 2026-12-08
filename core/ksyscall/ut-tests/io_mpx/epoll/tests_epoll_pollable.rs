@@ -12,7 +12,9 @@
 //! refused the file).
 
 use kerrno::KError;
-use linux_raw_sys::general::{EPOLLIN, EPOLL_CTL_ADD, EPOLL_CTL_DEL};
+use linux_raw_sys::general::{
+    EPOLLIN, EPOLLEXCLUSIVE, EPOLLWAKEUP, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
+};
 use posix_types::{UserConstPtr, k_epoll_event};
 use unittest::{assert_eq, def_test};
 use unittest_support::TestUserValue;
@@ -105,5 +107,29 @@ fn test_epoll_ctl_orders_copy_gate_and_dispatch() {
 
     sys_close(pollable).unwrap();
     sys_close(unpollable).unwrap();
+    sys_close(epfd).unwrap();
+}
+
+/// Android `HealthLoop`/`AlarmManagerService` arm wakealarm epoll interests with
+/// `EPOLLWAKEUP` (and sometimes `EPOLLEXCLUSIVE`). These bits are not I/O events
+/// and must be accepted as epoll flags rather than rejected as unknown event
+/// bits (`epoll_ctl` EINVAL stalled `system_server` at `AlarmManagerService.init`).
+#[def_test(user)]
+fn test_epoll_ctl_accepts_wakeup_and_exclusive_flags() {
+    let epfd = sys_epoll_create1(0).unwrap() as i32;
+    for raw in [EPOLLIN | EPOLLWAKEUP, EPOLLIN | EPOLLEXCLUSIVE, EPOLLIN] {
+        let target = sys_eventfd2(0, 0).unwrap() as i32;
+        let event = TestUserValue::from_value(k_epoll_event::new(raw, 7)).unwrap();
+        assert_eq!(
+            sys_epoll_ctl(
+                epfd,
+                EPOLL_CTL_ADD,
+                target,
+                UserConstPtr::from(event.as_user_ptr().addr()),
+            ),
+            Ok(0)
+        );
+        sys_close(target).unwrap();
+    }
     sys_close(epfd).unwrap();
 }

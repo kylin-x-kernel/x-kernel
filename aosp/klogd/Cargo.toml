@@ -1,0 +1,29 @@
+[package]
+name = "klogd"
+description = "Android logd kernel-side socket service and log ring buffer for X-Kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kalloc-types.workspace = true
+kcred.workspace = true
+kerrno.workspace = true
+knet.workspace = true
+kprocess.workspace = true
+kruntime.workspace = true
+ksync.workspace = true
+ktask.workspace = true
+kvfs.workspace = true
+log.workspace = true
+macros.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

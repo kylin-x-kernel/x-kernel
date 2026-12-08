@@ -8,7 +8,7 @@ use unittest::{assert, assert_eq, def_test};
 
 use super::*;
 use crate::{
-    KernelAncillaryData, SendOptions,
+    KernelAncillaryData, SendFlags, SendOptions,
     options::{PeerCredentials, UnixCredentials},
     unix::{BindEntry, UnixTransportOps},
 };
@@ -300,4 +300,30 @@ fn queue_lengths_are_unavailable_for_the_datagram_transport() {
 
     assert!(sender.queue_lengths().is_none());
     assert!(receiver.queue_lengths().is_none());
+}
+
+/// The receive queue is bounded: an undrained socket cannot pin memory without
+/// limit, and a send onto a full queue reports EAGAIN (Linux `unix_recvq_full`)
+/// instead of growing an unbounded channel.
+#[def_test]
+fn unix_dgram_receive_queue_is_bounded_and_reports_full() {
+    let (sender, receiver) = DgramTransport::new_pair(test_peer_credentials());
+    let capacity = dgram_queue_capacity(GeneralOptions::default().receive_buffer_bytes());
+    let dont_wait = || SendOptions {
+        flags: SendFlags::DONT_WAIT,
+        ..SendOptions::default()
+    };
+
+    // Fill the queue without draining it.
+    for _ in 0..capacity {
+        assert_eq!(sender.send(&b"x"[..], dont_wait()), Ok(1));
+    }
+    // One more nonblocking send must report the queue full rather than enqueue.
+    assert_eq!(sender.send(&b"y"[..], dont_wait()), Err(KError::WouldBlock));
+
+    // Draining one record frees space for exactly one more datagram.
+    let mut data = [0_u8; 1];
+    assert_eq!(receiver.recv(&mut data[..], RecvOptions::default()), Ok(1));
+    assert_eq!(data, [b'x']);
+    assert_eq!(sender.send(&b"y"[..], dont_wait()), Ok(1));
 }

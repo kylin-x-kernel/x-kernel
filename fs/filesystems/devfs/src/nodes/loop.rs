@@ -3,12 +3,14 @@
 // See LICENSES for license details.
 
 use alloc::{format, sync::Arc, vec::Vec};
-use core::mem::{align_of, offset_of, size_of};
+use core::{
+    mem::{align_of, offset_of, size_of},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use kerrno::{KError, KResult, LinuxError};
-use klazy::Lazy;
 use ksync::{Mutex, static_lock};
-use kvfs::{FMode, NodeType, VfsFile, VfsResult};
+use kvfs::{FMode, NodeType, VfsError, VfsFile, VfsResult};
 use linux_raw_sys::{
     ctypes::{c_char, c_int, c_uchar, c_ulong},
     loop_device::{
@@ -27,6 +29,13 @@ pub(crate) struct LoopDevice {
     number: u32,
     /// Underlying file for the loop device, if any.
     pub file: Mutex<Option<Arc<VfsFile>>>,
+    /// Byte offset of the loop data within the backing file (`lo_offset`).
+    /// Android apexd points this at the `apex_payload.img` inside the APEX
+    /// zip; without it the loop reads the zip header and ext4 sees no magic.
+    offset: AtomicU64,
+    /// Byte size limit of the loop data (`lo_sizelimit`); 0 means the whole
+    /// backing file beyond `offset`.
+    size_limit: AtomicU64,
 }
 
 /// A `struct loop_info` carrier for `LOOP_GET_STATUS` and `LOOP_SET_STATUS`.
@@ -111,6 +120,21 @@ impl LoopDevice {
         Self {
             number,
             file: Mutex::new(None),
+            offset: AtomicU64::new(0),
+            size_limit: AtomicU64::new(0),
+        }
+    }
+
+    /// Effective byte length of the loop data given the current offset and
+    /// size limit against the backing file size.
+    fn effective_len(&self, file_len: u64) -> u64 {
+        let offset = self.offset.load(Ordering::Relaxed);
+        let available = file_len.saturating_sub(offset);
+        let limit = self.size_limit.load(Ordering::Relaxed);
+        if limit == 0 {
+            available
+        } else {
+            available.min(limit)
         }
     }
 
@@ -128,7 +152,12 @@ impl LoopDevice {
     }
 
     /// Applies loop configuration fields supported by this driver.
-    pub(crate) fn set_info(&self, _src: LoopInfo) -> KResult<()> {
+    pub(crate) fn set_info(&self, src: LoopInfo) -> KResult<()> {
+        if src.lo_offset < 0 || !(src.lo_offset as u64).is_multiple_of(512) {
+            return Err(KError::InvalidInput);
+        }
+        self.offset.store(src.lo_offset as u64, Ordering::Relaxed);
+        self.size_limit.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -162,7 +191,9 @@ impl LoopDevice {
             let number = usize::try_from(current.inode().rdev().minor())
                 .map_err(|_| KError::InvalidInput)?;
             current = LOOP_DEVICES
+                .lock()
                 .get(number)
+                .cloned()
                 .ok_or(KError::InvalidInput)?
                 .clone_file()
                 .map_err(|_| KError::InvalidInput)?;
@@ -193,6 +224,10 @@ impl LoopDevice {
                 if backing.is_some() {
                     return Err(KError::ResourceBusy);
                 }
+                // A new backing file starts at offset 0 with no size limit;
+                // LOOP_SET_STATUS64 may narrow both afterwards.
+                self.offset.store(0, Ordering::Relaxed);
+                self.size_limit.store(0, Ordering::Relaxed);
                 let old_read_only = block_device.is_read_only();
                 block_device.set_disk_read_only(read_only)?;
                 *backing = Some(file);
@@ -213,6 +248,8 @@ impl LoopDevice {
                     .set_capacity(0)
                     .map_err(|_| KError::InvalidInput)?;
                 *backing = None;
+                self.offset.store(0, Ordering::Relaxed);
+                self.size_limit.store(0, Ordering::Relaxed);
                 block_device.set_disk_read_only(false)?;
                 block_device.disk().inc_diskseq();
             }
@@ -224,6 +261,45 @@ impl LoopDevice {
                     return Err(KError::from(LinuxError::EPERM));
                 }
                 self.set_info(UserPtr::<LoopInfo>::from(arg).read_vm()?)?;
+                let file_len = self.file.lock().as_ref().map_or(0, |file| file.size());
+                let capacity = self.effective_len(file_len) / 512;
+                block_device
+                    .set_capacity(capacity)
+                    .map_err(|_| KError::InvalidInput)?;
+                block_device.disk().inc_diskseq();
+            }
+            linux_raw_sys::loop_device::LOOP_SET_STATUS64 => {
+                let info = UserPtr::<LoopInfo64>::from(arg).read_vm()?;
+                // Linux requires lo_offset aligned to the logical block size.
+                if !info.lo_offset.is_multiple_of(512) {
+                    return Err(KError::InvalidInput);
+                }
+                let file_len = self.file.lock().as_ref().map_or(0, |file| file.size());
+                self.offset.store(info.lo_offset, Ordering::Relaxed);
+                self.size_limit.store(info.lo_sizelimit, Ordering::Relaxed);
+                if info.lo_flags & LO_FLAGS_READ_ONLY as u32 != 0 {
+                    block_device.set_disk_read_only(true)?;
+                }
+                let capacity = self.effective_len(file_len) / 512;
+                block_device
+                    .set_capacity(capacity)
+                    .map_err(|_| KError::InvalidInput)?;
+                block_device.disk().inc_diskseq();
+            }
+            linux_raw_sys::loop_device::LOOP_GET_STATUS64 => {
+                UserPtr::<LoopInfo64>::from(arg).write_vm(LoopInfo64::zeroed(self.number))?;
+            }
+            linux_raw_sys::ioctl::BLKFLSBUF => {
+                // apexd flushes the loop device after LOOP_SET_STATUS64.
+                if let Some(file) = self.file.lock().clone() {
+                    file.fsync(false).map_err(|_| KError::Io)?;
+                }
+            }
+            linux_raw_sys::ioctl::BLKRRPART => {}
+            linux_raw_sys::loop_device::LOOP_SET_BLOCK_SIZE => {
+                // Bring-up: accept the requested logical block size; the loop
+                // transfer path uses 512-byte sectors regardless.
+                let _bs = arg;
             }
             _ => return Err(KError::NotATty),
         }
@@ -236,7 +312,7 @@ impl block::BlockDeviceOperations for LoopDevice {
         self.file
             .lock()
             .as_ref()
-            .map_or(0, |file| file.size() / 512)
+            .map_or(0, |file| self.effective_len(file.size()) / 512)
     }
 
     fn block_size(&self) -> usize {
@@ -257,46 +333,89 @@ impl block::BlockDeviceOperations for LoopDevice {
 
 // Linux keeps loop instances independently of devtmpfs dentries. The block
 // objects are therefore created once and each devfs mount only projects them.
-static LOOP_DEVICES: Lazy<Vec<Arc<LoopDevice>>> = Lazy::new(|| {
-    (0..16)
-        .map(|number| {
-            let device = Arc::new(LoopDevice::new(number));
-            #[expect(
-                clippy::expect_used,
-                reason = "CG-021-no-panic-on-reachable-failure: Loop devices use a fixed valid \
-                          block size and initially zero capacity"
-            )]
-            let disk =
-                block::Gendisk::alloc_mq(format!("loop{number}"), 7, number, 1, device.clone())
-                    .expect("valid loop gendisk");
-            #[expect(
-                clippy::expect_used,
-                reason = "CG-021-no-panic-on-reachable-failure: The once-initialized loop array \
-                          uniquely owns major 7 minors 0 through 15"
-            )]
-            block::add_disk(disk).expect("loop device number must be unique");
-            device
-        })
-        .collect()
-});
+/// `struct loop_info64` carrier (Linux `loop_device.h`). Used by
+/// `LOOP_SET_STATUS64` / `LOOP_GET_STATUS64` (Android apexd).
+#[repr(C)]
+#[derive(Clone, Copy, UserRead, UserWrite)]
+struct LoopInfo64 {
+    lo_device: u64,
+    lo_inode: u64,
+    lo_rdevice: u64,
+    lo_offset: u64,
+    lo_sizelimit: u64,
+    lo_number: u32,
+    lo_encrypt_type: u32,
+    lo_encrypt_key_size: u32,
+    lo_flags: u32,
+    lo_file_name: [u8; 64],
+    lo_crypt_name: [u8; 64],
+    lo_encrypt_key: [u8; 32],
+    lo_init: [u64; 2],
+}
+
+impl LoopInfo64 {
+    fn zeroed(number: u32) -> Self {
+        Self {
+            lo_device: 0,
+            lo_inode: 0,
+            lo_rdevice: 0,
+            lo_offset: 0,
+            lo_sizelimit: 0,
+            lo_number: number,
+            lo_encrypt_type: 0,
+            lo_encrypt_key_size: 0,
+            lo_flags: 0,
+            lo_file_name: [0; 64],
+            lo_crypt_name: [0; 64],
+            lo_encrypt_key: [0; 32],
+            lo_init: [0; 2],
+        }
+    }
+}
+
+static_lock! {
+    static LOOP_DEVICES: Mutex<Vec<Arc<LoopDevice>>> = Mutex::new(Vec::new());
+}
+
+/// Allocates and publishes one loop disk at `number` (major 7). Fallible so
+/// `LOOP_CTL_GET_FREE` can grow the pool dynamically like Linux `loop_add`.
+fn alloc_loop_device(number: u32) -> VfsResult<Arc<LoopDevice>> {
+    let device = Arc::new(LoopDevice::new(number));
+    let disk = block::Gendisk::alloc_mq(format!("loop{number}"), 7, number, 1, device.clone())
+        .map_err(|_| VfsError::NoMemory)?;
+    block::add_disk(disk).map_err(|_| VfsError::NoMemory)?;
+    Ok(device)
+}
 
 pub(crate) fn init_devices() {
-    Lazy::force(&LOOP_DEVICES);
+    let mut devices = LOOP_DEVICES.lock();
+    if devices.is_empty() {
+        for number in 0..16 {
+            #[expect(
+                clippy::expect_used,
+                reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: the preallocated loop \
+                          pool uses fixed valid block size and unique major 7 minors 0..15"
+            )]
+            let device = alloc_loop_device(number).expect("preallocated loop device");
+            devices.push(device);
+        }
+    }
 }
 
 impl block::BlkMqOperations for LoopDevice {
     fn queue_rq(&self, mut request: block::Request) {
         let file = self.file.lock().clone();
+        let offset = self.offset.load(Ordering::Relaxed);
         let result = match file {
             None if request.operation() == block::BioOperation::Flush => Ok(()),
             None => Err(block::DriverError::BadState),
-            Some(file) => loop_transfer(&mut request, &file),
+            Some(file) => loop_transfer(&mut request, &file, offset),
         };
         request.complete(result);
     }
 }
 
-fn loop_transfer(request: &mut block::Request, file: &VfsFile) -> block::DriverResult {
+fn loop_transfer(request: &mut block::Request, file: &VfsFile, offset: u64) -> block::DriverResult {
     let operation = request.operation();
     if operation == block::BioOperation::Flush {
         return file.fsync(false).map_err(|_| block::DriverError::Io);
@@ -304,6 +423,7 @@ fn loop_transfer(request: &mut block::Request, file: &VfsFile) -> block::DriverR
     let mut position = request
         .sector()
         .checked_mul(512)
+        .and_then(|byte| byte.checked_add(offset))
         .ok_or(block::DriverError::InvalidInput)?;
     let mut buffers = RequestIter::new(request);
     let expected = buffers.remaining;
@@ -419,3 +539,72 @@ impl iov_iter::IovSink for RequestIter<'_> {
 }
 
 unittest::path_mod_test!(tests, "../../ut-tests/loop.rs");
+
+/// `/dev/loop-control` (misc 10:237): loop device allocation control.
+///
+/// Android apexd opens `/dev/loop-control` and issues `LOOP_CTL_GET_FREE` to
+/// obtain a free loop device before `LOOP_SET_FD` on `/dev/loopN`. Without this
+/// node apexd cannot activate APEX packages and init aborts second stage.
+const LOOP_CONTROL: kvfs::DeviceId = kvfs::DeviceId::new(10, 237);
+
+struct LoopControl;
+
+/// Returns a free loop minor, growing the pool if every device is bound
+/// (Linux `loop_ctl_get_free` → `loop_add`).
+fn loop_ctl_get_free() -> VfsResult<usize> {
+    let mut devices = LOOP_DEVICES.lock();
+    for (index, device) in devices.iter().enumerate() {
+        if device.file.lock().is_none() {
+            return Ok(index);
+        }
+    }
+    let number = u32::try_from(devices.len()).map_err(|_| VfsError::NoMemory)?;
+    let device = alloc_loop_device(number)?;
+    devices.push(device);
+    Ok(number as usize)
+}
+
+/// Ensures a loop device exists at `number`, growing the pool as needed
+/// (Linux `loop_ctl_add`).
+fn loop_ctl_add(number: usize) -> VfsResult<usize> {
+    let mut devices = LOOP_DEVICES.lock();
+    while devices.len() <= number {
+        let next = u32::try_from(devices.len()).map_err(|_| VfsError::NoMemory)?;
+        let device = alloc_loop_device(next)?;
+        devices.push(device);
+    }
+    Ok(number)
+}
+
+impl kvfs::DeviceFileOps for LoopControl {
+    fn ioctl(
+        &self,
+        _file: &VfsFile,
+        _cred: &kcred::Cred,
+        cmd: u32,
+        arg: usize,
+    ) -> VfsResult<usize> {
+        match cmd {
+            linux_raw_sys::loop_device::LOOP_CTL_GET_FREE => loop_ctl_get_free(),
+            linux_raw_sys::loop_device::LOOP_CTL_ADD => loop_ctl_add(arg),
+            linux_raw_sys::loop_device::LOOP_CTL_REMOVE => Ok(arg),
+            _ => Err(VfsError::NotATty),
+        }
+    }
+}
+
+/// Registers `/dev/loop-control`. Called from devfs root construction.
+pub(crate) fn add_control(root: &mut kvfs::DirMapping, fs: alloc::sync::Arc<kvfs::SimpleFs>) {
+    let ops = alloc::sync::Arc::new(LoopControl);
+    let _ = kvfs::cdev_add_named(
+        LOOP_CONTROL,
+        "loop-control".into(),
+        "misc".into(),
+        ops.clone(),
+    );
+    crate::add_device_entry(
+        root,
+        "loop-control",
+        crate::DeviceFile::new_character(fs, LOOP_CONTROL, ops),
+    );
+}

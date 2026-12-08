@@ -10,12 +10,15 @@ repository.workspace = true
 documentation.workspace = true
 
 [dependencies]
+anon_inodefs = { workspace = true }
 kaddr_layout = { workspace = true }
+kcred = { workspace = true }
 kerrno = { workspace = true }
 kvfs = { workspace = true }
 khal = { workspace = true }
 klogger = { workspace = true }
 kprocess = { workspace = true }
+ksync = { workspace = true }
 linux-raw-sys = { workspace = true }
 memaddr = { workspace = true }
 memfs = { workspace = true }

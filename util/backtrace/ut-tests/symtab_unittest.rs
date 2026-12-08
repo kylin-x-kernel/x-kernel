@@ -72,3 +72,24 @@ fn lookup_uses_next_symbol_as_boundary_when_size_is_zero() {
     // The next symbol's start belongs to that symbol, not the size-0 one.
     assert_eq!(symtab.lookup(base | 0x2000).unwrap().name, b"b");
 }
+
+#[def_test]
+fn symbol_demangled_name_resolves_rust_mangling() {
+    // A legacy-mangled Rust path demangles to its readable form; an unmangled
+    // C/asm name passes through unchanged. procfs `wchan`/`stack` rely on this.
+    let mangled = crate::Symbol {
+        name: "_ZN5ktask4diag5wchan17h0123456789abcdefE",
+        start: 0x1000,
+        offset: 0,
+        size: 0x10,
+    };
+    assert_eq!(mangled.demangled_name(), "ktask::diag::wchan");
+
+    let plain = crate::Symbol {
+        name: "context_switch",
+        start: 0x2000,
+        offset: 0,
+        size: 0x10,
+    };
+    assert_eq!(plain.demangled_name(), "context_switch");
+}

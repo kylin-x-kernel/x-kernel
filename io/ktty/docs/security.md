@@ -264,17 +264,21 @@ work and process retained ingress, prefetch and canonical delivery before
 returning cooked bytes without VMIN waits. EIO is returned only when this
 processing cannot publish further bytes; incomplete canonical lines still need
 a delimiter and are not finalized by closure. Writes report EIO through
-the closed peer ingress. Complete Linux hangup, SIGHUP delivery and symmetric
-EOF/EIO semantics in the opposite direction remain outside this implementation.
-In particular, closing the last slave file does not close its receive ingress
-while the master remains open. A master blocked on full ingress still needs a
-reader, flush or signal to resume; this change does not introduce slave-close
-hangup detection. Echo follows OPOST/ONLCR for LF; a CR with ICRNL disabled
-remains CR, as input processing and output newline conversion are separate.
+the closed peer ingress. Complete Linux hangup and SIGHUP delivery remain
+outside this implementation. Closing the last slave file while the master
+remains open closes both slave-side receive ingresses: the master observes
+end-of-file (IN with a zero-byte read) and POLLHUP, its writes fail with EIO,
+and blocked master poll waiters are woken. Echo follows OPOST/ONLCR for LF; a
+CR with ICRNL disabled remains CR, as input processing and output newline
+conversion are separate.
 
 When a background process group reads the controlling terminal, the
 current implementation waits for it to reach the foreground while the peer is
-open. After peer closure, background reads return EIO without consuming input
+open. Following Linux `job_control()`, this restriction applies only to
+readers inside the terminal's controlling session: a process from another
+session (for example Android's console service, whose session cannot acquire
+a terminal init already owns) is not a background job and reads normally.
+After peer closure, background reads return EIO without consuming input
 reserved for foreground readers. Linux's full
 `SIGTTIN`/orphaned-process-group semantics are not implemented yet.
 

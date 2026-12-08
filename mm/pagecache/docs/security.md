@@ -81,6 +81,29 @@ and references that left the cache during the wait are not used. The read-in cal
 that callback must not re-enter the same `MappingPages`; batch writeback releases the folio lock before calling the backend,
 but the callback must not wait for or truncate folios of its own submitted batch, or the completion path cannot run.
 
+## Background reclaim
+
+`reclaim::reclaim` follows the same lock order as invalidation: folio content
+lock first, mapping index lock second, with residency and writeback re-checked
+under both. It uses `try_lock` only, so it never waits for a folio another task
+owns and cannot add latency to the owner it is relieving. It asserts no
+byte-range invariant and takes no owner serialization: it detaches individual
+clean folios, which is what cache eviction means. Existing pins keep their own
+backing after detachment, exactly as in truncate.
+
+The registry holds `Weak<Mutex<MappingPagesState>>`, never a strong reference, so
+it cannot extend an index's lifetime or resurrect a dropped mapping; `upgrade`
+failure prunes the entry. Registration happens only after `reclaim::enable()`, so
+a kernel without a reclaim consumer never grows the registry. The registry lock
+is released before any mapping lock is taken, so it is never held across an index
+critical section.
+
+`MappingPages::state` is an `Arc` only to make that weak registration possible.
+The mapping still owns the single strong reference that defines the index's
+lifetime; writeback's borrowed `&Mutex` completions are unchanged, and its
+`core::ptr::eq` identity check compares the inner mutex address, which the `Arc`
+does not alter.
+
 ## Threat Analysis
 
 | ID | Threat | Control |

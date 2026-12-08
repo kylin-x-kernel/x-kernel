@@ -61,6 +61,8 @@ src/
 ├── command.rs     # control command parsing in kernel buffers
 ├── controller.rs  # controller registry and generic control files
 ├── pids.rs        # pids controller file adaptation
+├── memory.rs      # memory controller file adaptation (+ psi extra_files)
+├── pressure.rs    # memory.pressure node (cfg psi), per-memcg kpsi data plane
 └── process.rs     # cgroup.procs display, authorization and process migration
 ```
 
@@ -81,6 +83,13 @@ VFS
 only create or reuse dentries pointing to these inodes. Controller file visibility is determined from the canonical cgroup state on each
 lookup/readdir. When adding a new controller, add the corresponding entries to the file declarations in state
 and to the adapter in `controller.rs`.
+
+Each `ControllerAdapter` contributes two lists: `files` (the `SimpleFile`
+control files) and `extra_files` (custom inodes that implement
+`InodeOperations`/`FileOperations` directly, such as `memory.pressure`).
+`state.rs` inserts both with the same adapter visibility gate, so a custom
+inode stays hidden until its controller is live on the cgroup, exactly like the
+`SimpleFile` controls.
 
 ## Calling Constraints / Execution Context
 
@@ -160,3 +169,67 @@ to existing members and sampled by new or migrated tasks. `cpuset.cpus`/`mems`
 writes roll back both controller masks and task affinity when member application
 fails; cgroups without their own cpuset controller apply the nearest ancestor's
 effective masks.
+
+### memory.pressure (cfg psi)
+
+`memory.pressure` is a custom inode (`pressure.rs`), not a `SimpleFile`, because
+it needs per-open trigger state and poll wakeups. It mirrors the procfs
+`/proc/pressure/<resource>` node pattern but reads the per-memcg data plane owned
+by `kpsi::memcg`:
+
+- The accounting state is keyed by `memacct::MemcgId`, not embedded here:
+  `memacct` cannot depend on `kpsi` (`kpsi -> memacct` already), so `kpsi::memcg`
+  owns a registry keyed by id and this adapter only resolves the cgroup's
+  effective memcg.
+- `open` resolves `cgroup.effective_memcg().id()` and stores
+  `kpsi::memcg::get_or_create(id)` in per-open private data, so the state outlives
+  registry pruning while the file is open. A `NONE` identity reads the all-zero
+  shape.
+- `read` renders `some`/`full` averages; `write` parses a trigger command
+  (`trigger::parse_trigger_command`) and appends it, bounded by
+  `trigger::TRIGGERS_PER_FILE_MAX` per open; `poll` reports `IN|OUT` and adds
+  `PRI|ERR` when any registered trigger fires; `register_poll` waits on the
+  memcg's trigger wake source.
+- `full` is reported as zero by `kpsi::memcg` (a memcg-scoped stall population in
+  the scheduler sampler does not exist yet); the adapter does not fabricate it.
+
+The node is contributed through `memory::extra_files` and the `psi` feature
+(`cgroup2fs/psi`, enabled by `kfeat/psi`). Without the feature the memory
+controller contributes no custom inodes.
+
+## cgroup v1 compatibility surface
+
+Android's `libprocessgroup` (and OCI/runc containers) mount the legacy v1
+controllers through the `cgroup` type name and cpuset through the dedicated
+`cpuset` type name. Both aliases resolve to the **same unified kcgroup
+hierarchy** as `cgroup2`, but project a v1 control surface
+(`CgroupFsState::new(..., v1_compat = true)`):
+
+- `tasks` is the v1 membership file; it reuses `process::membership_file` so
+  process-migration semantics are identical to `cgroup.procs`.
+- `v1::files` projects the v1-named controller knobs (`cpus`, `mems`,
+  `cpu.shares`, `cpu.uclamp.*`, `blkio.weight`, `blkio.bfq.weight`,
+  `blkio.group_idle`, `memory.limit_in_bytes`, `memory.swappiness`,
+  `notify_on_release`, `release_agent`, …). These are **ungated** (no
+  `ControllerAdapter`): v1 exposes every mounted controller's files regardless
+  of subtree activation, unlike the v2 view which hides a controller's files
+  until it is live.
+- Bring-up posture: writable knobs accept writes and read back sane defaults
+  without a live accounting subsystem; read-only knobs reject writes. This lets
+  libprocessgroup set up process groups and apply `task_profiles.json` without
+  aborting boot. Full v1 accounting (scheduler/cpuacct/blkio/memory enforcement,
+  cpuset affinity through `cpus`) is a follow-up.
+
+### v1 file permissions
+
+v1 control files (and `cgroup.procs` on a v1 mount) use
+`control::v1_writable_mode()` (world-writable). libprocessgroup mounts the
+controllers as root, `chown`s the mount-point directory to `system`, then adds
+tasks from many different service UIDs. The control files materialize at mount
+time with a root owner, so an owner-only write mode would reject those cross-UID
+writes — both the `tasks` open and the migration's `cgroup.procs` permission
+check. The v2 mount keeps the owner-writable `control::writable_mode()`.
+
+Each mount owns its own `CgroupFsState` (and node cache), so a v1 mount and a v2
+mount over the same hierarchy project independent file surfaces while sharing
+the underlying cgroup objects and `HIERARCHY_OWNERS` permission metadata.

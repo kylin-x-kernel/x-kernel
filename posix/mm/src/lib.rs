@@ -11,12 +11,14 @@ extern crate klogger;
 
 extern crate alloc;
 
+mod binder_arena;
 mod brk;
 mod limits;
 mod memfd;
 mod mincore;
 mod mmap;
+mod uffd;
 
-pub use self::{brk::*, memfd::*, mincore::*, mmap::*};
+pub use self::{binder_arena::*, brk::*, memfd::*, mincore::*, mmap::*, uffd::*};
 
 unittest::path_mod_test!(tests, "../ut-tests/lib.rs");

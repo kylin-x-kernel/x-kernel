@@ -513,6 +513,109 @@ fn test_overmount_hides_previous_and_restores_on_unmount() {
 }
 
 #[def_test]
+fn test_overmount_via_crossed_mountpoint_records_parent_location() {
+    // Android init mounts tmpfs over /dev while devfs already sits there. The
+    // mount(2) target walk crosses into the topmost (devfs) mount, so the
+    // resolved mountpoint is the devfs *root*, not the underlying "dev" dentry.
+    // Linux lock_mount() attaches the new mount at the mountpoint in the parent
+    // mount; recording it against the covered root (whose name is empty) would
+    // drop the mountpoint component from rendered paths (/block/vda2 instead of
+    // /dev/block/vda2) and break bionic realpath via /proc/self/fd.
+    let root_fs = mock_filesystem(StatFsFlags::empty());
+    let devfs = mock_filesystem(StatFsFlags::empty());
+    let tmpfs = mock_filesystem(StatFsFlags::empty());
+    let root_mount = Mount::new_root(&root_fs);
+
+    // Boot mounts devfs at the underlying "mnt" dentry in the root mount.
+    let dev_dir = lookup_no_follow(&root_mount.root_path(), "mnt").unwrap();
+    let devfs_mount = mount_filesystem(&dev_dir, &devfs).unwrap();
+
+    // init resolves the mount target with mount crossing (lookup_no_follow ends
+    // in resolve_final_mount), landing on the devfs root, then overmounts it.
+    let crossed = lookup_no_follow(&root_mount.root_path(), "mnt").unwrap();
+    assert!(Arc::ptr_eq(crossed.mount(), &devfs_mount));
+    assert!(crossed.dentry_is_mount_root());
+    let tmpfs_mount = mount_filesystem(&crossed, &tmpfs).unwrap();
+
+    // The location must be the "mnt" dentry in the ROOT mount, not the devfs root.
+    let location = tmpfs_mount.location().unwrap();
+    assert!(Arc::ptr_eq(location.mount(), &root_mount));
+    let location_name = location.name();
+    assert_eq!(location_name.as_str(), "mnt");
+    // The new mount covers devfs as a sibling at the same mountpoint.
+    assert!(
+        tmpfs_mount
+            .covered_mount()
+            .is_some_and(|covered| Arc::ptr_eq(&covered, &devfs_mount))
+    );
+
+    // A path inside the overmount renders with the mountpoint prefix intact.
+    let tmpfs_root = tmpfs_mount.root_path();
+    let tmpfs_root_path = tmpfs_root.absolute_path().unwrap();
+    assert_eq!(tmpfs_root_path.as_str(), "/mnt");
+    let inner = lookup_no_follow(&tmpfs_root, "mnt").unwrap();
+    let inner_path = inner.absolute_path().unwrap();
+    assert_eq!(inner_path.as_str(), "/mnt/mnt");
+    assert_eq!(
+        inner.render_from(&root_mount.root_path()),
+        Ok(RenderedPath::Reachable(PathBuf::from("/mnt/mnt")))
+    );
+
+    // Unmount restores devfs and its rendering.
+    tmpfs_root.unmount().unwrap();
+    let devfs_root = devfs_mount.root_path();
+    let devfs_root_path = devfs_root.absolute_path().unwrap();
+    assert_eq!(devfs_root_path.as_str(), "/mnt");
+}
+
+#[def_test]
+fn test_mount_added_after_namespace_clone_propagates_to_clone() {
+    // Android init unshare(CLONE_NEWNS) clones the mount namespace, then mounts
+    // /data afterwards. Without shared propagation the post-clone mount stays
+    // invisible in the clone and post-fs-data mkdir hits the read-only root.
+    let root_fs = mock_filesystem(StatFsFlags::empty());
+    let child_fs = mock_filesystem(StatFsFlags::empty());
+    let ns_a = MntNamespace::build_initial_mount_tree(&root_fs).unwrap();
+    let root_a = ns_a.visible_root_path();
+    let clone = ns_a.clone_with_root_and_pwd(&root_a, &root_a).unwrap();
+    let root_b = clone.root;
+    // init makes the cloned namespace slave so post-clone mounts propagate.
+    clone.namespace.make_mount_slave(&root_b).unwrap();
+
+    // Mount the child in the source namespace *after* the clone exists.
+    let mnt_loc = lookup_no_follow(&root_a, "mnt").unwrap();
+    let child_mount = mount_filesystem(&mnt_loc, &child_fs).unwrap();
+
+    let loc_a = lookup_no_follow(&root_a, "mnt").unwrap();
+    assert!(Arc::ptr_eq(loc_a.mount(), &child_mount));
+    // The clone must see the same mount through propagation.
+    let loc_b = lookup_no_follow(&root_b, "mnt").unwrap();
+    assert!(Arc::ptr_eq(loc_b.mount(), &child_mount));
+}
+
+#[def_test]
+fn test_make_private_stops_propagation_to_clone() {
+    let root_fs = mock_filesystem(StatFsFlags::empty());
+    let child_fs = mock_filesystem(StatFsFlags::empty());
+    let ns_a = MntNamespace::build_initial_mount_tree(&root_fs).unwrap();
+    let root_a = ns_a.visible_root_path();
+    let clone = ns_a.clone_with_root_and_pwd(&root_a, &root_a).unwrap();
+    let root_b = clone.root;
+    clone.namespace.make_mount_slave(&root_b).unwrap();
+
+    // Making the source root private detaches it from the clone's peer group.
+    ns_a.make_mount_private(&root_a).unwrap();
+    let mnt_loc = lookup_no_follow(&root_a, "mnt").unwrap();
+    let child_mount = mount_filesystem(&mnt_loc, &child_fs).unwrap();
+
+    let loc_a = lookup_no_follow(&root_a, "mnt").unwrap();
+    assert!(Arc::ptr_eq(loc_a.mount(), &child_mount));
+    // The private source no longer propagates; the clone keeps its own view.
+    let loc_b = lookup_no_follow(&root_b, "mnt").unwrap();
+    assert!(!Arc::ptr_eq(loc_b.mount(), &child_mount));
+}
+
+#[def_test]
 fn test_mount_root_keeps_root_dentry_name_and_dotdot_crosses_mount() {
     let root_fs = mock_filesystem(StatFsFlags::empty());
     let child_fs = mock_filesystem(StatFsFlags::empty());
@@ -758,7 +861,9 @@ fn test_mounting_a_superblock_over_itself_preserves_child_mounts() {
 
     assert!(Arc::ptr_eq(&same, &mounted));
     assert!(Arc::ptr_eq(
-        lookup_no_follow(&mounted.root_path(), "mnt").unwrap().mount(),
+        lookup_no_follow(&mounted.root_path(), "mnt")
+            .unwrap()
+            .mount(),
         &child
     ));
 }
@@ -776,6 +881,9 @@ fn test_mount_namespace_clone_copies_tree_and_retargets_paths() {
     let pwd = lookup_no_follow(&root, "mnt").unwrap();
 
     let cloned = namespace.clone_with_root_and_pwd(&root, &pwd).unwrap();
+    // KVFS links namespace clones as propagation peers by default; make the
+    // source private to exercise the isolated (Linux-private) behaviour.
+    namespace.make_mount_private(&root).unwrap();
 
     assert!(!Arc::ptr_eq(
         namespace.root_mount(),
@@ -1379,27 +1487,67 @@ fn test_chown_setid_cleanup_matches_linux() {
 
     // chown_common() excludes directories from set-ID cleanup entirely.
     assert_eq!(
-        Path::chown_mode(directory(0o6666), 1000, 100, None, &owner, owner.user_ns_arc()).bits(),
+        Path::chown_mode(
+            directory(0o6666),
+            1000,
+            100,
+            None,
+            &owner,
+            owner.user_ns_arc()
+        )
+        .bits(),
         0o6666
     );
 
     // Set-UID is always cleared for non-directories. Without a GID argument,
     // set-GID depends only on the old GID, group-execute, and CAP_FSETID.
     assert_eq!(
-        Path::chown_mode(regular(0o6666), 1000, 100, None, &owner, owner.user_ns_arc()).bits(),
+        Path::chown_mode(
+            regular(0o6666),
+            1000,
+            100,
+            None,
+            &owner,
+            owner.user_ns_arc()
+        )
+        .bits(),
         0o2666
     );
     assert_eq!(
-        Path::chown_mode(regular(0o2666), 1000, 100, None, &owner, owner.user_ns_arc()).bits(),
+        Path::chown_mode(
+            regular(0o2666),
+            1000,
+            100,
+            None,
+            &owner,
+            owner.user_ns_arc()
+        )
+        .bits(),
         0o2666
     );
     // A pre-chown non-member group or group-execute clears set-GID.
     assert_eq!(
-        Path::chown_mode(regular(0o2666), 1000, 200, None, &owner, owner.user_ns_arc()).bits(),
+        Path::chown_mode(
+            regular(0o2666),
+            1000,
+            200,
+            None,
+            &owner,
+            owner.user_ns_arc()
+        )
+        .bits(),
         0o666
     );
     assert_eq!(
-        Path::chown_mode(regular(0o2670), 1000, 100, None, &owner, owner.user_ns_arc()).bits(),
+        Path::chown_mode(
+            regular(0o2670),
+            1000,
+            100,
+            None,
+            &owner,
+            owner.user_ns_arc()
+        )
+        .bits(),
         0o670
     );
 
@@ -1411,7 +1559,15 @@ fn test_chown_setid_cleanup_matches_linux() {
         .set_capabilities(kcred::CapSets::new(set, set, kcred::CapSet::EMPTY))
         .unwrap();
     assert_eq!(
-        Path::chown_mode(regular(0o6666), 1000, 100, None, &fsetid, fsetid.user_ns_arc()).bits(),
+        Path::chown_mode(
+            regular(0o6666),
+            1000,
+            100,
+            None,
+            &fsetid,
+            fsetid.user_ns_arc()
+        )
+        .bits(),
         0o2666
     );
 }
@@ -1554,8 +1710,12 @@ fn test_timestamp_authorization_distinguishes_current_and_explicit_values() {
     let other = Cred::new(2000, 200);
 
     let before = root.inode().current_time();
-    root.set_times(Some(SetattrTime::Current), Some(SetattrTime::Current), &other)
-        .unwrap();
+    root.set_times(
+        Some(SetattrTime::Current),
+        Some(SetattrTime::Current),
+        &other,
+    )
+    .unwrap();
     let after = root.inode().current_time();
     let metadata = root.metadata();
     // A touch resolves every field from the single clock sample taken inside
@@ -1702,8 +1862,12 @@ fn test_setattr_current_then_auto_publish_keeps_times_monotonic() {
     seed_times(&root, SystemTime::from_unix_seconds(1));
 
     let before = root.inode().current_time();
-    root.set_times(Some(SetattrTime::Current), Some(SetattrTime::Current), &cred)
-        .expect("set_times accepts current values");
+    root.set_times(
+        Some(SetattrTime::Current),
+        Some(SetattrTime::Current),
+        &cred,
+    )
+    .expect("set_times accepts current values");
     let after_setattr = root.inode().times();
     assert!(after_setattr.modified_at >= before);
     assert_eq!(
@@ -1797,7 +1961,9 @@ fn test_recursive_bind_clones_submounts_reachably() {
     // exercises the happy path: a submount under the bind source is cloned and
     // stays reachable under the new bind root.
     let target = lookup_child_in_mount(&sub_root, "mnt").unwrap();
-    let bind = namespace.attach_bind_recursive(&host_root, &target).unwrap();
+    let bind = namespace
+        .attach_bind_recursive(&host_root, &target)
+        .unwrap();
     let bind_root = bind.root_path();
 
     // The cloned submount must be reachable under the new bind root.
@@ -1928,7 +2094,6 @@ fn test_clone_mount_tree_reproduces_a_stacked_mountpoint() {
     );
 }
 
-
 #[def_test]
 fn content_writes_strip_set_id_bits_unless_fsetid_is_held() {
     let privileged_bits = NodePermission::SET_UID
@@ -1946,9 +2111,13 @@ fn content_writes_strip_set_id_bits_unless_fsetid_is_held() {
     // writer inside the file's group keeps it (`should_remove_suid()` plus
     // `setattr_should_drop_sgid()`).
     let lock_mark = NodePermission::SET_GID | NodePermission::OWNER_READ;
-    assert!(Path::strip_write_privileges(lock_mark, 1000, &caller).contains(NodePermission::SET_GID));
+    assert!(
+        Path::strip_write_privileges(lock_mark, 1000, &caller).contains(NodePermission::SET_GID)
+    );
     // A writer outside the file's group drops set-GID even without group-exec.
-    assert!(!Path::strip_write_privileges(lock_mark, 2000, &caller).contains(NodePermission::SET_GID));
+    assert!(
+        !Path::strip_write_privileges(lock_mark, 2000, &caller).contains(NodePermission::SET_GID)
+    );
 
     // Effective CAP_FSETID preserves both privileged bits.
     let privileged = kcred::Cred::root();
@@ -2094,13 +2263,9 @@ fn chown_validates_unmapped_ids_before_the_immutable_check() {
     let root = Dentry::new_file_from_inode(inode, None, String::new());
     let path = Mount::new_root(&mock_superblock(root, StatFsFlags::empty())).root_path();
 
-    let child = kcred::UserNamespace::new_child(
-        &kcred::initial_user_namespace(),
-        1000,
-        1000,
-        false,
-    )
-    .unwrap();
+    let child =
+        kcred::UserNamespace::new_child(&kcred::initial_user_namespace(), 1000, 1000, false)
+            .unwrap();
     let cred = kcred::Cred::new(0, 0).with_user_namespace(child);
     assert_eq!(
         path.chown(Some(0), None, &cred),

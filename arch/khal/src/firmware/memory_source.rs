@@ -98,3 +98,26 @@ fn append_boot_runtime_reserved(boot_info: &BootInfo, reserved_regions: &mut Res
         );
     }
 }
+
+/// Reserves the boot ramdisk (initrd/initramfs) pages so the page allocator
+/// never hands them out before the kernel unpacks the archive. The ramdisk
+/// address in `BootInfo` is the direct-map virtual address; the physical
+/// address is recovered by subtracting the phys-virt offset.
+#[cfg(target_arch = "x86_64")]
+fn append_ramdisk_reserved(boot_info: &BootInfo, reserved_regions: &mut ReservedRegions) {
+    if boot_info.has_ramdisk() {
+        let paddr = boot_info
+            .ramdisk_addr
+            .saturating_sub(boot_info.phys_virt_offset);
+        push_reserved_non_overlapping(
+            reserved_regions,
+            ReservedRegion::new(
+                paddr,
+                boot_info.ramdisk_size,
+                ReservedKind::Initrd,
+                ReservedSource::BootProtocol,
+                "boot ramdisk",
+            ),
+        );
+    }
+}

@@ -169,6 +169,15 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
         }),
     );
     root.add(
+        "bootconfig",
+        SimpleFile::new_regular(fs.clone(), || {
+            Ok(match khal::firmware::bootconfig() {
+                Some(bc) if !bc.is_empty() => format!("{bc}\n"),
+                _ => String::from("\n"),
+            })
+        }),
+    );
+    root.add(
         "instret",
         SimpleFile::new_regular(fs.clone(), || {
             #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
@@ -251,6 +260,85 @@ pub(crate) fn add_root_entries(root: &mut DirMapping, fs: Arc<SimpleFs>) {
         }),
     );
 }
+
+/// Linux-faithful defaults for the `/proc/sys/kernel` knobs Android init writes.
+/// Each becomes a stored-sysctl node; unlisted names resolve through the dynamic
+/// fallback (see `crate::sysctl_nodes`). Values are the Linux defaults, not the
+/// values init eventually writes.
+const KERNEL_SYSCTL_DEFAULTS: &[(&str, &str)] = &[
+    ("kptr_restrict", "0"),
+    ("perf_event_paranoid", "2"),
+    ("dmesg_restrict", "0"),
+    ("sysrq", "1"),
+    ("randomize_va_space", "2"),
+    ("panic_on_oops", "0"),
+    ("panic", "0"),
+    ("hung_task_timeout_secs", "120"),
+    ("sched_child_runs_first", "0"),
+    ("core_uses_pid", "1"),
+    ("core_pattern", "core"),
+    ("ngroups_max", "65536"),
+    ("sched_rt_runtime_us", "950000"),
+    ("sched_rt_period_us", "1000000"),
+    ("timer_migration", "1"),
+    ("watchdog", "1"),
+    ("watchdog_thresh", "10"),
+    ("softlockup_panic", "0"),
+    ("nmi_watchdog", "0"),
+    ("hung_task_panic", "0"),
+    ("hung_task_check_count", "1024"),
+    ("hung_task_warnings", "10"),
+    ("oops_all_cpu_backtrace", "0"),
+    ("panic_on_warn", "0"),
+    ("panic_print", "0"),
+    ("keys-user-quota-maxbytes", "20000"),
+    ("keys-user-quota-maxkeys", "200"),
+];
+
+/// Linux-faithful defaults for `/proc/sys/vm` (Android init writes several).
+const VM_SYSCTL_DEFAULTS: &[(&str, &str)] = &[
+    ("mmap_min_addr", "4096"),
+    ("overcommit_memory", "0"),
+    ("overcommit_ratio", "50"),
+    ("dirty_ratio", "20"),
+    ("dirty_background_ratio", "10"),
+    ("dirty_expire_centisecs", "3000"),
+    ("dirty_writeback_centisecs", "500"),
+    ("swappiness", "60"),
+    ("vfs_cache_pressure", "100"),
+    ("panic_on_oom", "0"),
+    ("oom_kill_allocating_task", "0"),
+    ("block_dump", "0"),
+    ("laptop_mode", "0"),
+    ("max_map_count", "65530"),
+    ("nr_hugepages", "0"),
+    ("hugetlb_shm_group", "0"),
+    ("legacy_va_layout", "0"),
+    ("stat_interval", "1"),
+    ("compact_unevictable_allowed", "1"),
+    ("extfrag_threshold", "500"),
+    ("watermark_scale_factor", "10"),
+    ("percpu_pagelist_fraction", "0"),
+    ("zone_reclaim_mode", "0"),
+    ("min_unmapped_ratio", "1"),
+    ("min_slab_ratio", "5"),
+    ("mmap_rnd_bits", "28"),
+    ("mmap_rnd_compat_bits", "8"),
+];
+
+/// Linux-faithful defaults for `/proc/sys/fs` hardening knobs init enables.
+const FS_SYSCTL_DEFAULTS: &[(&str, &str)] = &[
+    ("protected_hardlinks", "1"),
+    ("protected_symlinks", "1"),
+    ("protected_fifos", "0"),
+    ("protected_regular", "0"),
+    ("suid_dumpable", "0"),
+    ("lease-break-time", "45"),
+    ("dir-notify-enable", "1"),
+    ("aio-max-nr", "65536"),
+    ("nr_open", "1048576"),
+    ("binfmt_misc", "1"),
+];
 
 #[expect(
     clippy::too_many_lines,
@@ -412,8 +500,16 @@ pub(crate) fn add_sys_entries(sys: &mut DirMapping, fs: Arc<SimpleFs>) {
                 }),
             ),
         );
-        SimpleDir::new_maker(fs.clone(), Arc::new(kernel))
+        crate::sysctl_nodes::sysctl_dir(fs.clone(), "kernel", kernel, KERNEL_SYSCTL_DEFAULTS)
     });
+
+    // Android init writes vm/mmap_min_addr, vm/overcommit_memory and several
+    // dirty-writeback knobs; publish them with Linux defaults and tolerate any
+    // other vm/* write through the dynamic fallback.
+    sys.add(
+        "vm",
+        crate::sysctl_nodes::sysctl_dir(fs.clone(), "vm", DirMapping::new(), VM_SYSCTL_DEFAULTS),
+    );
 
     // Linux publishes the inotify resource limits here. The numbers are
     // the live limits the kernel enforces (kfd_objects owns the ledger),
@@ -474,7 +570,7 @@ pub(crate) fn add_sys_entries(sys: &mut DirMapping, fs: Arc<SimpleFs>) {
             }),
         );
         fs_dir.add_dir("quota", SimpleDir::new_maker(fs.clone(), Arc::new(quota)));
-        SimpleDir::new_maker(fs, Arc::new(fs_dir))
+        crate::sysctl_nodes::sysctl_dir(fs, "fs", fs_dir, FS_SYSCTL_DEFAULTS)
     });
 }
 

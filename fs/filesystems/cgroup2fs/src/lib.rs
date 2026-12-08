@@ -23,8 +23,11 @@ mod dir;
 mod memory;
 mod mount;
 mod pids;
+#[cfg(feature = "psi")]
+mod pressure;
 mod process;
 mod state;
+mod v1;
 
 use kvfs::{Permission, SimpleFs, VfsError, VfsFile, VfsInode, VfsResult};
 pub use mount::{FILE_SYSTEM_TYPE, new_cgroup2fs, new_initial_cgroup2fs};

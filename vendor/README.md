@@ -11,6 +11,18 @@ archive. Update it in the same change whenever a vendored package is imported
 or upgraded. xreview may skip files verified identical to the recorded upstream
 archive; local patches are reviewed for defects only.
 
+## aosp-rs (Android ABI adaptation staging)
+
+`vendor/aosp-rs/` is a staging area for X-Kernel's AOSP kernel-ABI adaptation,
+referencing [zeroemu](https://github.com/zeroemu/zeroemu) (Apache-2.0). It is
+**not** a byte-for-byte upstream import: the `.rs` files are first-party
+scaffolds and `GAPS.md` is the gap analysis. No `sources.toml` entry exists yet
+because no upstream archive has been imported. When zeroemu code is actually
+adapted or imported, record its provenance in `sources.toml`, retain zeroemu's
+NOTICE/attribution, and move production code into proper subsystem crates
+(`aosp/kbinder`, `security/kselinux`, `process/kproperties`, `mm/kpsi`) rather
+than growing a catch-all under `vendor/`. See `vendor/aosp-rs/README.md`.
+
 ## arm-gic-driver (Locally Maintained Dependency)
 
 - Published version: 0.17.13

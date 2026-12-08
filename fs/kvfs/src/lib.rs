@@ -14,6 +14,7 @@ extern crate alloc;
 
 mod address_space;
 mod command;
+pub mod diag;
 mod direct_io;
 mod fiemap;
 mod file;
@@ -37,7 +38,9 @@ mod permission;
 pub mod pipe;
 mod poll;
 mod quota;
+pub mod security;
 mod seq_file;
+pub mod shrinker;
 mod simple_dir;
 mod simple_file;
 mod simple_fs;
@@ -121,7 +124,10 @@ pub use types::{
     DeviceId, FallocateFlags, InodeTimes, Metadata, MetadataUpdate, NodePermission, NodeType,
     RemovedEntry, RenameOutcome, SetattrTime, Umode,
 };
-pub use xattr::{XATTR_NAME_MAX, XattrName, XattrNameRef, XattrNameSink, XattrSetFlags};
+pub use xattr::{
+    SECURITY_SELINUX_XATTR, XATTR_NAME_MAX, XattrName, XattrNameRef, XattrNameSink, XattrSetFlags,
+    security_selinux_xattr,
+};
 
 pub type VfsError = kerrno::KError;
 pub type VfsResult<T> = Result<T, VfsError>;

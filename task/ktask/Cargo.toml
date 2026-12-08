@@ -12,7 +12,7 @@ description = "x-kernel base task management module"
 [features]
 default = []
 
-snapshot = ["dep:backtrace"]
+snapshot = []
 ipi = ["dep:kipi"]
 watchdog = ["snapshot"]
 preempt = ["kspin/preempt", "ktimer_core/preempt"]
@@ -42,7 +42,7 @@ ktask-types.workspace = true
 kirq.workspace = true
 kcpu_id_map.workspace = true
 kcpu_slot.workspace = true
-backtrace = { workspace = true, optional = true }
+backtrace = { workspace = true }
 kipi = { workspace = true, optional = true }
 kpoll = { workspace = true }
 ksched = { workspace = true }

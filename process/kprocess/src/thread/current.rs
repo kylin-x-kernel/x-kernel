@@ -78,6 +78,16 @@ pub fn current_user_pid() -> Pid {
     with_current_user_thread(|thread| thread.process().visible_pid())
 }
 
+/// Returns the current user thread's `(tid, pid)`, or `None` when the current
+/// task is a kernel task (no user thread runtime). Subsystems that sample
+/// credentials during kernel-side initialization (for example devfs socket
+/// creation) use this to fall back instead of panicking.
+pub fn try_current_user_ids() -> Option<(Tid, Pid)> {
+    let task = current();
+    let thread = task.try_as_thread()?;
+    Some((thread.tid(), thread.process().visible_pid()))
+}
+
 /// Returns the current process's visible parent PID, or `0` when it has none.
 pub fn current_user_ppid() -> Pid {
     with_current_user_thread(|thread| thread.process().visible_parent_pid().unwrap_or(0))

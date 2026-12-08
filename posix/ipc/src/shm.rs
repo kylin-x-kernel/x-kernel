@@ -544,7 +544,7 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> KResult<isize> {
         );
 
         let invalidate = mapping.invalidate_handle();
-        let (vma, runtime) = mmap_shared_file(FileMmapRequest {
+        let outcome = mmap_shared_file(FileMmapRequest {
             start: start_addr,
             length,
             offset: 0,
@@ -556,7 +556,9 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> KResult<isize> {
             observer: mapping.observer(),
             invalidate,
         })?;
-        mapping.aspace_mut().map_runtime_vma(vma, false, runtime)?;
+        mapping
+            .aspace_mut()
+            .map_runtime_vma(outcome.vma, false, outcome.runtime)?;
         Ok((start_addr, va_range))
     })?;
 

@@ -12,6 +12,7 @@ const PSCI_0_2_FN_BASE: u32 = 0x84000000;
 const PSCI_0_2_64BIT: u32 = 0x40000000;
 const PSCI_0_2_FN_CPU_OFF: u32 = PSCI_0_2_FN_BASE + 2;
 const PSCI_0_2_FN_SYSTEM_OFF: u32 = PSCI_0_2_FN_BASE + 8;
+const PSCI_0_2_FN_SYSTEM_RESET: u32 = PSCI_0_2_FN_BASE + 9;
 const PSCI_0_2_FN64_CPU_ON: u32 = PSCI_0_2_FN_BASE + PSCI_0_2_64BIT + 3;
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +83,14 @@ pub fn system_power_off() -> ! {
     // Any return, including an error, takes the warning and local halt path below.
     let _ = psci_call(PSCI_0_2_FN_SYSTEM_OFF, 0, 0, 0);
     warn!("PSCI SYSTEM_OFF returned; halting the current CPU");
+    karch::stop_cpu()
+}
+/// Restarts the whole system via PSCI `SYSTEM_RESET`.
+pub fn system_reset() -> ! {
+    info!("Restarting system...");
+    // Any return, including an error, takes the warning and local halt path below.
+    let _ = psci_call(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0);
+    warn!("PSCI SYSTEM_RESET returned; halting the current CPU");
     karch::stop_cpu()
 }
 /// Power on a target CPU identified by its raw MPIDR affinity value.

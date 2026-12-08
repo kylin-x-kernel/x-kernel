@@ -4,14 +4,12 @@
 
 use alloc::vec;
 
-use kcred::{CAP_SYS_ADMIN, CapSet, CapSets, Cred};
+use kcred::{CAP_SYS_ADMIN, CapSet, CapSets, Cred, UserNamespace, initial_user_namespace};
 use unittest::def_test;
 use unittest_support::TestUserBuffer;
 
 use super::*;
-
 use crate::{has_ipc_control_permission, has_ipc_permission, has_ipc_permission_in};
-use kcred::{UserNamespace, initial_user_namespace};
 
 fn perm(uid: u32, gid: u32, cuid: u32, cgid: u32, mode: u32) -> IpcPerm {
     IpcPerm {
@@ -343,4 +341,78 @@ fn ipc_control_uses_owner_creator_or_cap_sys_admin() {
         ))
         .unwrap();
     assert!(!has_ipc_control_permission(&queue, &ipc_owner));
+}
+
+/// A blocking `msgrcv` must sleep until a sender enqueues a matching message and
+/// wakes the receiver wait queue, rather than returning ENOMSG immediately.
+#[def_test(user, serial)]
+fn msgrcv_blocks_until_sender_wakes_receiver() {
+    let msqid = sys_msgget(0x4242, IPC_CREAT | 0o600).expect("create queue") as i32;
+
+    // Sender runs in a kernel task: enqueue directly and notify the receiver
+    // wait queue, mirroring `sys_msgsnd`'s wake without needing a user buffer.
+    let sender = ktask::spawn(move || {
+        ktask::sleep(ktime_types::TimeSpan::from_millis(50));
+        let queue = MSG_MANAGER
+            .lock()
+            .get_queue_by_msqid(msqid)
+            .expect("queue exists");
+        let recv_wq = {
+            let mut guard = queue.lock();
+            guard.enqueue_message(1, b"woke".to_vec()).expect("enqueue");
+            guard.recv_wq.clone()
+        };
+        recv_wq.notify_all(false);
+    });
+
+    let buf = TestUserBuffer::new(64).expect("receive buffer");
+    let msgp = UserPtr::<msgbuf>::from(buf.as_user_ptr::<u8>() as usize);
+    let copied = sys_msgrcv(msqid, msgp, 16, 1, 0).expect("blocking receive must succeed");
+    sender.join();
+
+    assert_eq!(copied, 4);
+    assert_eq!(buf.read_u64().expect("mtype"), 1);
+    let payload = buf.read_bytes(12).expect("payload");
+    assert_eq!(&payload[8..12], b"woke");
+    sys_msgctl(msqid, IPC_RMID, UserPtr::<u8>::from(0)).expect("remove queue");
+}
+
+/// A blocking `msgrcv` must return EIDRM when the queue is removed while it
+/// sleeps, not hang forever or return ENOMSG.
+#[def_test(user, serial)]
+fn msgrcv_blocking_returns_eidrm_on_queue_removal() {
+    let msqid = sys_msgget(0x4243, IPC_CREAT | 0o600).expect("create queue") as i32;
+
+    let remover = ktask::spawn(move || {
+        ktask::sleep(ktime_types::TimeSpan::from_millis(50));
+        let queue = MSG_MANAGER
+            .lock()
+            .get_queue_by_msqid(msqid)
+            .expect("queue exists");
+        let (recv_wq, send_wq) = {
+            let mut guard = queue.lock();
+            guard.mark_removed = true;
+            (guard.recv_wq.clone(), guard.send_wq.clone())
+        };
+        recv_wq.notify_all(false);
+        send_wq.notify_all(false);
+    });
+
+    let buf = TestUserBuffer::new(64).expect("receive buffer");
+    let msgp = UserPtr::<msgbuf>::from(buf.as_user_ptr::<u8>() as usize);
+    let err = sys_msgrcv(msqid, msgp, 16, 1, 0).expect_err("removed queue must abort receive");
+    remover.join();
+    assert_eq!(err, KError::from(LinuxError::EIDRM));
+}
+
+/// IPC_NOWAIT must still return ENOMSG immediately on an empty queue (no block).
+#[def_test(user)]
+fn msgrcv_nowait_returns_enomsg_on_empty_queue() {
+    let msqid = sys_msgget(0x4244, IPC_CREAT | 0o600).expect("create queue") as i32;
+    let buf = TestUserBuffer::new(64).expect("receive buffer");
+    let msgp = UserPtr::<msgbuf>::from(buf.as_user_ptr::<u8>() as usize);
+    let err = sys_msgrcv(msqid, msgp, 16, 1, MsgRcvFlags::IPC_NOWAIT.bits())
+        .expect_err("empty nonblocking receive must fail");
+    assert_eq!(err, KError::from(LinuxError::ENOMSG));
+    sys_msgctl(msqid, IPC_RMID, UserPtr::<u8>::from(0)).expect("remove queue");
 }

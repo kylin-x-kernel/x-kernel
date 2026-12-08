@@ -98,6 +98,32 @@ impl AddressSpace {
         f(pin)
     }
 
+    /// Non-blocking [`Self::with_pinned_file_page`] for demand-fault callers
+    /// holding the address-space (MmSpace) mutex.
+    ///
+    /// Returns [`VfsError::WouldBlock`] when the folio is busy or needs read-in
+    /// (submitted asynchronously) so the fault returns `VM_FAULT_RETRY`,
+    /// releases the mutex, and waits through [`Self::wait_for_read_in`] outside
+    /// it. Breaking the folio-lock ↔ address-space-mutex ABBA on the private
+    /// read-only file pin path mirrors the shared fault path.
+    pub fn with_pinned_file_page_nonblocking<R>(
+        &self,
+        index: PageIndex,
+        f: impl FnOnce(PinnedFolio) -> VfsResult<R>,
+    ) -> VfsResult<R> {
+        let _invalidate_guard = self.invalidate_lock.read();
+        let offset = index
+            .checked_mul(PAGE_SIZE_4K as u64)
+            .ok_or(VfsError::BadAddress)?;
+        if offset >= self.visible_len()? {
+            return Err(VfsError::BadAddress);
+        }
+        let pin = self
+            .i_pages
+            .pin_folio_or_create_nonblocking(index, |folio| self.ops.read_folio(self, folio))?;
+        f(pin)
+    }
+
     /// Runs `f` with the initialized resident folio at `index`, if present.
     /// Missing or non-uptodate folios are reported as `None`.
     pub fn with_folio<R>(
@@ -146,6 +172,46 @@ impl AddressSpace {
             .with_folio_or_create(index, |folio| self.ops.read_folio(self, folio), f)
     }
 
+    /// Non-blocking [`Self::with_folio_or_create`] for demand-fault callers
+    /// holding the address-space (MmSpace) mutex.
+    ///
+    /// Returns [`VfsError::WouldBlock`] when the folio is busy or needs read-in
+    /// (submitted asynchronously) so the fault can return `VM_FAULT_RETRY`,
+    /// release the mutex, and wait through [`Self::wait_for_read_in`] outside
+    /// it. This breaks the folio-lock ↔ address-space-mutex ABBA.
+    pub fn with_folio_or_create_nonblocking<R>(
+        &self,
+        index: PageIndex,
+        f: impl FnOnce(&mut FolioGuard<'_>) -> KResult<R>,
+    ) -> KResult<R> {
+        self.i_pages.with_folio_or_create_nonblocking(
+            index,
+            |folio| self.ops.read_folio(self, folio),
+            f,
+        )
+    }
+
+    /// Waits for the folio at `index` to be read in and uptodate, materializing
+    /// it when absent, without exposing the folio to the caller.
+    ///
+    /// This is the fault-retry admission wait for a file-backed read fault: the
+    /// fault path returns `WouldBlock` (Linux `VM_FAULT_RETRY`) when the folio
+    /// is busy so the address-space mutex is released, then the retry loop calls
+    /// this helper to complete the blocking read-in **outside** that mutex.
+    /// Breaking the folio-lock ↔ address-space-mutex ABBA requires the folio
+    /// layer to signal `WouldBlock` rather than block under the mutex; this
+    /// helper performs the waited read-in once the mutex has been dropped.
+    ///
+    /// Requires sleepable task context with IRQs/preemption enabled and no MM,
+    /// inode-data or non-sleepable lock. Waiting is killable.
+    ///
+    /// # Errors
+    ///
+    /// Propagates index-range, filesystem read-in, or killable-wait errors.
+    pub fn wait_for_read_in(&self, index: PageIndex) -> KResult<()> {
+        self.with_folio_or_create(index, |_folio| Ok(()))
+    }
+
     /// Prepares and dirties a cached folio for a shared write fault.
     ///
     /// The address-space invalidate lock excludes truncate and cache
@@ -162,12 +228,37 @@ impl AddressSpace {
         prepare: impl FnOnce(u64, usize) -> VfsResult<()>,
         f: impl FnOnce(&mut FolioGuard<'_>) -> VfsResult<R>,
     ) -> VfsResult<R> {
+        self.page_mkwrite_impl(index, prepare, f, false)
+    }
+
+    /// Non-blocking [`Self::page_mkwrite`] for shared write demand faults that
+    /// hold the address-space (MmSpace) mutex.
+    ///
+    /// Returns [`VfsError::WouldBlock`] when the folio is busy or needs read-in
+    /// so the fault returns `VM_FAULT_RETRY`, releases the mutex, and waits
+    /// through [`Self::wait_for_read_in`] outside it (folio-lock ↔ mutex ABBA).
+    pub(crate) fn page_mkwrite_nonblocking<R>(
+        &self,
+        index: PageIndex,
+        prepare: impl FnOnce(u64, usize) -> VfsResult<()>,
+        f: impl FnOnce(&mut FolioGuard<'_>) -> VfsResult<R>,
+    ) -> VfsResult<R> {
+        self.page_mkwrite_impl(index, prepare, f, true)
+    }
+
+    fn page_mkwrite_impl<R>(
+        &self,
+        index: PageIndex,
+        prepare: impl FnOnce(u64, usize) -> VfsResult<()>,
+        f: impl FnOnce(&mut FolioGuard<'_>) -> VfsResult<R>,
+        nonblocking: bool,
+    ) -> VfsResult<R> {
         let inode = self.inode().ok_or(VfsError::InvalidInput)?;
         let pos = index
             .checked_mul(PAGE_SIZE_4K as u64)
             .ok_or(VfsError::InvalidInput)?;
         let _invalidate_guard = self.invalidate_lock.read();
-        self.with_folio_or_create(index, |folio| {
+        let populate = |folio: &mut FolioGuard<'_>| -> VfsResult<R> {
             let file_len = inode.size();
             if pos >= file_len {
                 return Err(VfsError::BadAddress);
@@ -177,7 +268,12 @@ impl AddressSpace {
             prepare(pos, len)?;
             self.dirty_folio(folio)?;
             f(folio)
-        })
+        };
+        if nonblocking {
+            self.with_folio_or_create_nonblocking(index, populate)
+        } else {
+            self.with_folio_or_create(index, populate)
+        }
     }
 
     fn dirty_folio(&self, folio: &mut FolioGuard<'_>) -> VfsResult<bool> {

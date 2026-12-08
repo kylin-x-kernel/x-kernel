@@ -12,7 +12,17 @@ documentation.workspace = true
 [dependencies]
 block.workspace = true
 kalloc-types.workspace = true
+kcred.workspace = true
+kdevice.workspace = true
+kdevice_uevent.workspace = true
 kerrno.workspace = true
+ksync.workspace = true
+ktask.workspace = true
+kvfs.workspace = true
+log.workspace = true
+posix-types.workspace = true
+sha2.workspace = true
+unittest.workspace = true
 
 [lints]
 workspace = true

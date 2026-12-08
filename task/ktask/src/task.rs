@@ -434,6 +434,8 @@ pub struct TaskInner {
 
     entry: Cell<Option<TaskEntry>>,
     state: AtomicU8,
+    /// Pressure-stall bookkeeping consumed by [`crate::psi`].
+    pub(crate) stall: crate::psi::TaskStall,
     // Shared by task-context request publication and the IRQ-off switch tail.
     pub(crate) freeze_request: kspin::SpinNoIrq<Option<Arc<crate::freezer::Request>>>,
     // Only explicit freezer-aware parking opts into request-driven task wakeup.
@@ -503,6 +505,9 @@ pub struct TaskInner {
 
     kstack: Option<TaskStack>,
     ctx: TaskContextCell,
+
+    /// Current-syscall entry record sampled by procfs `/proc/<tid>/syscall`.
+    syscall_site: crate::syscall_site::SyscallSite,
 
     /// Per-task watchdog recording (lock-free/NMI-safe).
     #[cfg(feature = "snapshot")]
@@ -1197,15 +1202,20 @@ impl TaskInner {
         for cpu_id in 0..crate::api::active_cpu_num() {
             cpumask.set(cpu_id, true);
         }
+        // One clock read serves both the creation timestamp and the initial
+        // runnable-wait interval: a task is runnable from construction until
+        // its first dispatch.
+        let created_ns = khal::time::monotonic_time_nanos();
 
         Self {
             identity,
             schedule_observer: None,
             name: SpinNoIrq::new(name),
             is_init: false,
-            start_time_ns: khal::time::monotonic_time_nanos(),
+            start_time_ns: created_ns,
             entry: Cell::new(None),
             state: AtomicU8::new(TaskState::Ready as u8),
+            stall: crate::psi::TaskStall::new(created_ns),
             freeze_request: kspin::SpinNoIrq::new(None),
             is_freezer_wait: AtomicBool::new(false),
             is_exit_complete: AtomicBool::new(false),
@@ -1239,6 +1249,7 @@ impl TaskInner {
             wait_for_exit: Completion::new(),
             kstack: None,
             ctx: TaskContextCell::new(),
+            syscall_site: crate::syscall_site::SyscallSite::new(),
             #[cfg(feature = "snapshot")]
             record_lock: PerTaskRecording::new(),
             #[cfg(feature = "snapshot")]
@@ -1326,6 +1337,26 @@ impl TaskInner {
         self.state.load(Ordering::Acquire).into()
     }
 
+    /// Records a syscall entry site for `/proc/<tid>/syscall`.
+    ///
+    /// Call only from the owning task's syscall path; pair with
+    /// [`Self::clear_syscall_site`] on return. See [`crate::syscall_site`]
+    /// for the publication and best-effort sampling contract.
+    pub fn record_syscall_site(&self, sysno: u32, args: [u64; 6], sp: u64, pc: u64) {
+        self.syscall_site.record(sysno, args, sp, pc);
+    }
+
+    /// Clears the current-syscall record. Call only from the owning task.
+    pub fn clear_syscall_site(&self) {
+        self.syscall_site.clear();
+    }
+
+    /// Samples the current syscall entry site; `None` when the task is not
+    /// inside a syscall.
+    pub fn syscall_site(&self) -> Option<crate::syscall_site::SyscallSiteSnapshot> {
+        self.syscall_site.snapshot()
+    }
+
     /// Returns the monotonic timestamp (nanoseconds since boot) at which the
     /// task was created.
     #[inline]
@@ -1335,7 +1366,8 @@ impl TaskInner {
 
     #[inline]
     pub(crate) fn set_state(&self, state: TaskState) {
-        self.state.store(state as u8, Ordering::Release)
+        self.state.store(state as u8, Ordering::Release);
+        crate::psi::note_task_state(self, state);
     }
 
     /// Transition the task state from `current_state` to `new_state`,
@@ -1343,14 +1375,19 @@ impl TaskInner {
     /// otherwise returns `false`.
     #[inline]
     pub(crate) fn transition_state(&self, current_state: TaskState, new_state: TaskState) -> bool {
-        self.state
+        let transitioned = self
+            .state
             .compare_exchange(
                 current_state as u8,
                 new_state as u8,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_ok();
+        if transitioned {
+            crate::psi::note_task_state(self, new_state);
+        }
+        transitioned
     }
 
     #[inline]

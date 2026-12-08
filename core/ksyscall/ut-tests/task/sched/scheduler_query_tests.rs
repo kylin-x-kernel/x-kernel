@@ -8,14 +8,14 @@ use kerrno::KError;
 use kprocess::AsThread;
 use kspin::SpinNoPreempt;
 use ktask::{RtPrio, SchedAttr, SchedPolicy, TaskInner, current, init_task_sched_attr};
-use linux_raw_sys::general::{SCHED_FIFO, SCHED_NORMAL};
+use linux_raw_sys::general::{PRIO_PROCESS, SCHED_FIFO, SCHED_NORMAL};
 use posix_types::{UserConstPtr, UserPtr};
 use unittest::{TestResult, assert, assert_eq, def_test};
 use unittest_support::TestUserValue;
 
 use super::{
-    SchedParam, scheduler_target, sys_sched_getparam, sys_sched_getscheduler, sys_sched_setparam,
-    sys_sched_setscheduler,
+    SchedParam, scheduler_target, sys_getpriority, sys_sched_getparam, sys_sched_getscheduler,
+    sys_sched_setparam, sys_sched_setscheduler, sys_setpriority,
 };
 
 fn run_worker(check_fn: fn() -> TestResult) -> TestResult {
@@ -71,6 +71,32 @@ fn check_worker_queries() -> TestResult {
         );
         assert_eq!(output.read().sched_priority, 7);
     }
+    TestResult::Ok
+}
+
+fn check_worker_priority_targets() -> TestResult {
+    let caller = current();
+    let thread = caller.as_thread();
+    let pid = thread.pid();
+    let tid = thread.tid();
+    assert!(tid != pid, "fixture must be a non-leader");
+    let leader = scheduler_target(pid as i32).expect("published process leader");
+    let leader_raw = sys_getpriority(PRIO_PROCESS, pid).expect("leader getpriority");
+    // Linux PRIO_PROCESS resolves any live task by TID (find_task_by_vpid), so
+    // Android Process.setThreadPriority(worker_tid) must not return ESRCH.
+    assert_eq!(sys_setpriority(PRIO_PROCESS, tid, 5), Ok(0));
+    assert_eq!(sys_getpriority(PRIO_PROCESS, tid), Ok(15));
+    assert_eq!(thread.nice().getpriority_raw(), 15);
+    // Only the named thread changes; the process leader keeps its priority.
+    assert_eq!(sys_getpriority(PRIO_PROCESS, pid), Ok(leader_raw));
+    assert_eq!(leader.as_thread().nice().getpriority_raw(), leader_raw);
+    // who == 0 selects the calling task (this worker).
+    assert_eq!(sys_getpriority(PRIO_PROCESS, 0), Ok(15));
+    // An absent TID is ESRCH, not a silent success.
+    assert_eq!(
+        sys_setpriority(PRIO_PROCESS, i32::MAX as u32, 5),
+        Err(KError::NoSuchProcess)
+    );
     TestResult::Ok
 }
 
@@ -235,6 +261,11 @@ fn scheduler_getaffinity_truncates_len_to_u32_at_dispatch() {
 #[def_test(user, serial)]
 fn scheduler_worker_queries_resolve_zero_and_current_tid() -> TestResult {
     run_worker(check_worker_queries)
+}
+
+#[def_test(user, serial)]
+fn scheduler_setpriority_addresses_worker_tid() -> TestResult {
+    run_worker(check_worker_priority_targets)
 }
 
 #[def_test(user, serial)]

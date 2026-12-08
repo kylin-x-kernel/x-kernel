@@ -104,6 +104,16 @@ ExecRequest -> prepare -> BinPrm (owned args/env/cred + pinned VfsFile/Path)
 
 ## Execution context
 
+The initial stack VMA spans `[USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_TOP)`.
+`map_initial_stack_and_heap` also maps a single `MAP_NORESERVE` guard page at
+`USER_STACK_TOP` (adjacent, non-merging because the stack VMA is reserve-accounted).
+Android bionic derives the main-thread stack top from the stack VMA end reported
+in `/proc/self/maps` (`__pthread_attr_getstack_main_thread`) and a non-temporal
+SSE memcpy/memset during early init stores up to that end; the guard page keeps
+that exclusive end backed so zygote's `app_process64` does not SIGSEGV at
+`USER_STACK_TOP`. Linux does not map above `STACK_TOP`; this is a documented
+bring-up accommodation (see `docs/android/xkernel-boot-gap.md` §41).
+
 Loading needs task context, allocator, VFS, MM, and scheduler/lock services.
 String paths, scripts, and dynamic interpreters consult the current process
 filesystem context; its root/pwd must be initialized. Resolved requests retain a
@@ -279,6 +289,36 @@ complete exec credential/namespace transaction within this crate. The init
 process bootstrap discards the backing executable because the low-level
 `build_process_thread` path does not install `ExecMetadata`; `/proc/1/exe` is
 therefore not backed by a followable file until a follow-up.
+
+## Auxiliary vector and vDSO
+
+`loader.rs::initial_aux_vector` publishes `AT_HWCAP` (via `khal::cpu_hwcap()`,
+aarch64 today; other arches report 0), a baseline `AT_HWCAP2 = 0`, and
+`AT_MINSIGSTKSZ` (a conservative 8192-byte upper bound on the signal frame;
+replace with the exact per-arch frame size when finalized). On architectures
+with a built-in vDSO (aarch64, x86_64) it also publishes
+`AT_SYSINFO_EHDR = vdso::builtin_vaddr()`.
+
+`src/vdso_image.rs` builds a minimal per-arch `ET_DYN` vDSO image whose exported
+symbols (`clock_gettime`, `gettimeofday`, and `time` on x86_64) issue the
+corresponding syscall — a "syscall trampoline" vDSO. It is functionally correct
+(libc calls the symbol, the symbol performs the syscall) and self-contained (no
+dynamic relocations against kernel symbols). Reading a kernel-shared clock page
+to skip the syscall is a later optimization. aarch64 has no `time` syscall, so
+bionic implements `time` from `clock_gettime` and only the two existing time
+syscalls are exported there.
+
+The image is mapped at the fixed address `vdso_image::VDSO_VADDR` (one page above
+the signal trampoline) by `vdso::map_builtin`, called from `map_prepared_image`.
+A fixed address lets the aux vector (finalized before installation) and the
+mapping agree. The VMA is shared anonymous, user read/execute only (`max_flags`
+denies write), inherited across `fork` so the child keeps the same
+`AT_SYSINFO_EHDR`. Like the signal trampoline the mapping is required: a failure
+aborts exec rather than publishing a dangling `AT_SYSINFO_EHDR`.
+
+`src/vdso.rs` also keeps a best-effort extension hook (`VdsoProvider`,
+`install_vdso_provider`, `map_vdso`) for a future external provider (e.g. a
+shared-clock vDSO); it is not on the built-in exec path.
 
 ## Regression Support
 

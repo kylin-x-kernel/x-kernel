@@ -40,6 +40,16 @@ pub trait PlatformPowerIf {
     /// completed before this is reached.
     fn power_off() -> !;
 
+    /// Restarts the whole system through the platform reset agent.
+    ///
+    /// This is a bare platform terminal (x86 keyboard-controller reset pulse
+    /// or ACPI reset register, PSCI `SYSTEM_RESET`, SBI SRST cold reboot, and
+    /// so on). Higher-level cleanup such as filesystem sync, process teardown,
+    /// or device removal is owned by callers and must have completed before
+    /// this is reached. A platform without a reset agent degrades to a halt
+    /// with power kept rather than returning.
+    fn reset() -> !;
+
     /// Suspends the system to RAM through the platform sleep agent (ACPI
     /// S3 on x86-64).
     ///

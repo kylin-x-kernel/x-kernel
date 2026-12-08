@@ -15,7 +15,10 @@ mod mem_nodes;
 mod name;
 #[cfg(feature = "net")]
 mod net_nodes;
+#[cfg(feature = "psi")]
+mod pressure_nodes;
 mod root;
+mod sysctl_nodes;
 #[cfg(feature = "sysrq")]
 mod sysrq_nodes;
 mod task_nodes;

@@ -45,6 +45,14 @@ pub(crate) struct FutexWaiter {
     route_lock: SpinNoPreempt<()>,
     waker: SpinNoPreempt<Waker>,
     pub(crate) match_mask: u32,
+    /// Gated diagnostic (`xkernel.futextrace=1`): waiting task TID + user address,
+    /// recorded at enqueue so a stall dump can name the monitor a task blocks on.
+    pub(crate) diag_tid: u64,
+    pub(crate) diag_uaddr: usize,
+    /// Gated diagnostic: the value the waiter expects at `diag_uaddr`. A stall
+    /// dump compares it against the live user word; a mismatch while still
+    /// queued reveals a lost FUTEX_WAKE (the word changed but the waiter slept).
+    pub(crate) diag_expected: u32,
 }
 
 // SAFETY: `route` is only read/written under `route_lock` or under the
@@ -64,7 +72,19 @@ impl FutexWaiter {
             route_lock: SpinNoPreempt::new(()),
             waker: SpinNoPreempt::new(waker),
             match_mask,
+            diag_tid: 0,
+            diag_uaddr: 0,
+            diag_expected: 0,
         }
+    }
+
+    /// Records the waiting TID + user address + expected word for the gated
+    /// stall dump. Called at enqueue (task context); zero overhead beyond three
+    /// stores when unused.
+    pub(crate) fn set_diag(&mut self, tid: u64, uaddr: usize, expected: u32) {
+        self.diag_tid = tid;
+        self.diag_uaddr = uaddr;
+        self.diag_expected = expected;
     }
 
     pub(crate) fn mark_queued(&self) {

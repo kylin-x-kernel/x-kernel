@@ -4,6 +4,7 @@
 
 use alloc::{vec, vec::Vec};
 
+use kerrno::LinuxError;
 use ksync::Mutex;
 use unittest::def_test;
 use zerocopy::FromBytes;
@@ -36,10 +37,7 @@ fn table(policy: Verdict, rules: Vec<Rule>) -> FilterTable {
 fn queries_follow_current_generation_and_exports_remain_owned() {
     let config = FilterConfig::new(FilterTable::accept_all());
     let markers = Mutex::new(MarkerCounters::default());
-    let reader = LegacyTableHandle {
-        config: &config,
-        markers: &markers,
-    };
+    let reader = LegacyTableHandle::semantic(&config, &markers);
     let info = reader.info().unwrap();
     assert_eq!(&info.name[..7], b"filter\0");
     assert_eq!(info.valid_hooks, 0x0e);
@@ -64,10 +62,11 @@ fn queries_follow_current_generation_and_exports_remain_owned() {
     config
         .replace(table(Verdict::Drop, vec![rule]), |_, _| Ok(()))
         .unwrap();
-    assert_eq!(
-        reader.export_entries(info.size).unwrap_err(),
-        LinuxError::EAGAIN.into()
-    );
+    // Bring-up tolerates a stale cached size: the blob is resized to the
+    // request instead of returning EAGAIN (which netd's legacy reader spins on
+    // without re-reading GET_INFO). The current table is still 784 bytes.
+    let stale = reader.export_entries(info.size).unwrap();
+    assert_eq!(stale.entries().len(), info.size as usize);
     assert_eq!(reader.info().unwrap().size, 784);
 }
 
@@ -91,10 +90,7 @@ fn query_counters_match_export_and_encoding_failure_preserves_state() {
     table.add_counters(&counters).unwrap();
     let config = FilterConfig::new(table);
     let markers = Mutex::new(MarkerCounters::default());
-    let reader = LegacyTableHandle {
-        config: &config,
-        markers: &markers,
-    };
+    let reader = LegacyTableHandle::semantic(&config, &markers);
     let before = config.with_state(|state| (state.generation(), state.collect_counters()));
     assert_eq!(reader.info().unwrap().size, 784);
     assert_eq!(

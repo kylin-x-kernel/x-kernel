@@ -8,16 +8,18 @@ mod some;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 
-use crate::{PAGE_SIZE, PhysAddr, Result};
-use bitflags::{Flags, bitflags};
 use core::{
     fmt::{self, Debug, Formatter},
     ops::BitAnd,
 };
+
+use bitflags::{Flags, bitflags};
 use log::debug;
 pub use some::SomeTransport;
 use thiserror::Error;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+use crate::{PAGE_SIZE, PhysAddr, Result};
 
 /// How a device delivers interrupt notifications.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +30,107 @@ pub enum InterruptMode {
     Msix,
     /// Interrupt delivery has been permanently disabled after failure or release.
     Disabled,
+}
+
+/// A copyable queue doorbell: the fixed notify register address for one queue.
+///
+/// Ringing it writes the queue index to the device's notify register (a memory
+/// BAR write or, on ranchu, an x86 I/O port write). It does **not** touch the
+/// virtqueue ring state, so it can be rung outside the device lock once the
+/// driver has published `avail.idx`. This keeps the slow notify VM-exit out of
+/// the IRQ-disabled critical section: holding a `SpinNoIrq` device lock across a
+/// port-write VM-exit lets other CPUs spin IRQ-disabled waiting for it, masking
+/// their local timer interrupts and livelocking the guest (G46). The doorbell
+/// address is stable for the device lifetime, so the driver caches it at init.
+#[derive(Clone, Copy)]
+pub enum Doorbell {
+    /// Notify slot mapped through a memory BAR; `addr` is the slot's u16 address.
+    Mmio {
+        /// Raw address of the queue's 16-bit notify slot.
+        addr: *mut u16,
+    },
+    /// Notify slot decoded as an x86 I/O port (ranchu "modern PIO notify").
+    Io {
+        /// I/O port address of the queue's notify slot.
+        port: u16,
+    },
+}
+
+// SAFETY: a doorbell is a fixed device register address owned by the transport
+// for the device lifetime. Ringing it is a single volatile write (MMIO) or port
+// write (I/O) that clobbers no memory and needs no mutual exclusion: concurrent
+// kicks are idempotent doorbell writes, and the device re-reads `avail.idx` on
+// each. The address remains valid until the transport is destroyed, which the
+// driver excludes against live kicks via close/drain.
+unsafe impl Send for Doorbell {}
+// SAFETY: same as `Send`; sharing the address across threads is safe because
+// ringing it is an idempotent device doorbell write, not a memory access.
+unsafe impl Sync for Doorbell {}
+
+impl Doorbell {
+    /// Rings the doorbell for `queue`, notifying the device to re-read the
+    /// available ring. Must be called after `avail.idx` is published.
+    pub fn ring(self, queue: u16) {
+        match self {
+            Self::Mmio { addr } => {
+                // SAFETY: `addr` is the queue's notify slot in the device's
+                // mapped notify region, owned by the transport and valid for the
+                // device lifetime; a volatile u16 write is the defined notify
+                // operation and clobbers no other memory.
+                unsafe { addr.write_volatile(queue) };
+                // G43: flush the posted notify write. If the notify region is
+                // mapped write-combining, the u16 store lands in a CPU write
+                // buffer and the device may not observe the doorbell promptly
+                // (the published avail.idx is visible, but the kick that tells
+                // the device to re-read it is delayed/lost → the bio stalls with
+                // avail.idx advanced but used.idx frozen). A read from the device
+                // flushes posted writes per the PCI ordering model; the notify
+                // slot is write-only so the read value is discarded. This makes
+                // the doorbell reach the host synchronously, closing the
+                // clean-timing notify race rather than masking it with delays.
+                // SAFETY: `addr` is the same valid notify slot; a volatile read
+                // of a write-only register has no architectural side effect beyond
+                // flushing posted writes and returns an unspecified value.
+                unsafe {
+                    let _ = addr.read_volatile();
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Io { port } => {
+                // SAFETY: `port` is within the device's allocated I/O BAR notify
+                // region owned by the transport; `out dx, ax` writes only the
+                // addressed port and clobbers no memory.
+                unsafe {
+                    core::arch::asm!(
+                        "out dx, ax",
+                        in("dx") port,
+                        in("ax") queue,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                // G43: `out` is serializing on x86 (flushes prior stores), but
+                // read back the notify port to guarantee the posted-write flush
+                // reaches the device before the caller proceeds, mirroring the
+                // MMIO path. The notify port is write-only; the input value is
+                // discarded.
+                // SAFETY: `port` is the same allocated notify port; `in al, dx`
+                // reads only that port and clobbers no memory.
+                unsafe {
+                    let _dummy: u8;
+                    core::arch::asm!(
+                        "in al, dx",
+                        in("dx") port,
+                        out("al") _dummy,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+            }
+            // The I/O variant is only constructed on x86_64 (other arches reject
+            // I/O BARs at construction), so this arm is unreachable elsewhere.
+            #[cfg(not(target_arch = "x86_64"))]
+            Self::Io { .. } => {}
+        }
+    }
 }
 
 /// A VirtIO transport layer.
@@ -46,6 +149,14 @@ pub trait Transport {
 
     /// Notifies the given queue on the device.
     fn notify(&mut self, queue: u16);
+
+    /// Returns a copyable doorbell for `queue` so the driver can notify the
+    /// device outside the device lock (G46). The address is stable for the
+    /// device lifetime. Transports that cannot expose a fixed doorbell return
+    /// `None`, and the driver falls back to notifying under the lock.
+    fn doorbell(&mut self, _queue: u16) -> Option<Doorbell> {
+        None
+    }
 
     /// Gets the device status.
     fn get_status(&self) -> DeviceStatus;
@@ -138,7 +249,8 @@ pub trait Transport {
                 // > A driver MUST accept VIRTIO_F_VERSION_1 if it is offered.
                 debug_assert!(
                     negotiated_features.bits() & Feature::VERSION_1.bits() > 0,
-                    "Driver must accept VIRTIO_F_VERSION_1 in supported features because it is offered by the device."
+                    "Driver must accept VIRTIO_F_VERSION_1 in supported features because it is \
+                     offered by the device."
                 );
             }
         }
@@ -252,29 +364,29 @@ bitflags! {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[allow(missing_docs)]
 pub enum DeviceType {
-    Network = 1,
-    Block = 2,
-    Console = 3,
-    EntropySource = 4,
+    Network          = 1,
+    Block            = 2,
+    Console          = 3,
+    EntropySource    = 4,
     MemoryBallooning = 5,
-    IoMemory = 6,
-    Rpmsg = 7,
-    ScsiHost = 8,
-    _9P = 9,
-    Mac80211 = 10,
-    RprocSerial = 11,
-    VirtioCAIF = 12,
-    MemoryBalloon = 13,
-    GPU = 16,
-    Timer = 17,
-    Input = 18,
-    Socket = 19,
-    Crypto = 20,
+    IoMemory         = 6,
+    Rpmsg            = 7,
+    ScsiHost         = 8,
+    _9P              = 9,
+    Mac80211         = 10,
+    RprocSerial      = 11,
+    VirtioCAIF       = 12,
+    MemoryBalloon    = 13,
+    GPU              = 16,
+    Timer            = 17,
+    Input            = 18,
+    Socket           = 19,
+    Crypto           = 20,
     SignalDistributionModule = 21,
-    Pstore = 22,
-    IOMMU = 23,
-    Memory = 24,
-    Sound = 25,
+    Pstore           = 22,
+    IOMMU            = 23,
+    Memory           = 24,
+    Sound            = 25,
 }
 
 /// Errors converting a number to a virtio device type.
@@ -336,11 +448,13 @@ impl TryFrom<u8> for DeviceType {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{sync::Arc, vec};
+    use std::sync::Mutex;
+
+    use fake::{FakeTransport, State};
+
     use super::*;
     use crate::device::common::Feature;
-    use alloc::{sync::Arc, vec};
-    use fake::{FakeTransport, State};
-    use std::sync::Mutex;
 
     #[test]
     fn debug_device_status() {
@@ -381,5 +495,23 @@ mod tests {
                 driver_ok
             ]
         );
+    }
+
+    #[test]
+    fn doorbell_mmio_ring_writes_queue_index_to_slot() {
+        // G46: the cached doorbell rings the notify slot with the queue index as
+        // a plain volatile write, so the driver can notify outside its IRQ-off
+        // lock. Model the notify slot with ordinary memory and verify the write.
+        let mut slot: u16 = 0;
+        let doorbell = Doorbell::Mmio {
+            addr: &mut slot as *mut u16,
+        };
+        doorbell.ring(3);
+        assert_eq!(slot, 3);
+        // Idempotent re-ring with the same queue index (concurrent kicks).
+        doorbell.ring(3);
+        assert_eq!(slot, 3);
+        doorbell.ring(0);
+        assert_eq!(slot, 0);
     }
 }

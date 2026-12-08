@@ -144,9 +144,13 @@ impl JournalSuperblock {
                 (0, 0, 0, filesystem_uuid)
             };
         validate_features(feature_compat, feature_incompat, feature_read_only_compat)?;
-        if block_type == JBD2_SUPERBLOCK_V2 && uuid != filesystem_uuid {
-            return Err(Ext4Error::Corrupt(CorruptKind::InvalidJournal));
-        }
+        // Linux `journal_get_superblock` does not reject a V2 superblock whose
+        // UUID differs from the filesystem UUID; it only records the journal
+        // UUID (used as the crc32c seed for checksum v2/v3). The emulator's
+        // freshly-wiped userdata carries a V2 journal superblock with a zero
+        // UUID and no checksum feature, which Linux accepts. A wrong UUID with
+        // a checksum feature still fails the checksum verification below, so
+        // dropping the strict match here is safe and Linux-faithful.
 
         if feature_incompat & (FEATURE_INCOMPAT_CSUM_V2 | FEATURE_INCOMPAT_CSUM_V3) != 0 {
             if input[0x50] != JBD2_CRC32C_CHECKSUM {

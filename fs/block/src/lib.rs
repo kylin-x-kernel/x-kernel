@@ -12,6 +12,10 @@
 
 extern crate alloc;
 
+pub mod dm;
+pub mod gpt;
+pub mod loopdev;
+
 use alloc::sync::Arc;
 use core::mem;
 
@@ -32,6 +36,46 @@ fn take_mut<'a>(buf: &mut &'a mut [u8], cnt: usize) -> &'a mut [u8] {
     let (first, rem) = mem::take(buf).split_at_mut(cnt);
     *buf = rem;
     first
+}
+
+/// G43 read-in fidelity verifier: re-reads the just-completed read-in sectors
+/// synchronously and compares them against the folio bytes the asynchronous
+/// device access filled. `captured` holds `(kernel_direct_map_ptr, len)` of each
+/// bio vector's folio bytes, sampled before submission. A mismatch proves the
+/// async read-in corrupted the folio (worker race / partial data); the synchronous
+/// re-read after completion is the known-good reference. Gated by the caller.
+pub fn verify_readin_data(device: &Arc<BlockDevice>, sector: u64, captured: &[(usize, usize)]) {
+    let total: usize = captured.iter().map(|(_, len)| len).sum();
+    if total == 0 {
+        return;
+    }
+    let mut bounce = alloc::vec![0u8; total];
+    if device.read_sectors(sector, &mut bounce).is_err() {
+        return;
+    }
+    let mut off = 0usize;
+    for &(ptr, len) in captured {
+        // SAFETY: `ptr` is the kernel direct-map address of a resident, uptodate
+        // folio page captured from the bio vector before submission. The folio
+        // stays resident and referenced through verification; the slice covers
+        // exactly the bytes the device read into this vector.
+        let folio = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+        let expect = &bounce[off..off + len];
+        if folio != expect {
+            let first = folio
+                .iter()
+                .zip(expect)
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            log::warn!(
+                "G43CORRUPT sector={sector} ptr={ptr:#x} off={off} first={first} folio={:#x} \
+                 expect={:#x}",
+                folio[first],
+                expect[first]
+            );
+        }
+        off += len;
+    }
 }
 
 /// A byte cursor over a block device.
@@ -98,7 +142,12 @@ impl SeekableDisk {
     }
 
     /// Writes pending buffered data and flushes the backing device.
+    ///
+    /// The device write/flush is a submit→completion wait, so it is billed as
+    /// an I/O stall for PSI. The guard is inert when PSI is disabled and
+    /// idempotent when nested inside an already-marked `read`/`write`.
     pub fn flush(&mut self) -> DriverResult<()> {
+        let _stall = ktask::stall_guard(ktask::StallResource::Io);
         if self.write_buffer_dirty {
             self.dev.write_block(self.block_id, &self.write_buffer)?;
             self.write_buffer_dirty = false;
@@ -123,7 +172,11 @@ impl SeekableDisk {
     }
 
     /// Reads bytes at the current cursor and advances it.
+    ///
+    /// The backing `read_block` calls are submit→completion waits, billed as an
+    /// I/O stall for PSI across the whole transfer (inert when PSI is off).
     pub fn read(&mut self, mut buf: &mut [u8]) -> DriverResult<usize> {
+        let _stall = ktask::stall_guard(ktask::StallResource::Io);
         let mut read = 0;
         if self.offset != 0 {
             read += self.read_partial(&mut buf)?;
@@ -162,7 +215,12 @@ impl SeekableDisk {
     }
 
     /// Writes bytes at the current cursor and advances it.
+    ///
+    /// The backing `write_block`/read-modify-write calls are submit→completion
+    /// waits, billed as an I/O stall for PSI across the whole transfer (inert
+    /// when PSI is off).
     pub fn write(&mut self, mut buf: &[u8]) -> DriverResult<usize> {
+        let _stall = ktask::stall_guard(ktask::StallResource::Io);
         let mut written = 0;
         if self.offset != 0 {
             written += self.write_partial(&mut buf)?;
@@ -181,3 +239,5 @@ impl SeekableDisk {
         Ok(written)
     }
 }
+
+unittest::path_mod_test!(tests, "../ut-tests/seekable.rs");

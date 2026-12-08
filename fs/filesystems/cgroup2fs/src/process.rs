@@ -11,16 +11,17 @@ use core::fmt::Write;
 use kcgroup::Cgroup;
 use kvfs::{CommandFile, Permission, SimpleFile, SimpleFileOperation, SimpleFs, VfsError};
 
-use crate::{command, control, cpuset, state::CgroupFsState};
+use crate::{command, cpuset, state::CgroupFsState};
 
 pub(crate) fn membership_file(
     fs: Arc<SimpleFs>,
     cgroup: Arc<Cgroup>,
     state: Weak<CgroupFsState>,
+    mode: kvfs::NodePermission,
 ) -> Arc<SimpleFile> {
     SimpleFile::new_regular_with_permission(
         fs,
-        control::writable_mode(),
+        mode,
         CommandFile::new(move |operation| match operation {
             SimpleFileOperation::Read => {
                 let _operation = cgroup.begin_operation()?;

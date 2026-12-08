@@ -1,0 +1,23 @@
+[package]
+name = "cgroupfs"
+description = "Linux cgroup v1 filesystem (bring-up) for X-Kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kalloc-types.workspace = true
+kcred.workspace = true
+ksync.workspace = true
+kvfs.workspace = true
+macros.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

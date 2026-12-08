@@ -115,12 +115,137 @@ impl From<&ExtensionMatch> for LegacyExtension {
 }
 
 /// Returns the advertised revision for a native record name and class.
+///
+/// Bring-up advertises revision 0 for the full set of match/target names netd
+/// and iptables-legacy probe (`GET_REVISION_MATCH`/`GET_REVISION_TARGET`), not
+/// only the tcp/udp/icmp formats the semantic filter store can decode. A
+/// successful revision query lets `iptables -t nat/mangle/raw` proceed to
+/// `SET_REPLACE`, which the auxiliary blob stores accept verbatim; an `ENOENT`
+/// here aborts the command with exit 2 before it ever programs the table. The
+/// semantic `filter` decode still rejects unsupported formats at `SET_REPLACE`.
 pub(super) fn extension_revision(kind: ExtensionKind, name: &[u8]) -> Option<u8> {
-    LegacyExtension::ADVERTISED
+    if LegacyExtension::ADVERTISED
         .into_iter()
-        .find(|extension| extension.kind() == kind && extension.name() == name)
-        .map(LegacyExtension::revision)
+        .any(|extension| extension.kind() == kind && extension.name() == name)
+    {
+        return Some(0);
+    }
+    let bring_up: &[&[u8]] = match kind {
+        ExtensionKind::Match => BRING_UP_MATCHES,
+        ExtensionKind::Target => BRING_UP_TARGETS,
+    };
+    bring_up.contains(&name).then_some(0)
 }
+
+/// Whether `name` is a bring-up extension whose revision query accepts any
+/// revision (the auxiliary blob stores do not decode the format, and the
+/// semantic filter decode validates the real record at `SET_REPLACE`).
+pub(super) fn is_bring_up_extension(kind: ExtensionKind, name: &[u8]) -> bool {
+    let bring_up: &[&[u8]] = match kind {
+        ExtensionKind::Match => BRING_UP_MATCHES,
+        ExtensionKind::Target => BRING_UP_TARGETS,
+    };
+    bring_up.contains(&name)
+}
+
+/// Match names netd/iptables probe that the bring-up revision query accepts.
+const BRING_UP_MATCHES: &[&[u8]] = &[
+    b"addrtype",
+    b"bpf",
+    b"cgroup",
+    b"comment",
+    b"connbytes",
+    b"connlabel",
+    b"connmark",
+    b"conntrack",
+    b"cpu",
+    b"devgroup",
+    b"dst",
+    b"ecn",
+    b"esp",
+    b"hashlimit",
+    b"helper",
+    b"hl",
+    b"ipcomp",
+    b"iprange",
+    b"ipset",
+    b"ipvs",
+    b"l2tp",
+    b"length",
+    b"limit",
+    b"mac",
+    b"mark",
+    b"multiport",
+    b"nfacct",
+    b"osf",
+    b"owner",
+    b"physdev",
+    b"pkttype",
+    b"policy",
+    b"quota",
+    b"rateest",
+    b"recent",
+    b"rpfilter",
+    b"sctp",
+    b"set",
+    b"socket",
+    b"state",
+    b"statistic",
+    b"string",
+    b"tcpmss",
+    b"time",
+    b"ttl",
+    b"u32",
+    b"unclean",
+];
+
+/// Target names netd/iptables probe that the bring-up revision query accepts.
+const BRING_UP_TARGETS: &[&[u8]] = &[
+    b"ACCEPT",
+    b"CHECKSUM",
+    b"CLASSIFY",
+    b"CLUSTERIP",
+    b"CONNMARK",
+    b"CONNSECMARK",
+    b"CT",
+    b"DNAT",
+    b"DNPT",
+    b"DROP",
+    b"DSCP",
+    b"ECN",
+    b"HL",
+    b"HMARK",
+    b"IDLETIMER",
+    b"LED",
+    b"LOG",
+    b"MARK",
+    b"MASQUERADE",
+    b"MIRROR",
+    b"NETMAP",
+    b"NFLOG",
+    b"NFQUEUE",
+    b"NOTRACK",
+    b"NPT",
+    b"QUEUE",
+    b"RATEEST",
+    b"REDIRECT",
+    b"REJECT",
+    b"RETURN",
+    b"SAME",
+    b"SECMARK",
+    b"SET",
+    b"SNAT",
+    b"SNPT",
+    b"SYNPROXY",
+    b"TCPMSS",
+    b"TCPOPTSTRIP",
+    b"TEE",
+    b"TOS",
+    b"TPROXY",
+    b"TRACE",
+    b"TTL",
+    b"ULOG",
+];
 
 impl From<&TableLayout> for IptGetInfo {
     fn from(layout: &TableLayout) -> Self {

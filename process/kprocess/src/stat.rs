@@ -271,6 +271,14 @@ impl TaskStat {
             sigcatch: sigcatch.bits(),
             exit_signal,
             exit_code: proc.exit_code(),
+            // bionic's `__pthread_attr_getstack_main_thread` hunts /proc/self/maps
+            // for the region containing this address and derives the main-thread
+            // stack top from that region's end. Report an address inside the main
+            // stack VMA so the hunt selects the stack (end = USER_STACK_TOP) rather
+            // than the adjacent NORESERVE guard region above it. Linux records the
+            // exact initial sp; the stack VMA is fixed-layout, so any interior
+            // address selects the same region.
+            start_stack: kaddr_layout::USER_STACK_TOP as u64 - 0x2000,
             ..Default::default()
         }
     }

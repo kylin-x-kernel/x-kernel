@@ -111,7 +111,10 @@ No FFI or inline assembly exists in the crate.
 
 ## Known Limitations
 
-- Only MMIO configuration spaces; x86 I/O-port CAM is unsupported.
+- MMIO/ECAM and (x86_64) legacy port-I/O configuration spaces are supported.
+  The port-I/O path (`portio.rs`) executes `out`/`in` on the fixed legacy
+  PCI ports `0xCF8`/`0xCFC`; each `unsafe` block performs a single port
+  operation under the global address/data lock and cites port ownership.
 - `configure_msix_entry` is x86_64-only; other architectures cannot
   program MSI-X entries through this crate yet.
 - The MSI-X entry write is a direct device programming boundary; a device

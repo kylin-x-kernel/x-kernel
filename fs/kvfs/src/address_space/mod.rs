@@ -49,6 +49,8 @@ pub struct AddressSpace {
     writeback_errors: WritebackErrors,
 }
 
+pub(crate) use views::live_view_count;
+
 impl AddressSpace {
     /// Creates an address space for `inode`.
     pub fn new(inode: WeakVfsInode, ops: &'static dyn AddressSpaceOperations) -> Arc<Self> {
@@ -87,6 +89,14 @@ impl AddressSpace {
     /// Returns `address_space::nrpages`.
     pub fn nrpages(&self) -> u64 {
         self.i_pages.nrpages()
+    }
+
+    /// Returns the number of dirty-tagged resident folios.
+    ///
+    /// Cache-shrinker pressure query: final inode teardown discards dirty
+    /// pages, so a shrinker keeps an inode whose data is still dirty.
+    pub fn nr_dirty(&self) -> u64 {
+        self.i_pages.nr_dirty()
     }
 
     /// Borrows the error channel embedded in this address space.

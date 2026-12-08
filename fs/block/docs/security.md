@@ -1,41 +1,41 @@
-# fs_block — Security and Reliability Analysis
+# fs_block — Security and Reliability
 
-## Trust Boundary
+## Trust boundaries
 
-`SeekableDisk` receives an `Arc<BlockDevice>` that has already been established by the block core. The media contents, capacity, block
-size, and I/O results are still untrusted; the on-disk format, features, and checksums are validated by the concrete filesystem.
+- `LoopBacking` is provided by a higher layer (e.g. kerofs image parsing). The
+  adapter treats backing bytes as untrusted image data: it never interprets
+  them, only copies them into bio buffers. Bounds are enforced by the adapter
+  (reads past `len` zero-fill) and by the backing's own `read_at` contract.
+- `SeekableDisk` trusts the `BlockDevice` it wraps; block-core geometry and
+  capacity are validated at publication.
 
-This crate does not access user pointers, MMIO, PIO, or DMA, and it does not own device publication or pathname lookup.
+## Unsafe inventory
 
-## Memory and Concurrency Invariants
+None. The adapter uses only safe Rust. `BioMemory` unsafe contracts are owned
+by the block core, not by this crate.
 
-`fs/block/src` contains no `unsafe` blocks.
+## Memory-safety invariants
 
-- The partial-block buffer length equals the block size; the block size must be a power of two;
-- `offset` is always less than the block size, and resets to zero after crossing a block boundary;
-- Mutable cursor operations require exclusive `&mut SeekableDisk`;
-- A pending write is committed only on paths that can explicitly propagate errors.
+- `ExtentLoop` holds an `Arc<dyn LoopBacking>`; the backing outlives every bio.
+- Bio vectors are filled before `end_io`; no reference escapes the completion.
+- Capacity is `len.div_ceil(512)`; reads beyond the backing length zero-fill
+  rather than exposing stale kernel memory.
 
-## Fault Handling
+## Thread-safety
 
-| Fault | Result |
-|---|---|
-| block read/write/flush failure | Propagated unchanged to the filesystem adapter |
-| Read-ahead failure of an unaligned partial write | The write buffer dirty state is left unmodified and an error is returned |
+`LoopBacking: Send + Sync`. `submit_bio` takes no locks and never sleeps; it is
+safe in block completion context. `add_extent_loop` takes the block registry
+lock (sleepable) and allocates; it must run in task context.
 
-## Audit Checklist
+## Failure handling
 
-- Has the device registry or `dev_t` identity been mistakenly put back into this crate?
-- Does any new adapter swallow persistence errors in drop?
-- Has the filesystem type or root mount policy been misplaced into this crate?
+- Empty backing → `InvalidInput` before publication.
+- Backing read failure → `DriverError::Io` completion.
+- Write → `DriverError::ReadOnly`; flush → success (read-only media).
+- Name/minor conflict → `AlreadyExists`; no partial publication.
 
-## Buffer allocation failure
+## Known limitations
 
-Layout overflow, invalid flags and allocator failure propagate from KBox without
-publishing a cursor or issuing device IO. Failure releases any first buffer and
-the constructor's device reference. This does not release other device owners.
-Allocation flags do not constrain later IO, imply NMI safety or guarantee success.
-
-Slice allocation failures are tested in kalloc-types with a local allocator
-seam. There is no injected second-buffer OOM or complete failed-mount test in
-this adapter; sequential local ownership provides cleanup on early return.
+- Minor numbers are not recycled (see design.md).
+- No integrity verification of backing bytes; the filesystem (EROFS) validates
+  its own on-disk structures.

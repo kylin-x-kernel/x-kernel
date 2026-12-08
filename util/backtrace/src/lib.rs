@@ -32,6 +32,8 @@
 //! - **Always-on frame-pointer unwinding**: raw addresses without debug data
 //! - **Optional in-kernel DWARF symbolication** (`dwarf` feature)
 //! - **Optional compact symbol table** (`symtab` feature)
+//! - **Public symbol lookup**: [`lookup_symbol`] resolves an address to a
+//!   [`Symbol`] for diagnostic interfaces (procfs `wchan`/`stack`)
 //! - **Configurable**: unwinding depth and validation
 
 extern crate alloc;
@@ -108,6 +110,53 @@ pub fn unwind_stack(fp: usize) -> Vec<Frame> {
             log::error!("Stack unwinding failed: {}", e);
             Vec::new()
         }
+    }
+}
+
+/// A kernel symbol covering an instruction pointer.
+///
+/// Resolved from the compact embedded symbol table (`symtab` feature); the
+/// raw `name` may still carry Rust mangling, use [`Self::demangled_name`] for
+/// a human-readable form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Symbol {
+    /// Raw symbol name as stored in the embedded table.
+    pub name: &'static str,
+    /// Start address of the symbol.
+    pub start: usize,
+    /// Offset of the looked-up instruction pointer within the symbol.
+    pub offset: usize,
+    /// Function size in bytes (0 when unknown).
+    pub size: usize,
+}
+
+impl Symbol {
+    /// Returns the demangled display name.
+    ///
+    /// Rust legacy/v0 mangling is resolved and the trailing disambiguator
+    /// hash is dropped (alternate formatting), so the name reads like a
+    /// Linux kernel symbol; unmangled names pass through unchanged.
+    /// Allocates, so do not use on panic/NMI paths.
+    pub fn demangled_name(&self) -> alloc::string::String {
+        alloc::format!("{:#}", rustc_demangle::demangle(self.name))
+    }
+}
+
+/// Look up the kernel symbol covering `ip`.
+///
+/// Returns `None` when the compact symbol table is unavailable (built without
+/// the `symtab` feature, the blob is empty, or [`init`] has not run) or no
+/// symbol covers the address. This is the in-kernel equivalent of a
+/// `kallsyms_lookup` for diagnostic interfaces such as procfs `wchan`/`stack`.
+pub fn lookup_symbol(ip: usize) -> Option<Symbol> {
+    #[cfg(feature = "symtab")]
+    {
+        symtab::lookup(ip)
+    }
+    #[cfg(not(feature = "symtab"))]
+    {
+        let _ = ip;
+        None
     }
 }
 

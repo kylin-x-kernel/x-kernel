@@ -225,19 +225,70 @@ fn prune_dead_programs(
 
 impl FileOperations for BpfProgram {}
 
-/// Minimal array-map object used by the `bpf(2)` syscall implementation.
+/// Returns whether `map_type` uses array (u32 index) semantics rather than
+/// hash (arbitrary byte key) semantics. Per-CPU variants are modelled as a
+/// single flat value for bring-up (one CPU), matching their index/key shape.
+pub fn is_array_map_type(map_type: u32) -> bool {
+    use kbpf::uapi::bpf_map_type::*;
+    matches!(
+        map_type,
+        BPF_MAP_TYPE_ARRAY
+            | BPF_MAP_TYPE_PERCPU_ARRAY
+            | BPF_MAP_TYPE_PROG_ARRAY
+            | BPF_MAP_TYPE_PERF_EVENT_ARRAY
+            | BPF_MAP_TYPE_CGROUP_ARRAY
+            | BPF_MAP_TYPE_ARRAY_OF_MAPS
+            | BPF_MAP_TYPE_REUSEPORT_SOCKARRAY
+            | BPF_MAP_TYPE_DEVMAP
+    )
+}
+
+/// Returns whether `map_type` is accepted by this bring-up map model. Hash,
+/// array and the common per-CPU/LRU/of-maps families are stored as flat
+/// key/value entries; the more exotic types (ringbuf, queue, stack, bloom)
+/// are not modelled and are rejected at creation.
+pub fn is_supported_map_type(map_type: u32) -> bool {
+    use kbpf::uapi::bpf_map_type::*;
+    is_array_map_type(map_type)
+        || matches!(
+            map_type,
+            BPF_MAP_TYPE_HASH
+                | BPF_MAP_TYPE_PERCPU_HASH
+                | BPF_MAP_TYPE_LRU_HASH
+                | BPF_MAP_TYPE_LRU_PERCPU_HASH
+                | BPF_MAP_TYPE_LPM_TRIE
+                | BPF_MAP_TYPE_HASH_OF_MAPS
+                | BPF_MAP_TYPE_SOCKMAP
+                | BPF_MAP_TYPE_SOCKHASH
+                | BPF_MAP_TYPE_DEVMAP_HASH
+        )
+}
+
+/// Backing storage for a BPF map: a flat zero-initialized array indexed by a
+/// `u32` key, or an ordered byte-keyed hash store.
+enum MapStorage {
+    Array(Mutex<Vec<u8>>),
+    Hash(Mutex<alloc::collections::BTreeMap<Vec<u8>, Vec<u8>>>),
+}
+
+/// BPF map object used by the `bpf(2)` syscall implementation. Supports
+/// array-style maps (u32 index keys, all entries present) and hash-style maps
+/// (arbitrary byte keys, entries created on update). Per-CPU variants are
+/// modelled as a single value for bring-up.
 pub struct BpfMap {
     map_type: u32,
     key_size: u32,
     value_size: u32,
     max_entries: u32,
     flags: u32,
-    values: Mutex<Vec<u8>>,
+    storage: MapStorage,
     frozen: Mutex<bool>,
 }
 
 impl BpfMap {
-    /// Creates a flat value store for an array-style BPF map.
+    /// Creates a map store for the given type. Array types require a 4-byte
+    /// key and pre-allocate `max_entries` zero values; hash types accept any
+    /// positive key size and start empty.
     pub fn new(
         map_type: u32,
         key_size: u32,
@@ -245,16 +296,27 @@ impl BpfMap {
         max_entries: u32,
         flags: u32,
     ) -> KResult<Self> {
-        let value_bytes = (value_size as usize)
-            .checked_mul(max_entries as usize)
-            .ok_or(kerrno::KError::InvalidInput)?;
+        if !is_supported_map_type(map_type) || value_size == 0 || key_size == 0 {
+            return Err(kerrno::KError::OperationNotSupported);
+        }
+        let storage = if is_array_map_type(map_type) {
+            if key_size != 4 {
+                return Err(kerrno::KError::InvalidInput);
+            }
+            let value_bytes = (value_size as usize)
+                .checked_mul(max_entries as usize)
+                .ok_or(kerrno::KError::InvalidInput)?;
+            MapStorage::Array(Mutex::new(alloc::vec![0; value_bytes]))
+        } else {
+            MapStorage::Hash(Mutex::new(alloc::collections::BTreeMap::new()))
+        };
         Ok(Self {
             map_type,
             key_size,
             value_size,
             max_entries,
             flags,
-            values: Mutex::new(alloc::vec![0; value_bytes]),
+            storage,
             frozen: Mutex::new(false),
         })
     }
@@ -274,7 +336,7 @@ impl BpfMap {
         self.value_size
     }
 
-    /// Returns the maximum number of array entries.
+    /// Returns the maximum number of entries.
     pub fn max_entries(&self) -> u32 {
         self.max_entries
     }
@@ -284,38 +346,158 @@ impl BpfMap {
         self.flags
     }
 
-    /// Updates one array entry.
-    pub fn update_elem(&self, key: u32, value: &[u8]) -> KResult<()> {
-        if *self.frozen.lock() || key >= self.max_entries || value.len() != self.value_size as usize
-        {
+    /// Updates one entry by byte key. `flags` is `BPF_ANY`/`BPF_NOEXIST`/
+    /// `BPF_EXIST` (Linux `bpf_map_update_elem`). Array entries always exist,
+    /// so `BPF_NOEXIST` answers `EEXIST`; hash entries honour the existence
+    /// flags and the `max_entries` capacity.
+    pub fn update_elem_bytes(&self, key: &[u8], value: &[u8], flags: u64) -> KResult<()> {
+        use kbpf::uapi::bpf_map_update_flags::{BPF_ANY, BPF_EXIST, BPF_NOEXIST};
+        if *self.frozen.lock() || value.len() != self.value_size as usize {
             return Err(kerrno::KError::InvalidInput);
         }
-
-        let start = key as usize * self.value_size as usize;
-        let end = start + self.value_size as usize;
-        self.values.lock()[start..end].copy_from_slice(value);
-        Ok(())
+        let flags32 = flags as u32;
+        if flags32 != BPF_ANY && flags32 != BPF_EXIST && flags32 != BPF_NOEXIST {
+            return Err(kerrno::KError::InvalidInput);
+        }
+        match &self.storage {
+            MapStorage::Array(values) => {
+                let index = array_index(key)?;
+                if index >= self.max_entries {
+                    return Err(kerrno::KError::InvalidInput);
+                }
+                if flags32 == BPF_NOEXIST {
+                    return Err(kerrno::KError::AlreadyExists);
+                }
+                let start = index as usize * self.value_size as usize;
+                let end = start + self.value_size as usize;
+                values.lock()[start..end].copy_from_slice(value);
+                Ok(())
+            }
+            MapStorage::Hash(entries) => {
+                if key.len() != self.key_size as usize {
+                    return Err(kerrno::KError::InvalidInput);
+                }
+                let mut entries = entries.lock();
+                let present = entries.contains_key(key);
+                if flags32 == BPF_NOEXIST && present {
+                    return Err(kerrno::KError::AlreadyExists);
+                }
+                if flags32 == BPF_EXIST && !present {
+                    return Err(kerrno::KError::NotFound);
+                }
+                if !present && entries.len() as u32 >= self.max_entries {
+                    return Err(kerrno::KError::StorageFull);
+                }
+                entries.insert(key.to_vec(), value.to_vec());
+                Ok(())
+            }
+        }
     }
 
-    /// Reads one array entry into `value`.
-    pub fn lookup_elem(&self, key: u32, value: &mut [u8]) -> KResult<()> {
-        if key >= self.max_entries || value.len() != self.value_size as usize {
+    /// Reads one entry by byte key into `value` (must be `value_size` long).
+    pub fn lookup_elem_bytes(&self, key: &[u8], value: &mut [u8]) -> KResult<()> {
+        if value.len() != self.value_size as usize {
             return Err(kerrno::KError::InvalidInput);
         }
+        match &self.storage {
+            MapStorage::Array(values) => {
+                let index = array_index(key)?;
+                if index >= self.max_entries {
+                    return Err(kerrno::KError::InvalidInput);
+                }
+                let start = index as usize * self.value_size as usize;
+                let end = start + self.value_size as usize;
+                value.copy_from_slice(&values.lock()[start..end]);
+                Ok(())
+            }
+            MapStorage::Hash(entries) => {
+                if key.len() != self.key_size as usize {
+                    return Err(kerrno::KError::InvalidInput);
+                }
+                let entries = entries.lock();
+                let stored = entries.get(key).ok_or(kerrno::KError::NotFound)?;
+                value.copy_from_slice(stored);
+                Ok(())
+            }
+        }
+    }
 
-        let start = key as usize * self.value_size as usize;
-        let end = start + self.value_size as usize;
-        value.copy_from_slice(&self.values.lock()[start..end]);
-        Ok(())
+    /// Deletes one hash entry by byte key. Array entries cannot be deleted.
+    pub fn delete_elem_bytes(&self, key: &[u8]) -> KResult<()> {
+        if *self.frozen.lock() {
+            return Err(kerrno::KError::InvalidInput);
+        }
+        match &self.storage {
+            MapStorage::Array(_) => Err(kerrno::KError::InvalidInput),
+            MapStorage::Hash(entries) => {
+                if key.len() != self.key_size as usize {
+                    return Err(kerrno::KError::InvalidInput);
+                }
+                entries
+                    .lock()
+                    .remove(key)
+                    .map(|_| ())
+                    .ok_or(kerrno::KError::NotFound)
+            }
+        }
+    }
+
+    /// Writes the key following `prev` (or the first key when `prev` is
+    /// `None`) into `next`. Answers `ENOENT` past the last key.
+    pub fn get_next_key_bytes(&self, prev: Option<&[u8]>, next: &mut [u8]) -> KResult<()> {
+        if next.len() != self.key_size as usize {
+            return Err(kerrno::KError::InvalidInput);
+        }
+        match &self.storage {
+            MapStorage::Array(_) => {
+                let start = match prev {
+                    None => 0u32,
+                    Some(k) => array_index(k)?.saturating_add(1),
+                };
+                if start >= self.max_entries {
+                    return Err(kerrno::KError::NotFound);
+                }
+                next.copy_from_slice(&start.to_le_bytes());
+                Ok(())
+            }
+            MapStorage::Hash(entries) => {
+                let entries = entries.lock();
+                let found = match prev {
+                    None => entries.keys().next(),
+                    Some(k) => entries.range(k.to_vec()..).nth(1).map(|(key, _)| key),
+                };
+                let key = found.ok_or(kerrno::KError::NotFound)?;
+                next.copy_from_slice(key);
+                Ok(())
+            }
+        }
+    }
+
+    /// Updates one array entry by `u32` index (array maps only).
+    pub fn update_elem(&self, key: u32, value: &[u8]) -> KResult<()> {
+        self.update_elem_bytes(
+            &key.to_le_bytes(),
+            value,
+            u64::from(kbpf::uapi::bpf_map_update_flags::BPF_ANY),
+        )
+    }
+
+    /// Reads one array entry by `u32` index (array maps only).
+    pub fn lookup_elem(&self, key: u32, value: &mut [u8]) -> KResult<()> {
+        self.lookup_elem_bytes(&key.to_le_bytes(), value)
     }
 
     /// Captures the current flat map value storage for a loaded program.
     ///
-    /// Clones the bytes under the value lock, then allocates the shared owner
-    /// after releasing it. Both allocations retain the global OOM policy;
-    /// callers must provide an allocation-safe task context.
+    /// Array maps return their flat value bytes; hash maps return an empty
+    /// snapshot (device-controller programs bind array maps only). Clones the
+    /// bytes under the value lock, then allocates the shared owner after
+    /// releasing it; callers must provide an allocation-safe task context.
     pub fn snapshot_values(&self) -> Arc<[u8]> {
-        let values = { self.values.lock().clone() };
+        let values = match &self.storage {
+            MapStorage::Array(values) => values.lock().clone(),
+            MapStorage::Hash(_) => Vec::new(),
+        };
         Arc::from(values)
     }
 
@@ -357,6 +539,14 @@ impl BpfMap {
     }
 }
 
+/// Decodes a 4-byte little-endian array index key.
+fn array_index(key: &[u8]) -> KResult<u32> {
+    if key.len() != 4 {
+        return Err(kerrno::KError::InvalidInput);
+    }
+    Ok(u32::from_le_bytes([key[0], key[1], key[2], key[3]]))
+}
+
 impl FileOperations for BpfMap {
     /// Implements `bpf_map_poll`.
     ///
@@ -374,12 +564,13 @@ impl FileOperations for BpfMap {
 enum BpfEntry {
     Dir(Arc<Inode>),
     Program(Arc<Inode>),
+    Map(Arc<Inode>),
 }
 
 impl BpfEntry {
     fn inode(&self) -> Arc<Inode> {
         match self {
-            Self::Dir(inode) | Self::Program(inode) => inode.clone(),
+            Self::Dir(inode) | Self::Program(inode) | Self::Map(inode) => inode.clone(),
         }
     }
 }
@@ -387,6 +578,7 @@ impl BpfEntry {
 enum InodeKind {
     Dir(Mutex<HashMap<String, BpfEntry>>),
     Program(Arc<BpfProgram>),
+    Map(Arc<BpfMap>),
 }
 
 struct Inode {
@@ -415,6 +607,19 @@ impl Inode {
         })
     }
 
+    fn new_map(
+        fs: Arc<SimpleFs>,
+        mode: NodePermission,
+        uid: u32,
+        gid: u32,
+        map: Arc<BpfMap>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            node: SimpleFsNode::new_with_owner(fs, NodeType::RegularFile, mode, uid, gid),
+            kind: InodeKind::Map(map),
+        })
+    }
+
     fn is_dir(&self) -> bool {
         matches!(self.kind, InodeKind::Dir(_))
     }
@@ -422,14 +627,21 @@ impl Inode {
     fn as_dir(&self) -> VfsResult<&Mutex<HashMap<String, BpfEntry>>> {
         match &self.kind {
             InodeKind::Dir(entries) => Ok(entries),
-            InodeKind::Program(_) => Err(VfsError::NotADirectory),
+            InodeKind::Program(_) | InodeKind::Map(_) => Err(VfsError::NotADirectory),
         }
     }
 
     fn as_program(&self) -> VfsResult<Arc<BpfProgram>> {
         match &self.kind {
             InodeKind::Program(program) => Ok(program.clone()),
-            InodeKind::Dir(_) => Err(VfsError::IsADirectory),
+            InodeKind::Dir(_) | InodeKind::Map(_) => Err(VfsError::IsADirectory),
+        }
+    }
+
+    fn as_map(&self) -> VfsResult<Arc<BpfMap>> {
+        match &self.kind {
+            InodeKind::Map(map) => Ok(map.clone()),
+            InodeKind::Dir(_) | InodeKind::Program(_) => Err(VfsError::IsADirectory),
         }
     }
 }
@@ -468,7 +680,7 @@ impl BpfNode {
             BpfEntry::Dir(_) => {
                 BpfNode::new(self.fs.clone(), inode).into_vfs_inode(NodeFlags::empty())
             }
-            BpfEntry::Program(_) => {
+            BpfEntry::Program(_) | BpfEntry::Map(_) => {
                 let node = BpfNode::new(self.fs.clone(), inode);
                 node.into_vfs_inode(NodeFlags::NON_CACHEABLE)
             }
@@ -519,8 +731,29 @@ impl BpfNode {
         Ok(())
     }
 
+    fn pin_map(
+        &self,
+        name: &str,
+        map: Arc<BpfMap>,
+        mode: NodePermission,
+        uid: u32,
+        gid: u32,
+    ) -> VfsResult<()> {
+        let inode = Inode::new_map(self.fs.clone(), mode, uid, gid, map);
+        let mut entries = self.inode.as_dir()?.lock();
+        if entries.contains_key(name) {
+            return Err(VfsError::AlreadyExists);
+        }
+        entries.insert(name.into(), BpfEntry::Map(inode));
+        Ok(())
+    }
+
     fn program(&self) -> VfsResult<Arc<BpfProgram>> {
         self.inode.as_program()
+    }
+
+    fn map(&self) -> VfsResult<Arc<BpfMap>> {
+        self.inode.as_map()
     }
 }
 
@@ -773,6 +1006,9 @@ pub fn pin_program(
         cred,
     );
     dir.pin_program(name, program, mode.permission(), uid, gid)?;
+    // Drop any negative dentry cached by an earlier `access(F_OK)` probe so
+    // the next path walk (chown/chmod, BPF_OBJ_GET) re-looks-up the new pin.
+    parent.dentry().invalidate_cached_child(name)?;
     Ok(())
 }
 
@@ -785,4 +1021,53 @@ pub fn program_from_location(location: &kvfs::Path) -> KResult<Arc<BpfProgram>> 
     file.program()
 }
 
+/// Pins a BPF map in a resolved bpffs directory.
+pub fn pin_map(
+    parent: &kvfs::Path,
+    name: &str,
+    map: Arc<BpfMap>,
+    cred: &kcred::Cred,
+) -> KResult<()> {
+    parent.permission(
+        kvfs::Permission::MAY_WRITE | kvfs::Permission::MAY_EXEC,
+        cred,
+    )?;
+    parent.check_writable_mount()?;
+    if !parent.is_dir() {
+        return Err(VfsError::NotADirectory);
+    }
+    let dir = parent.downcast_node::<BpfNode>()?;
+    let (mode, uid, gid) = inode_init_owner(
+        &parent.inode(),
+        kvfs::Umode::new(NodeType::RegularFile, PIN_PERMISSION),
+        cred,
+    );
+    dir.pin_map(name, map, mode.permission(), uid, gid)?;
+    // Drop any negative dentry cached by an earlier `access(F_OK)` probe so
+    // the next path walk (chown/chmod, BPF_OBJ_GET) re-looks-up the new pin.
+    parent.dentry().invalidate_cached_child(name)?;
+    Ok(())
+}
+
+/// Returns the BPF map pinned at a resolved bpffs file location.
+pub fn map_from_location(location: &kvfs::Path) -> KResult<Arc<BpfMap>> {
+    if !location.is_file() {
+        return Err(VfsError::InvalidInput);
+    }
+    let file = location.downcast_node::<BpfNode>()?;
+    file.map()
+}
+
+/// Resolves a bpffs-located map file into its map object: an anonymous map fd
+/// (private data is the [`BpfMap`]) or a pinned path (location node wraps the
+/// map inode). Mirrors [`program_from_file`] for maps.
+pub fn map_from_file(file: &VfsFile) -> Option<Arc<BpfMap>> {
+    if let Some(map) = file.private_data_get::<BpfMap>() {
+        return Some(map);
+    }
+    let node = file.inode().private_data_get::<BpfNode>()?;
+    node.map().ok()
+}
+
 unittest::path_mod_test!(mod device_tests, "../ut-tests/device.rs");
+unittest::path_mod_test!(mod map_tests, "../ut-tests/map.rs");

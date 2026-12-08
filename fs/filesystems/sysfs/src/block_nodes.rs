@@ -14,6 +14,10 @@ pub(super) enum Attribute {
     Dev,
     Size,
     ReadOnly,
+    Uevent,
+    DmName,
+    DmUuid,
+    ReadAheadKb,
 }
 
 pub(super) fn add_entries(
@@ -21,12 +25,21 @@ pub(super) fn add_entries(
     devices: &[Arc<block::BlockDevice>],
 ) {
     for device in devices {
-        let leaf = format!("block/{}", device.disk().name());
+        // Linux projects the real block device directory under
+        // `/sys/devices/virtual/block/<name>` and exposes `/sys/block/<name>`
+        // and `/sys/class/block/<name>` as symlinks to it. Android's
+        // `UeventListener::RegenerateUevents` walks `/sys/devices` recursively;
+        // projecting the real directory (with its writable `uevent`) there lets
+        // init regenerate the partition uevent and discover `super`/`metadata`.
+        let leaf = format!("devices/virtual/block/{}", device.disk().name());
+        let number = device.device_number();
         for (name, attribute) in [
             ("stat", Attribute::Stat),
             ("dev", Attribute::Dev),
             ("size", Attribute::Size),
             ("ro", Attribute::ReadOnly),
+            ("uevent", Attribute::Uevent),
+            ("queue/read_ahead_kb", Attribute::ReadAheadKb),
         ] {
             add_entry(
                 tree,
@@ -34,8 +47,37 @@ pub(super) fn add_entries(
                 TreeEntry::BlockAttribute(device.clone(), attribute),
             );
         }
-        let number = device.device_number();
+        // Device-mapper disks expose `dm/name` and `dm/uuid`; init's
+        // `FindDmDevice` and ueventd read `/sys/block/dm-<minor>/dm/name` to
+        // correlate the `devices/virtual/block/dm-<minor>` uevent with the
+        // Android name and build `/dev/block/mapper/<name>`.
+        //
+        // Identify dm disks by their `dm-<minor>` disk name (the Linux block
+        // naming convention), NOT by `dm_info_by_number` at tree-build time.
+        // `add_disk` fires this rebuild synchronously *before*
+        // `add_dm_device_with_uuid` inserts the device into the dm registry, so
+        // a registry probe here is always `None` for the device being added and
+        // the `dm/name` file would never be projected. ueventd then reads
+        // `dm/name` after the `add` uevent (which is published after the registry
+        // insert) and gets ENOENT, so the mapper node is missing and libdm's
+        // `WaitForDevice` times out. Projecting the attribute unconditionally for
+        // dm disks makes the file exist deterministically; its content is read
+        // live from the registry at read time (see `read_attribute`), by which
+        // point the entry is present.
+        if device.disk().name().starts_with("dm-") {
+            for (name, attribute) in [
+                ("dm/name", Attribute::DmName),
+                ("dm/uuid", Attribute::DmUuid),
+            ] {
+                add_entry(
+                    tree,
+                    format!("{leaf}/{name}"),
+                    TreeEntry::BlockAttribute(device.clone(), attribute),
+                );
+            }
+        }
         for link in [
+            format!("block/{}", device.disk().name()),
             format!("class/block/{}", device.disk().name()),
             format!("dev/block/{}:{}", number.major(), number.minor()),
         ] {
@@ -53,6 +95,72 @@ pub(super) fn attribute_file(
     device: Arc<block::BlockDevice>,
     attribute: Attribute,
 ) -> Arc<SimpleFile> {
+    // The `uevent` attribute must be writable: Android's
+    // `UeventListener::RegenerateUevents` walks /sys and writes "add" to each
+    // block uevent, then matches the resulting netlink event's `PARTNAME` to
+    // discover `super`/`metadata`/`vbmeta`. A read-only attribute makes init's
+    // `InitDevices` partition wait time out. Writing republishes the partition
+    // uevent through the same netlink pipeline as the GPT scanner.
+    if attribute == Attribute::Uevent {
+        let file = CommandFile::new(move |operation| -> VfsResult<Option<Vec<u8>>> {
+            match operation {
+                SimpleFileOperation::Read => read_attribute(&device, Attribute::Uevent).map(Some),
+                SimpleFileOperation::Write { data, .. } => {
+                    let action = parse_uevent_action(data)?;
+                    let number = device.device_number();
+                    // Device-mapper disks carry DM_NAME/DM_UUID so ueventd
+                    // rebuilds /dev/block/mapper/<name> and by-uuid/<uuid>.
+                    if let Some(info) = fs_block::dm::dm_info_by_number(number) {
+                        let path =
+                            kdevice_uevent::block_devpath(&info.disk_name(), &info.disk_name());
+                        let mut properties = alloc::vec![
+                            ("MAJOR".to_string(), number.major().to_string()),
+                            ("MINOR".to_string(), number.minor().to_string()),
+                            ("DEVNAME".to_string(), info.disk_name()),
+                            ("DEVTYPE".to_string(), "disk".to_string()),
+                            ("DM_NAME".to_string(), info.name.clone()),
+                        ];
+                        if !info.uuid.is_empty() {
+                            properties.push(("DM_UUID".to_string(), info.uuid.clone()));
+                        }
+                        kdevice_uevent::publish_raw(action, &path, "block", &properties);
+                        return Ok(None);
+                    }
+                    let partinfo = fs_block::gpt::partition_info(number);
+                    let partname = partinfo.as_ref().map(|info| info.partname.clone());
+                    // The vbd DEVPATH needs the owning whole-disk name so init's
+                    // FindVbdDevicePrefix matches and ueventd rebuilds by-name.
+                    let parent_disk = partinfo
+                        .map(|info| info.disk_name)
+                        .unwrap_or_else(|| device.disk().name().to_string());
+                    kdevice_uevent::publish_block_uevent(
+                        action,
+                        device.name(),
+                        number.major(),
+                        number.minor(),
+                        partname.as_deref(),
+                        &parent_disk,
+                    );
+                    Ok(None)
+                }
+            }
+        });
+        return SimpleFile::new_regular_with_permission(fs, UEVENT_PERMISSION, file);
+    }
+    if attribute == Attribute::ReadAheadKb {
+        // apexd writes read_ahead_kb when activating APEX loop devices.
+        let file = CommandFile::new(move |operation| -> VfsResult<Option<Vec<u8>>> {
+            match operation {
+                SimpleFileOperation::Read => Ok(Some(b"128\n".to_vec())),
+                SimpleFileOperation::Write { .. } => Ok(None),
+            }
+        });
+        return SimpleFile::new_regular_with_permission(
+            fs,
+            kvfs::NodePermission::from_bits_truncate(0o644),
+            file,
+        );
+    }
     SimpleFile::new_regular_with_permission(fs, READ_ONLY_PERMISSION, move || {
         read_attribute(&device, attribute)
     })
@@ -72,7 +180,49 @@ fn read_attribute(device: &Arc<block::BlockDevice>, attribute: Attribute) -> Vfs
         }
         Attribute::Size => append_line(&device.num_sectors().to_string()),
         Attribute::ReadOnly => append_line(if device.is_read_only() { "1" } else { "0" }),
+        Attribute::Uevent => render_uevent(device),
+        Attribute::ReadAheadKb => append_line("128"),
+        Attribute::DmName => {
+            let name = fs_block::dm::dm_info_by_number(device.device_number())
+                .map(|info| info.name)
+                .unwrap_or_default();
+            append_line(&name)
+        }
+        Attribute::DmUuid => {
+            let uuid = fs_block::dm::dm_info_by_number(device.device_number())
+                .map(|info| info.uuid)
+                .unwrap_or_default();
+            append_line(&uuid)
+        }
     })
+}
+
+/// Renders the block `uevent` attribute, carrying `PARTNAME` for GPT partitions.
+///
+/// This mirrors the netlink uevent the kernel publishes so userspace `ueventd`
+/// can coldboot `/dev/block/by-name/<PARTNAME>` from a sysfs replay.
+fn render_uevent(device: &Arc<block::BlockDevice>) -> Vec<u8> {
+    let number = device.device_number();
+    let mut contents = format!(
+        "MAJOR={}\nMINOR={}\nDEVNAME={}\n",
+        number.major(),
+        number.minor(),
+        device.name(),
+    );
+    match fs_block::gpt::partition_info(number) {
+        Some(partition) => {
+            contents.push_str("DEVTYPE=partition\n");
+            contents.push_str(&format!("PARTNAME={}\n", partition.partname));
+        }
+        None => contents.push_str("DEVTYPE=disk\n"),
+    }
+    if let Some(info) = fs_block::dm::dm_info_by_number(number) {
+        contents.push_str(&format!("DM_NAME={}\n", info.name));
+        if !info.uuid.is_empty() {
+            contents.push_str(&format!("DM_UUID={}\n", info.uuid));
+        }
+    }
+    contents.into_bytes()
 }
 
 fn render_stat(stats: block::BlockIoStats) -> Vec<u8> {

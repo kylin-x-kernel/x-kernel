@@ -339,6 +339,92 @@ pub fn publish_raw(
     publish_object(action, path, subsystem, properties);
 }
 
+/// Publishes a block-device uevent for a whole disk or a scanned GPT partition.
+///
+/// Linux emits `SUBSYSTEM=block` with `DEVTYPE=disk` for a whole disk and
+/// `DEVTYPE=partition` plus `PARTNAME=<name>` for a partition. `ueventd` creates
+/// `/dev/block/by-name/<PARTNAME>` from the partition event; the kernel also
+/// projects those links itself so they exist before userspace starts.
+///
+/// `parent_disk` is the owning whole-disk name (`vda` for both `vda` and its
+/// partition `vda2`). Android first-stage init mounts a tmpfs over `/dev`, so
+/// the kernel's own `by-name` links are hidden and `ueventd` must rebuild them
+/// from these uevents. `init`'s `GetBlockDeviceSymlinks` only recognizes a block
+/// DEVPATH under a platform/PCI/vbd/dm topology; a plain
+/// `/devices/virtual/block/<name>` matches none of them and yields no `by-name`
+/// link. X-Kernel's virtual disks therefore use the Cuttlefish `vbd-<disk>`
+/// convention (`/devices/vbd-vda/block/vda2`), which `FindVbdDevicePrefix`
+/// matches; the global `/dev/block/by-name/<PARTNAME>` link additionally needs
+/// `androidboot.boot_devices=<disk>` on the cmdline. Device-mapper devices keep
+/// the Linux `/devices/virtual/block/dm-<minor>` path (`FindDmDevice`).
+pub fn publish_block_uevent(
+    action: UeventAction,
+    devname: &str,
+    major: u32,
+    minor: u32,
+    partname: Option<&str>,
+    parent_disk: &str,
+) {
+    let path = block_devpath(devname, parent_disk);
+    let mut properties = alloc::vec![
+        ("MAJOR".to_string(), major.to_string()),
+        ("MINOR".to_string(), minor.to_string()),
+        ("DEVNAME".to_string(), devname.to_string()),
+    ];
+    match partname {
+        Some(name) => {
+            properties.push(("DEVTYPE".to_string(), "partition".to_string()));
+            properties.push(("PARTNAME".to_string(), sanitized_property(name)));
+        }
+        None => properties.push(("DEVTYPE".to_string(), "disk".to_string())),
+    }
+    // Emit the PCI-topology uevent FIRST. ueventd rebuilds
+    // /dev/block/pci/pci0000:00/0000:00:NN.0/by-name/<PARTNAME> (fstab.ranchu
+    // resolves metadata through that path) from the PCI DEVPATH
+    // (FindPciDevicePrefix). Empirically ueventd only creates the PCI by-name
+    // link when the PCI event precedes the vbd event for the same device; the
+    // vbd event below then keeps the global /dev/block/by-name links working
+    // (FindVbdDevicePrefix + androidboot.boot_devices=<disk>).
+    if !devname.starts_with("dm-")
+        && let Some((slot, idx)) = virtio_pci_slot(parent_disk)
+    {
+        let pci_path =
+            format!("devices/pci0000:00/0000:00:{slot:02x}.0/virtio{idx}/block/{devname}");
+        publish_object(action, &pci_path, "block", &properties);
+    }
+    publish_object(action, &path, "block", &properties);
+}
+
+/// Returns the sysfs-relative DEVPATH for a block device.
+///
+/// Device-mapper devices use the Linux `devices/virtual/block/dm-<minor>` path
+/// that `init`'s `FindDmDevice` reads (`/sys/.../dm/name`). Other virtual disks
+/// and their GPT partitions use the Cuttlefish `devices/vbd-<disk>/block/<name>`
+/// path that `FindVbdDevicePrefix` matches, so `ueventd` rebuilds
+/// `/dev/block/by-name/<PARTNAME>` after first-stage init overlays `/dev`.
+pub fn block_devpath(devname: &str, parent_disk: &str) -> String {
+    if devname.starts_with("dm-") {
+        format!("devices/virtual/block/{devname}")
+    } else {
+        format!("devices/vbd-{parent_disk}/block/{devname}")
+    }
+}
+
+/// Maps a virtio disk name (`vda`, `vdb`, …) to its emulator PCI slot/index.
+///
+/// Bring-up mapping for the emulator/Cuttlefish virtio-blk slot layout
+/// (`vda`→`0000:00:03.0`); production should read the real PCI topology.
+fn virtio_pci_slot(disk: &str) -> Option<(u8, u8)> {
+    let suffix = disk.strip_prefix("vd")?;
+    let mut chars = suffix.chars();
+    let letter = chars.next()?;
+    if chars.next().is_some() || !letter.is_ascii_lowercase() {
+        return None;
+    }
+    let idx = letter as u8 - b'a';
+    Some((3 + idx, idx))
+}
+
 fn publish_object(
     action: UeventAction,
     path: &str,

@@ -29,6 +29,7 @@ klogger.workspace = true
 kvfs.workspace = true
 kuaccess.workspace = true
 kprocess.workspace = true
+ksync.workspace = true
 posix-types.workspace = true
 unittest.workspace = true
 unittest_support.workspace = true

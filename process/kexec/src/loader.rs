@@ -32,6 +32,13 @@ const SCRIPT_RECURSION_MAX: usize = 4;
 const ELF_HEADER_READ_SIZE: usize = 4096;
 const INTERPRETER_PATH_MAX: usize = 4096;
 
+/// Conservative `AT_MINSIGSTKSZ` value (bytes). Upper bound on the signal
+/// frame including FP/SIMD state on the supported 64-bit architectures; a
+/// larger value only over-allocates the alternate signal stack, never
+/// overflows it. Replace with an exact per-arch frame size when the signal
+/// layout is finalized.
+const MIN_SIGNAL_STACK_SIZE: usize = 8192;
+
 pub(super) fn mapping_flags(flags: xmas_elf::program::Flags) -> MappingFlags {
     let mut mapping_flags = MappingFlags::USER;
     if flags.is_read() {
@@ -772,6 +779,13 @@ fn map_prepared_image(
 
     ksignal::map_signal_trampoline(uspace)?;
 
+    // The built-in vDSO is mapped at the fixed address published as
+    // AT_SYSINFO_EHDR (see initial_aux_vector). Like the signal trampoline it is
+    // required: a failure aborts exec rather than leaving a dangling auxv entry.
+    if super::vdso::has_builtin() {
+        super::vdso::map_builtin(uspace)?;
+    }
+
     map_elf(uspace, executable_bias, &prepared.executable, view)?;
     if let (Some(interpreter), Some(interpreter_bias)) = (
         prepared.interpreter.as_ref(),
@@ -827,7 +841,23 @@ fn initial_aux_vector(
         // the `times(2)` clock tick rate. Advertise a baseline HWCAP2 until
         // the architecture HAL exposes a separate bitmap.
         AuxEntry::new(AuxType::HWCAP2, 0),
+        // Minimum signal-stack size. glibc/bionic size their alternate signal
+        // stack from this; publishing a value smaller than the real signal
+        // frame would overflow the stack during delivery. This is a
+        // conservative upper bound covering the FP/SIMD signal frame on the
+        // supported 64-bit architectures (Linux computes it from the exact
+        // frame layout; a larger value only wastes a little altstack).
+        AuxEntry::new(AuxType::MINSIGSTKSZ, MIN_SIGNAL_STACK_SIZE),
     ];
+    // The built-in vDSO is mapped at this fixed address by map_prepared_image.
+    // Publishing it here (before installation) is safe because the address is
+    // fixed and the mapping is required, so the two cannot disagree.
+    if super::vdso::has_builtin() {
+        auxv.push(AuxEntry::new(
+            AuxType::SYSINFO_EHDR,
+            super::vdso::builtin_vaddr(),
+        ));
+    }
     if let Some(interpreter_bias) = layout.interpreter_bias() {
         auxv.push(AuxEntry::new(AuxType::BASE, interpreter_bias));
     }
@@ -1092,6 +1122,12 @@ pub(super) fn map_initial_stack_and_heap(
 
     debug!("Mapping user stack: {ustack_start:#x?} -> {ustack_top:#x?}");
 
+    // Linux places the main stack at the very top of the user address space
+    // (STACK_TOP = TASK_SIZE - page gap) with nothing mapped above it. Match
+    // that exactly: the stack VMA ends at USER_STACK_TOP and bionic derives the
+    // main-thread stack top from that end. No extension/guard above the top —
+    // any mapped VMA above STACK_TOP raises the end bionic probes and causes a
+    // non-temporal memset overshoot fault.
     uspace.map(
         ustack_start,
         kaddr_layout::USER_STACK_SIZE,

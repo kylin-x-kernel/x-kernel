@@ -170,6 +170,22 @@ object owner
 - Not applicable to interrupt context.
 - Callers must complete validation of user input at the syscall, loader, or kernel VM boundary.
 
+### Direct-reclaim throttle hook
+
+`src/direct_reclaim.rs` owns a once-published provider hook (`DirectReclaimProvider`,
+a function pointer) called at the entry of `MmUserHandle::resolve_page_fault`,
+before the fault loop serializes on the MM mutex. The pressure/reclaim layer
+(`kpsi`) installs the provider; `memspace` does not depend on `kpsi`. With no
+provider installed the hook costs one `Acquire` load and a branch, so a kernel
+without PSI pays no reclaim cost on the fault path.
+
+The provider runs in sleepable task context without the MM mutex or a non-sleepable
+lock and may take mapping locks to reclaim. It owns any PSI stall mark: it takes
+`ktask::stall_guard(Memory)` only when it actually performs a direct-reclaim pass
+(when the faulting task's memcg is over `memory.high`), so a fault that needs no
+reclaim is never billed. The hook is a throttle point, not a charge path; it never
+blocks indefinitely.
+
 ## Algorithm Flow
 
 ### VMA lookup
@@ -280,6 +296,20 @@ FaultInput
 - file-range `BusError`;
 - out of memory;
 - no progress / failed.
+
+The task-context entry `MmUserHandle::resolve_page_fault` loops on `Retry`: it
+releases the MM mutex and calls the backing runtime's `wait_for_fault` (file
+read-in/write admission) before re-looking-up the VMA. That admission wait is a
+block-I/O stall, so it takes `ktask::stall_guard(StallResource::Io)` for PSI
+(inert when PSI is off; idempotent with the page-cache folio Io mark). This fault
+path does **not** perform direct reclaim, so there is no Memory stall to sample
+here; a future direct-reclaim wait would take `stall_guard(Memory)`.
+
+A killable admission wait interrupted by a pending fatal signal returns
+`PageFaultOutcome::Interrupted` (Linux `VM_FAULT_RETRY` with
+`fatal_signal_pending`), not `Failed`: the user-return tail then delivers the
+fatal signal cleanly instead of raising a spurious `SIGSEGV` ahead of the
+`SIGKILL`. Only non-interrupt admission errors map to `Failed`.
 
 ### Object-driven invalidate
 

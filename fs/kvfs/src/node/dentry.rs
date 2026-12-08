@@ -167,6 +167,12 @@ struct DentryInner {
     children: Mutex<HashMap<String, Weak<DentryInner>>>,
 }
 
+impl Drop for DentryInner {
+    fn drop(&mut self) {
+        crate::diag::dentry_drop();
+    }
+}
+
 impl DentryInner {
     fn new(
         flags: DentryFlags,
@@ -174,6 +180,7 @@ impl DentryInner {
         parent: Option<Dentry>,
         name: String,
     ) -> Self {
+        crate::diag::dentry_alloc();
         let super_block = Once::new();
         let operations = Once::new();
         if let Some(parent_super_block) = parent.as_ref().and_then(Dentry::super_block) {
@@ -523,6 +530,27 @@ impl Dentry {
     /// Returns this dentry's flags.
     pub(crate) fn dentry_flags(&self) -> DentryFlags {
         *self.0.flags.lock()
+    }
+
+    /// Returns whether the superblock dcache is this dentry's only strong owner.
+    ///
+    /// Cache-shrinker predicate mirroring Linux's unused-dentry LRU eligibility
+    /// (`d_lockref.count == 0`): a live child pins its parent through
+    /// `location.parent`, and open files, paths and mount roots hold their own
+    /// references, so a count of one means only the dcache retains the entry and
+    /// it can be evicted without disturbing any user.
+    pub(crate) fn is_dcache_only(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    /// Returns whether the dcache shrinker may select this entry for eviction.
+    ///
+    /// Cheap selection predicate evaluated under the superblock dcache lock:
+    /// dcache-only ownership and not intentionally persistent. Inode-level
+    /// reclaimability (dirty data, backing store) is decided by the shrinker
+    /// after the entry leaves the dcache lock, so no inode lock nests here.
+    pub(crate) fn is_shrinkable(&self) -> bool {
+        self.is_dcache_only() && !self.dentry_flags().contains(DentryFlags::PERSISTENT)
     }
 
     fn operations(&self) -> Option<&'static dyn DentryOperations> {

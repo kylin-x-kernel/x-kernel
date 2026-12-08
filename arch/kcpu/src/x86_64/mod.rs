@@ -24,6 +24,8 @@ pub use boot::init_trap;
 
 mod excp;
 
+pub mod g43wp;
+
 pub mod userspace;
 
 pub use self::ctx::{ExceptionContext as TrapFrame, ExceptionContext, FxStateBlock, TaskContext};

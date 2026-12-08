@@ -65,6 +65,7 @@ unittest::path_mod_test!(
 pub mod capability;
 mod cgroup;
 mod credentials;
+mod exit_hook;
 /// Job-control query and mutation targets.
 pub mod job_control;
 mod lifecycle;
@@ -75,6 +76,7 @@ mod process;
 mod process_domain;
 /// Process and thread exit lifecycle owner operations.
 pub mod process_exit;
+mod process_files;
 mod process_group;
 mod process_runtime;
 /// Process-directed signal delivery and target resolution.
@@ -88,6 +90,8 @@ mod publication;
 pub mod resource_limits;
 /// Scheduler-facing task, process, and group resolution.
 pub mod scheduler;
+/// SELinux personality lifecycle hooks (permissive, feature-gated).
+pub mod selinux_hooks;
 mod session;
 mod stat;
 /// System-wide observable process/task views.
@@ -104,12 +108,24 @@ pub use cgroup::{
     cgroup_member_process_ids, current_cgroup, current_memcg, migrate_cgroup_process,
 };
 pub use credentials::{current_cred, current_real_cred};
+pub use exit_hook::{ExitHook, notify_process_exit, register_exit_hook, unregister_exit_hook};
 pub use kidentity::{PidHandle as PidIdentity, PidNamespace};
 pub use pidfd::PidFd;
 pub use posix_types::{Pid, Tid};
 pub use process::{
     ExecFsGuard, LiveAddressSpace, Process, ProcessExecUpdate, ProcessExitPublication, init_proc,
 };
+pub use process_files::{close_fd_in_process, install_fd_in_process, lookup_fd_in_process};
+
+/// Looks up a published task by its initial-namespace TID.
+///
+/// Subsystems that lend scheduling priority across threads (for example the
+/// Android Binder driver's priority inheritance) use this to reach the target
+/// task's nice value and run queue. Returns `NoSuchProcess` if the TID is not
+/// live.
+pub fn task_by_tid(tid: Tid) -> kerrno::KResult<ktask::KtaskRef> {
+    lookup::task(tid)
+}
 pub use process_group::ProcessGroup;
 pub(crate) use process_group::ProcessGroupMemberSlot;
 pub use process_runtime::{
@@ -124,10 +140,11 @@ pub use stat::TaskStat;
 pub use tee_task_iface::{TeeSessionCtxTrait, TeeTaCtx};
 pub use thread::{
     AsThread, CurrentFiles, CurrentThread, NiceValue, PagefaultGuard, PreparedUserClone,
-    SchedulerParameters, SeccompContext, Thread, current_files, current_fs_context,
-    current_thread_cpu_clock, current_user_mm_id, current_user_pid, current_user_ppid,
-    current_user_process, current_user_process_address_space, current_user_process_fs_context,
-    current_user_thread, current_user_tid, try_current_user_process, with_current_user_thread,
+    REG_ORIG_RAX, REG_RIP, REG_RSP, SIGINFO_SLOTS, SchedulerParameters, SeccompContext, Thread,
+    USER_REGS_SLOTS, current_files, current_fs_context, current_thread_cpu_clock,
+    current_user_mm_id, current_user_pid, current_user_ppid, current_user_process,
+    current_user_process_address_space, current_user_process_fs_context, current_user_thread,
+    current_user_tid, try_current_user_ids, try_current_user_process, with_current_user_thread,
 };
 pub(crate) use thread::{PrevCputime, TaskCputime, ThreadGroupCputimer};
 pub use timer_delivery::{

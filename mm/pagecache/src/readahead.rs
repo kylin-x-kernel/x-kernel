@@ -49,7 +49,10 @@ impl MappingPages {
                 }
                 Err(_) => break,
             };
-            batch.push(Arc::new(folio));
+            let arc = Arc::new(folio);
+            // SAFETY: freshly created folio, sole Arc, not yet shared.
+            unsafe { crate::Folio::arm_self(&arc) };
+            batch.push(arc);
         }
         let count = batch.len();
         if count == 0 {

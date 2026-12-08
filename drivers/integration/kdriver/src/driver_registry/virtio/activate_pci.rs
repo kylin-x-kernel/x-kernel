@@ -60,24 +60,47 @@ fn activate_virtio_pci(
         }
     }
 
-    // Re-open the bus to get a `PciRoot` for `probe_pci_device`. The ECAM
-    // mapping is idempotent (`memspace::iomap_device` returns the cached
-    // mapping) and `configure_pci_device_if_needed` is a no-op because BAR
-    // configuration was already performed during PCI bus discovery.
-    let mut pci_bus = PciBus::new(crate::bus::pci_support::pci_cam_kind()).map_err(|err| {
-        log::warn!("virtio PCI activate: PciBus::new failed: {:?}", err);
-        DriverError::Io
-    })?;
     let bdf = DeviceFunction {
         bus: bus_nr,
         device: dev_nr,
         function,
     };
 
-    let (root, config) = pci_bus.parts_mut();
+    // Re-open the bus to get a `PciRoot` for `probe_pci_device`. The ECAM
+    // mapping is idempotent (`memspace::iomap_device` returns the cached
+    // mapping) and `configure_pci_device_if_needed` is a no-op because BAR
+    // configuration was already performed during PCI bus discovery. ranchu/
+    // i440fx machines use the port-I/O CAM instead of ECAM.
+    #[cfg(target_arch = "x86_64")]
+    if pci::pci_uses_portio() {
+        let bus = pci::PciBus::<pci::PortIoCam>::new_portio().map_err(|err| {
+            log::warn!(
+                "virtio PCI activate: port-I/O PciBus::new failed: {:?}",
+                err
+            );
+            DriverError::Io
+        })?;
+        return activate_virtio_pci_bus(ctx, device_kind, device, bdf, bus);
+    }
+    let bus = PciBus::new(crate::bus::pci_support::pci_cam_kind()).map_err(|err| {
+        log::warn!("virtio PCI activate: PciBus::new failed: {:?}", err);
+        DriverError::Io
+    })?;
+    activate_virtio_pci_bus(ctx, device_kind, device, bdf, bus)
+}
+
+/// CAM-generic virtio PCI probe + dispatch shared by the ECAM and port-I/O paths.
+fn activate_virtio_pci_bus<B: crate::bus::pci_backend::PciBusAccess>(
+    ctx: &kdevice::ProbeContext<'_>,
+    device_kind: DeviceKind,
+    device: &DeviceObject,
+    bdf: pci::DeviceFunction,
+    mut bus: B,
+) -> DriverResult<VirtioBindingData> {
+    let (root, config) = bus.parts_mut();
     crate::bus::pci_support::configure_pci_device_if_needed(root, bdf)?;
     let dev_info = root
-        .enumerate_bus(bus_nr)
+        .enumerate_bus(bdf.bus)
         .find(|(b, _)| *b == bdf)
         .map(|(_, info)| info)
         .ok_or(DriverError::BadState)?;
@@ -86,7 +109,7 @@ fn activate_virtio_pci(
     #[cfg(not(target_arch = "x86_64"))]
     let intx_host = crate::bus::firmware_host();
 
-    let probed = virtio::probe_pci_device::<super::glue::VirtIoHalImpl, pci::MmioCam<'static>>(
+    let probed = virtio::probe_pci_device::<super::glue::VirtIoHalImpl, B::Cam>(
         root,
         bdf,
         &dev_info,
@@ -105,7 +128,7 @@ fn activate_virtio_pci(
         Err(virtio::PciProbeError::NotVirtio) => return Err(DriverError::Unsupported),
         Err(virtio::PciProbeError::Transport) => return Err(DriverError::Io),
         Err(virtio::PciProbeError::NoInterrupt) => {
-            return Err(no_interrupt_error(device.as_ref(), device_kind));
+            return Err(no_interrupt_error(device, device_kind));
         }
     };
 

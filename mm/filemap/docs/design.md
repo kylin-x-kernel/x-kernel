@@ -118,11 +118,20 @@ kvfs::AddressSpace::truncate_setsize()
 The crate root intentionally exposes only:
 
 - `FileMmapRequest`
+- `FileMmapOutcome`
 - `mmap_shared_file()`
 - `mmap_private_file()`
 - `new_file_private_vma()`
 
 Callers must not depend on runtime internals.
+
+`FileMmapOutcome { vma, runtime, populate }` carries the VMA the syscall layer
+installs plus a populate hint. `FileMapper` implements the device-facing
+`MmapMapper` hooks `start()`/`length()` (the syscall-resolved range),
+`map_binder_arena()` (shared-anonymous runtime + read-only/DontCopy/populate
+overrides) and `map_backing_file(file, max_prot_bits)` (ashmem backing swap +
+protection-mask cap). `mmap_file` applies the recorded overrides and backing
+file metadata when it builds the VMA.
 
 ## Key Flows
 
@@ -149,10 +158,19 @@ sys_mmap
 5. Otherwise the runtime materializes a folio through inode-owned
    `kvfs::AddressSpace` and maps the folio into the page table.
 6. Shared writable mappings initially install the PTE without write permission.
-   The first write fault enters `kvfs::VfsFile::page_mkwrite()`, which
+   The first write fault enters `kvfs::VfsFile::page_mkwrite_nonblocking()`, which
    takes the address-space invalidate lock shared, locks the target folio,
    rechecks EOF, invokes the filesystem preparation callback, marks the folio
    dirty, and only then remaps the PTE writable.
+   Both the shared read fault (`with_folio_or_create_nonblocking`) and the write
+   fault use the nonblocking folio access because the demand fault runs under the
+   address-space (`MmSpace`) mutex: a busy or non-uptodate folio returns
+   `WouldBlock` (Linux `VM_FAULT_RETRY`) rather than blocking under that mutex.
+   `MmSpace` then releases the mutex and calls `wait_for_fault(page_index)`, which
+   completes the folio read-in through `AddressSpace::wait_for_read_in` and waits
+   for shared-write admission outside the mutex, then re-faults. This breaks the
+   folio-lock ↔ address-space-mutex ABBA. `page_index` is the backing-object page
+   index of the faulting address, threaded through `fault_retry_runtime`.
 7. `mprotect(PROT_WRITE)` updates VMA permissions but keeps existing shared
    file PTEs write-protected, so write-fault dirty tracking is preserved.
 8. For shmem/memfd files, `F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE` reject new

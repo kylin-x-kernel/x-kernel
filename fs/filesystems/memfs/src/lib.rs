@@ -31,7 +31,8 @@ use kvfs::{
     InodeOperations, InodeSymlinkOperations, Kiocb, LockedDentry, Metadata, MetadataUpdate,
     NodeFlags, NodePermission, NodeType, StatFs, SuperBlock, SuperBlockFlags, SuperBlockOperations,
     Umode, VfsError, VfsFile, VfsInode, VfsInodeInit, VfsResult, WriteBeginRequest,
-    WriteEndRequest, WriteReservation, get_tree_nodev, inode_init_owner,
+    WriteEndRequest, WriteReservation, XattrName, XattrNameRef, XattrNameSink, XattrSetFlags,
+    get_tree_nodev, inode_init_owner,
     libfs::{simple_getattr, simple_rename, simple_statfs, simple_write_end},
 };
 use pagecache::{CacheResidency, FolioRead};
@@ -455,6 +456,9 @@ struct Inode {
     /// mqueue provider presents an empty read-only directory until queues
     /// exist); child-creating operations answer `EPERM`.
     sealed: core::sync::atomic::AtomicBool,
+    /// In-memory extended attributes (Linux tmpfs stores `security.*` labels
+    /// here; bionic `fsetxattr(security.selinux)` on property area files).
+    xattrs: Mutex<alloc::collections::BTreeMap<alloc::vec::Vec<u8>, alloc::vec::Vec<u8>>>,
 }
 
 impl Inode {
@@ -505,6 +509,7 @@ impl Inode {
             content,
             private: Mutex::default(),
             sealed: core::sync::atomic::AtomicBool::new(false),
+            xattrs: Mutex::default(),
         });
         entry.insert(());
         drop(inode_numbers);
@@ -791,6 +796,62 @@ impl InodeOperations for MemoryNode {
             metadata.ctime = ctime;
         }
         Ok(update)
+    }
+
+    fn get_xattr(
+        &self,
+        _dentry: &Dentry,
+        _inode: &VfsInode,
+        name: &XattrName,
+    ) -> VfsResult<alloc::vec::Vec<u8>> {
+        self.inode
+            .xattrs
+            .lock()
+            .get(name.as_bytes())
+            .cloned()
+            .ok_or_else(|| VfsError::from(kerrno::LinuxError::ENODATA))
+    }
+
+    fn list_xattrs(
+        &self,
+        _dentry: &Dentry,
+        _inode: &VfsInode,
+        sink: &mut dyn XattrNameSink,
+    ) -> VfsResult<()> {
+        let xattrs = self.inode.xattrs.lock();
+        for name in xattrs.keys() {
+            sink.emit(XattrNameRef::new(name)?)?;
+        }
+        Ok(())
+    }
+
+    fn set_xattr(
+        &self,
+        _dentry: &Dentry,
+        _inode: &VfsInode,
+        name: &XattrName,
+        value: &[u8],
+        flags: XattrSetFlags,
+    ) -> VfsResult<()> {
+        let mut xattrs = self.inode.xattrs.lock();
+        let exists = xattrs.contains_key(name.as_bytes());
+        if flags.contains(XattrSetFlags::CREATE) && exists {
+            return Err(VfsError::AlreadyExists);
+        }
+        if flags.contains(XattrSetFlags::REPLACE) && !exists {
+            return Err(VfsError::from(kerrno::LinuxError::ENODATA));
+        }
+        xattrs.insert(name.as_bytes().to_vec(), value.to_vec());
+        Ok(())
+    }
+
+    fn remove_xattr(&self, _dentry: &Dentry, _inode: &VfsInode, name: &XattrName) -> VfsResult<()> {
+        self.inode
+            .xattrs
+            .lock()
+            .remove(name.as_bytes())
+            .map(|_| ())
+            .ok_or_else(|| VfsError::from(kerrno::LinuxError::ENODATA))
     }
 }
 

@@ -1,0 +1,21 @@
+menu "Android SELinux"
+
+config KFEAT_AOSP_SELINUX
+    bool "Android SELinux personality (permissive)"
+    depends on KFEAT_FS
+    default n
+    help
+      Enable the Android SELinux personality (crate `kselinux`): SID
+      interning, process/thread/socket security contexts, /proc/<pid>/attr
+      data, selinuxfs nodes, CIL policy parsing, file labels from
+      security.selinux xattrs, and exec domain transitions.
+
+      This milestone is permissive: contexts and transitions are tracked and
+      reported, but no access is ever denied. Enforcing (AVC + full class/perm
+      coverage) is a later milestone. The LSM hook call sites in kvfs,
+      kprocess, knet and kbinder are wired by the integration phase; see
+      aosp/kselinux/WIRING.md.
+
+      Say N unless you are developing the Android SELinux stack.
+
+endmenu

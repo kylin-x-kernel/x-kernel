@@ -22,7 +22,104 @@ use ktask::completion::CompletionWait;
 
 use super::{Folio, LOCKED, WRITEBACK};
 
-const WAITERS: u8 = 4;
+// G43: WAITERS must not alias any folio state bit. It previously shared bit 4
+// with `REFERENCED`, so reclaim's `take_referenced` cleared the wait hint while a
+// waiter was enrolled and `mark_referenced` set it spuriously. Bit 6 is free
+// (LOCKED=1, WRITEBACK=2, REFERENCED=4, DIRTY=8, INVALIDATED=16, UPTODATE=32).
+const WAITERS: u8 = 64;
+
+// G59: track in-flight Locked-bit waits so the folio-read-watchdog can name a
+// folio that wedges a waiter even when the abandoning read-init token is not in
+// READ_LOCKS (e.g. a page_mkwrite read-in whose owner died mid-bio). Gated by
+// `xkernel.foliostuck=1`; the registry is only populated when the gate is on, so
+// the hot path pays one relaxed load when disabled.
+static STUCK_TRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static STUCK_CHECKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+ksync::static_lock! {
+    static STUCK_WAITS: SpinNoIrq<alloc::vec::Vec<(u64, usize, u64)>> =
+        SpinNoIrq::new(alloc::vec::Vec::new());
+}
+
+fn stuck_trace_enabled() -> bool {
+    if !STUCK_CHECKED.load(Ordering::Relaxed) {
+        let on = khal::cmdline()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .any(|arg| arg == "xkernel.foliostuck=1");
+        STUCK_TRACE.store(on, Ordering::Relaxed);
+        STUCK_CHECKED.store(true, Ordering::Relaxed);
+    }
+    STUCK_TRACE.load(Ordering::Relaxed)
+}
+
+/// Dumps Locked-bit waits older than `min_age_ns` (index, address, age). Called
+/// from the folio-read-watchdog sweep so a permanently-parked waiter (whose
+/// post-park FOLIOWAIT dump never fires) is still named.
+pub(crate) fn dump_stuck_waits(min_age_ns: u64) {
+    if !stuck_trace_enabled() {
+        return;
+    }
+    let now = khal::time::monotonic_time_nanos();
+    let waits = STUCK_WAITS.lock();
+    for (index, address, since) in waits.iter() {
+        let age = now.saturating_sub(*since);
+        if age >= min_age_ns {
+            log::warn!(
+                "FOLIOWAITSTUCK index={} addr={:#x} age_ms={}",
+                index,
+                address,
+                age / 1_000_000
+            );
+        }
+    }
+}
+
+struct StuckWaitRegistration {
+    address: usize,
+}
+
+impl Drop for StuckWaitRegistration {
+    fn drop(&mut self) {
+        if stuck_trace_enabled() {
+            STUCK_WAITS
+                .lock()
+                .retain(|(_, addr, _)| *addr != self.address);
+        }
+    }
+}
+
+/// G59: combined registration of a `Locked` folio wait with the stuck-wait
+/// diagnostic registry and the abandoned-lock watchdog. Both guards remove their
+/// entries when the wait ends. Factored out of `wait_for_bit` to keep it within
+/// the line budget.
+struct LockedWaitTracking {
+    _stuck: Option<StuckWaitRegistration>,
+    _wait: Option<super::WaitLockReg>,
+}
+
+fn track_locked_wait(
+    folio: &Folio,
+    bit: FolioWaitBit,
+    address: usize,
+    since: u64,
+) -> LockedWaitTracking {
+    if bit != FolioWaitBit::Locked {
+        return LockedWaitTracking {
+            _stuck: None,
+            _wait: None,
+        };
+    }
+    let stuck = if stuck_trace_enabled() {
+        STUCK_WAITS.lock().push((folio.index, address, since));
+        Some(StuckWaitRegistration { address })
+    } else {
+        None
+    };
+    LockedWaitTracking {
+        _stuck: stuck,
+        _wait: super::note_wait_lock(folio),
+    }
+}
 
 // Per-wait progress, separate from the folio's state and the task wake latch.
 const WOKEN: u8 = 1;
@@ -164,10 +261,17 @@ impl Folio {
         if bit.try_complete(self) {
             return true;
         }
+        // Both waits are block-I/O stalls: the content lock is held across
+        // read-in, and the writeback bit is held across writeout. The guard
+        // spans every retry below, so the whole wait is billed once.
+        let _stall = ktask::stall_guard(ktask::StallResource::Io);
         let address = core::ptr::from_ref(self) as usize;
         let waiter = pin!(FolioWaiter::new(address, bit, task_wait.notifier()));
         let registration = FolioWaitRegistration(waiter.as_ref());
         let mut retries = LOCK_RETRY_BUDGET;
+        let stall_start_ns = khal::time::monotonic_time_nanos();
+        let _tracking = track_locked_wait(self, bit, address, stall_start_ns);
+        let mut stall_dumped = false;
         #[cfg(feature = "stats")]
         let mut counted_contention = false;
         #[cfg(feature = "stats")]
@@ -200,6 +304,21 @@ impl Folio {
             // link access; a notified entry was removed before reenrollment.
             let entry = unsafe { UnsafeRef::from_raw(&*waiter) };
             entries.push_back(entry);
+            #[cfg(unittest)]
+            wait_unittest::observe_post_enroll(self, bit);
+            // G60: recheck AFTER enrollment under the bucket lock. The
+            // pre-enroll recheck runs outside the lock, so a wake racing it
+            // finds no enrolled waiter and is lost (FOLIOSTUCK locked=0
+            // stranded waiter). Under the lock a completion either precedes
+            // this recheck or follows enrollment (wake finds this waiter).
+            self.flags.fetch_or(WAITERS, Ordering::Relaxed);
+            if bit.try_complete(self) {
+                // SAFETY: bucket lock held since push_back, so this is the back
+                // entry; remove() unlinks it (registration drop sees unlinked).
+                entries.back_mut().remove();
+                drop(entries);
+                return true;
+            }
             drop(entries);
             #[cfg(unittest)]
             match bit {
@@ -228,6 +347,14 @@ impl Folio {
                         WaitMode::Uninterruptible => task_wait.park_lock(address, on_block),
                         WaitMode::Killable => task_wait.park_lock_killable(address, on_block),
                     };
+                    if !stall_dumped
+                        && bit == FolioWaitBit::Locked
+                        && khal::time::monotonic_time_nanos().saturating_sub(stall_start_ns)
+                            > 3_000_000_000
+                    {
+                        stall_dumped = true;
+                        self.dump_locked_stall(address, waiter.as_ref());
+                    }
                     continue;
                 }
                 #[cfg(unittest)]
@@ -246,10 +373,43 @@ impl Folio {
         }
     }
 
+    /// G43: name the exact wedge state of a Locked waiter parked past 3s — folio
+    /// flags, the waiter's progress, and whether it is still enrolled in its
+    /// bucket. locked=0+enrolled+progress0 = lost wake; locked=1 = holder not
+    /// unlocking; unlinked = removed without re-enrollment.
+    fn dump_locked_stall(&self, address: usize, waiter: Pin<&FolioWaiter>) {
+        let flags = self.flags.load(Ordering::Acquire);
+        let waiter_ptr: *const FolioWaiter = &*waiter;
+        let linked = wait_queue(address)
+            .entries
+            .lock()
+            .iter()
+            .any(|w| core::ptr::eq(w, waiter_ptr));
+        log::warn!(
+            "FOLIOWAIT stall index={} addr={:#x} >3s flags={:#x} locked={} uptodate={} waiters={} \
+             progress={:#x} enrolled={}",
+            self.index,
+            address,
+            flags,
+            flags & LOCKED != 0,
+            flags & super::UPTODATE != 0,
+            flags & WAITERS != 0,
+            waiter.progress.load(Ordering::Acquire),
+            linked,
+        );
+        super::read_parts::dump_stale_parts(1_000_000_000);
+    }
+
     pub(super) fn clear_bit_and_wake(&self, bit: FolioWaitBit) {
-        if self.clear_bit(bit) {
-            self.wake_waiters(bit);
-        }
+        // G43: always walk the wait bucket after clearing the bit instead of
+        // trusting the relaxed WAITERS hint. The hint can be stale-clear while a
+        // waiter is enrolled (a prior wake cleared it, or the hint RMW raced
+        // enrollment), so a hint-gated wake strands the waiter until the watchdog
+        // rescues it seconds later — long enough to trip the Android Watchdog.
+        // Walking the bucket under its lock is race-free: an enrolled waiter is
+        // either woken here or its post-enroll recheck acquires the freed bit.
+        self.clear_bit(bit);
+        self.wake_waiters(bit);
     }
 
     // Return the hint from the clearing RMW: enrollment either precedes it,
@@ -274,18 +434,23 @@ impl Folio {
                 continue;
             }
             let mut progress = waiter.progress.load(Ordering::Relaxed);
-            if bit == FolioWaitBit::Locked {
-                // Fast-path lockers do not take the bucket lock. If one won,
-                // keep this waiter's position and let its unlock try again.
-                if progress & HANDOFF != 0 {
-                    if !self.acquire_lock() {
-                        return;
-                    }
-                    progress |= GRANTED;
-                } else if self.flags.load(Ordering::Relaxed) & LOCKED != 0 {
+            if bit == FolioWaitBit::Locked && progress & HANDOFF != 0 {
+                // A handoff waiter is granted ownership by the next unlock that
+                // finds the bit clear. If a fast-path locker barged, keep this
+                // waiter's position and let that unlock grant it.
+                if !self.acquire_lock() {
                     return;
                 }
+                progress |= GRANTED;
             }
+            // G43: a non-handoff waiter is always woken, even when a fast-path
+            // locker re-set LOCKED after `clear_bit`. It must wake to re-check
+            // `acquire_lock`, burn a retry, and eventually reach HANDOFF. The old
+            // early return deferred its wake to the current holder, but a
+            // progress=0 waiter that never wakes never burns retries toward
+            // HANDOFF: continuous fast-path barging stranded it parked forever
+            // (folio read-in waiter wedge → Android Watchdog). Waking it lets the
+            // bounded retry budget transfer ownership instead.
             // A handoff acquires the previous owner's Release before this
             // Release publishes ownership to the waiter's Acquire load.
             waiter.progress.store(progress | WOKEN, Ordering::Release);

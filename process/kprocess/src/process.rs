@@ -161,6 +161,15 @@ pub struct Process {
     /// [`Process::has_only_in_process_workers`] can reject a snapshot taken
     /// across a worker-count change.
     in_process_worker_epoch: AtomicU32,
+    /// Tracees this process (as a ptrace tracer) has attached via
+    /// `PTRACE_SEIZE`/`ATTACH`. Linux reparents a tracee to its tracer for wait
+    /// purposes; `waitpid` scans this list for ptrace signal-stops alongside the
+    /// real children. Guarded by its own spin lock (independent of the
+    /// process-domain child relation).
+    ptrace_children: SpinNoIrq<Vec<Arc<Process>>>,
+    /// Fired when an attached tracee enters a ptrace signal-stop, waking the
+    /// tracer's `waitpid`.
+    ptrace_child_event: Arc<kpoll::PollSet>,
 }
 
 impl Process {
@@ -172,6 +181,65 @@ impl Process {
     /// [`Process::visible_pid`].
     pub fn pid(&self) -> Pid {
         self.leader_task_number.root_nr()
+    }
+
+    /// Registers `tracee` as a ptrace child of this tracer and wakes any wait.
+    ///
+    /// Idempotent: attaching an already-attached tracee is a no-op. Linux
+    /// reparents the tracee to the tracer for wait purposes; here the tracee is
+    /// added to a parallel ptrace-child list scanned by `waitpid`.
+    pub fn attach_ptrace_child(&self, tracee: &Arc<Process>) {
+        let mut children = self.ptrace_children.lock();
+        if !children.iter().any(|c| Arc::ptr_eq(c, tracee)) {
+            children.push(tracee.clone());
+        }
+        drop(children);
+        self.ptrace_child_event.wake();
+    }
+
+    /// Removes `tracee` from this tracer's ptrace-child list (`PTRACE_DETACH`).
+    pub fn detach_ptrace_child(&self, tracee: &Arc<Process>) {
+        self.ptrace_children
+            .lock()
+            .retain(|c| !Arc::ptr_eq(c, tracee));
+    }
+
+    /// Releases every tracee this process attached, as Linux does when a tracer
+    /// exits: each tracee is detached (tracer cleared) and woken from any ptrace
+    /// signal-stop so it cannot remain parked forever waiting for a dead tracer.
+    ///
+    /// Called from the tracer's exit path. The tracee's resume path observes the
+    /// cleared tracer and either terminates on its pending fatal signal or
+    /// continues, matching Linux `ptrace_exit`/`__ptrace_detach`.
+    pub fn release_ptrace_children(&self) {
+        let children: Vec<Arc<Process>> = self.ptrace_children.lock().drain(..).collect();
+        for tracee in children {
+            for tid in tracee.threads() {
+                if let Ok(task) = crate::task_by_tid(tid)
+                    && let Some(thr) = task.try_as_thread()
+                    && thr.ptrace_tracer() != 0
+                {
+                    thr.set_ptrace_tracer(0);
+                    thr.clear_ptrace_stop();
+                    thr.wake_ptrace_resume();
+                }
+            }
+        }
+    }
+
+    /// Returns a snapshot of this tracer's attached ptrace children.
+    pub fn ptrace_children(&self) -> Vec<Arc<Process>> {
+        self.ptrace_children.lock().clone()
+    }
+
+    /// Returns the event fired when an attached tracee ptrace-stops.
+    pub fn ptrace_child_event(&self) -> &Arc<kpoll::PollSet> {
+        &self.ptrace_child_event
+    }
+
+    /// Wakes the tracer's `waitpid` (a tracee entered a ptrace signal-stop).
+    pub fn wake_ptrace_child_event(&self) {
+        self.ptrace_child_event.wake();
     }
 
     /// Returns the PID the leader reports through `getpid(2)`: its number in
@@ -617,6 +685,8 @@ impl Process {
             pid_publication_slot: SpinNoIrq::new(None),
             in_process_workers: AtomicU32::new(0),
             in_process_worker_epoch: AtomicU32::new(0),
+            ptrace_children: SpinNoIrq::new(Vec::new()),
+            ptrace_child_event: Arc::new(kpoll::PollSet::new()),
         })
     }
 
@@ -738,7 +808,9 @@ impl Process {
     /// or publish a runnable task; boot code must complete runtime setup first.
     #[doc(hidden)]
     pub fn new_init_with_task_number(leader_task_number: Arc<PidHandle>) -> Arc<Process> {
-        Self::new_with_task_number(leader_task_number, None, None)
+        let proc = Self::new_with_task_number(leader_task_number, None, None);
+        crate::selinux_hooks::init_process(proc.pid());
+        proc
     }
 
     /// Constructs and attaches a child identity with its allocated leader handle.
@@ -751,7 +823,9 @@ impl Process {
         leader_task_number: Arc<PidHandle>,
         exit_signal: Option<Signo>,
     ) -> Arc<Process> {
-        Self::new_with_task_number(leader_task_number, Some(self.clone()), exit_signal)
+        let child = Self::new_with_task_number(leader_task_number, Some(self.clone()), exit_signal);
+        crate::selinux_hooks::fork_process(self.pid(), child.pid());
+        child
     }
 }
 

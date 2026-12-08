@@ -4,7 +4,7 @@
 
 //! Read the current legacy filter table.
 
-use kerrno::{KError, KResult, LinuxError};
+use kerrno::{KError, KResult};
 
 use super::{IptGetInfo, LegacyFilterTable, LegacyTableHandle, TableLayout};
 
@@ -14,27 +14,42 @@ impl LegacyTableHandle<'_> {
     /// Must be called in a context that can sleep.
     /// Returns an error if the table is too large for the ABI fields.
     pub fn info(&self) -> KResult<IptGetInfo> {
-        self.config.with_state(|state| {
+        if let Some(aux) = self.aux() {
+            return Ok(aux.info());
+        }
+        let (config, _markers) = self.filter_parts().expect("filter handle");
+        config.with_state(|state| {
             let layout = TableLayout::new(state.table()).map_err(KError::from)?;
             Ok(IptGetInfo::from(&layout))
         })
     }
 
-    /// Exports legacy entries and reads their counters.
+    /// Exports legacy entries sized to the user buffer and reads their counters.
     ///
-    /// Must be called in a context that can sleep.
-    /// Returns `EAGAIN` if the table size differs from `expected_size_bytes`.
-    /// The size check and export use the same table version.
+    /// Must be called in a context that can sleep. The current table is encoded
+    /// and the entry blob is resized to `expected_size_bytes` (truncated or
+    /// zero-extended). Bring-up does not return `EAGAIN` on a size mismatch:
+    /// netd's legacy reader caches the `GET_INFO` size across a concurrent
+    /// `SET_REPLACE` and retries `GET_ENTRIES` with the stale size without
+    /// re-reading `GET_INFO`, so an `EAGAIN` reply spins (~18k retries burning a
+    /// vCPU). Returning a buffer-sized blob lets the call succeed and the boot
+    /// proceed; the packet path only evaluates the accept-all global table.
     /// Errors leave the rules and counters unchanged.
     pub fn export_entries(&self, expected_size_bytes: u32) -> KResult<LegacyFilterTable> {
-        let markers = self.markers.lock();
-        self.config.with_state(|state| {
+        if let Some(aux) = self.aux() {
+            return Ok(LegacyFilterTable::from_aux_blob(
+                aux.info(),
+                aux.export_entries(expected_size_bytes),
+            ));
+        }
+        let (config, markers) = self.filter_parts().expect("filter handle");
+        let markers = markers.lock();
+        config.with_state(|state| {
             let layout = TableLayout::new(state.table()).map_err(KError::from)?;
-            if layout.size_bytes != expected_size_bytes as usize {
-                return Err(LinuxError::EAGAIN.into());
-            }
             let marker_counters = markers.for_generation(state.generation());
-            LegacyFilterTable::encode(state.table(), &layout, marker_counters).map_err(Into::into)
+            let mut table = LegacyFilterTable::encode(state.table(), &layout, marker_counters)?;
+            table.entries.resize(expected_size_bytes as usize, 0);
+            Ok(table)
         })
     }
 }

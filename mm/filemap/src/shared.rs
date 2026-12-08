@@ -19,6 +19,23 @@ use memspace::{
 
 use crate::runtime::{SharedFileSourceAdapter, SharedFileSourceSpec};
 
+/// Gated diagnostic for file-backed write-fault SIGBUS investigation (G66).
+/// Enabled by `xkernel.g66eof=1`; zero hot-path cost beyond one relaxed load.
+fn g66_trace_enabled() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    static ON: AtomicBool = AtomicBool::new(false);
+    if !CHECKED.load(Ordering::Relaxed) {
+        let on = khal::firmware::cmdline()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .any(|arg| arg == "xkernel.g66eof=1");
+        ON.store(on, Ordering::Relaxed);
+        CHECKED.store(true, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
+}
+
 pub(crate) struct FileSharedRuntimeInner {
     source: SharedFileSourceAdapter,
     shared_ranges: Mutex<Vec<VirtAddrRange>>,
@@ -306,7 +323,7 @@ impl FileSharedRuntime {
                     && !page_flags.contains(MappingFlags::WRITE)
                 {
                     self.check_shared_write_fault_allowed()?;
-                    self.0.source.file().page_mkwrite(pn, |folio| {
+                    self.0.source.file().page_mkwrite_nonblocking(pn, |folio| {
                         if folio.paddr() != paddr {
                             return Err(KError::BadAddress);
                         }
@@ -322,7 +339,7 @@ impl FileSharedRuntime {
             }
             Err(PagingError::NotMapped) if ctx.access_flags().contains(MappingFlags::WRITE) => {
                 self.check_shared_write_fault_allowed()?;
-                self.0.source.file().page_mkwrite(pn, |folio| {
+                self.0.source.file().page_mkwrite_nonblocking(pn, |folio| {
                     let reference = folio.try_clone_mapping_ref()?;
                     pgtbl.map(addr, reference, flags).map_err(map_paging_err)?;
                     populated = 1;
@@ -331,7 +348,7 @@ impl FileSharedRuntime {
             }
             Err(PagingError::NotMapped) => {
                 address_space.with_invalidate_read(|| {
-                    address_space.with_folio_or_create(pn, |folio| {
+                    address_space.with_folio_or_create_nonblocking(pn, |folio| {
                         let reference = folio.try_clone_mapping_ref()?;
                         let read_flags = flags - MappingFlags::WRITE;
                         let has_access =
@@ -407,10 +424,29 @@ impl VmRuntimeOps for FileSharedRuntime {
         flags: MappingFlags,
         pgtbl: &mut PageTableMut,
     ) -> FaultCompletionResult {
-        self.handle_fault_impl(ctx, flags, pgtbl)
+        let result = self.handle_fault_impl(ctx, flags, pgtbl);
+        if result.is_err() && g66_trace_enabled() {
+            let file = self.0.source.file();
+            log::warn!(
+                "G66FAULT path={:?} addr={:?} flags={:?} file_len={} page_off={:?} err={:?}",
+                file.path(),
+                ctx.address(),
+                ctx.access_flags(),
+                file.size(),
+                ctx.page_file_offset(ctx.address().align_down(self.page_size())),
+                result.as_ref().err(),
+            );
+        }
+        result
     }
 
-    fn wait_for_fault(&self) -> KResult<()> {
+    fn wait_for_fault(&self, page_index: u64) -> KResult<()> {
+        // The fault returned WouldBlock (VM_FAULT_RETRY) because the folio was
+        // busy or needed read-in. Complete the blocking read-in admission wait
+        // here, outside the address-space (MmSpace) mutex the fault released,
+        // then wait for shared-write admission. This breaks the folio-lock ↔
+        // mutex ABBA: the folio read-in finishes without the mutex held.
+        self.0.source.address_space().wait_for_read_in(page_index)?;
         self.0.source.file().wait_for_shared_mapping_write();
         Ok(())
     }

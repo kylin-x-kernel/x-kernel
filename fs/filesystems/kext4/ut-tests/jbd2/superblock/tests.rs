@@ -26,6 +26,23 @@ fn decodes_zero_start_v2_journal() {
 }
 
 #[def_test]
+fn accepts_v2_journal_with_zero_uuid_and_no_checksum() {
+    // The Android emulator's freshly-wiped userdata carries a V2 journal
+    // superblock whose UUID is all-zero and which has no checksum feature.
+    // Linux `journal_get_superblock` records the UUID but does not reject a
+    // mismatch, so decode must accept it (G28).
+    let mut bytes = valid_journal_superblock();
+    bytes[0x30..0x40].copy_from_slice(&[0; 16]);
+    put_be_u32(&mut bytes, 0x24, 0);
+    put_be_u32(&mut bytes, 0x28, 0);
+    put_be_u32(&mut bytes, 0x2c, 0);
+
+    let journal = JournalSuperblock::decode(&bytes, 4096, 1024, UUID).unwrap();
+    assert_eq!(journal.uuid(), [0; 16]);
+    assert_eq!(journal.max_blocks(), 1024);
+}
+
+#[def_test]
 fn preserves_complete_journal_block_image() {
     let superblock = valid_journal_superblock();
     let mut block = [0xa5; 4096];

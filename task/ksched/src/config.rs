@@ -4,6 +4,8 @@
 
 //! Runtime scheduler knobs. Fair, RT, and deadline values come from Kconfig.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 const US_TO_NS: u64 = 1_000;
 
 const fn us_to_ns(us: usize) -> u64 {
@@ -54,6 +56,25 @@ pub(crate) const MIN_DL_RUNTIME_NS: u64 = us_to_ns(kbuild_config::SCHED_DL_MIN_R
 /// Admission rejects a deadline task when the run queue's assigned bandwidth
 /// would exceed `1_000_000 - margin` parts per million of one CPU.
 pub(crate) const DL_BW_MARGIN_PPM: u64 = kbuild_config::SCHED_DL_BW_MARGIN_PCT as u64 * 10_000;
+
+/// Freshly-woken task preemption-protection window (ns). `0` disables it.
+///
+/// Linux `sched_wakeup_granularity` analogue: a task woken from a futex /
+/// clone / exit wake gets a short protected runtime so it can finish a
+/// user-space critical section (e.g. the ART `TransitionFromSuspendedToRunnable`
+/// mutator re-acquisition) before a peer preempts it. Set from the kernel
+/// cmdline (`xkernel.wakeprotect_us`) at boot; default off keeps stock EEVDF.
+static WAKE_PROTECT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the wakeup preemption-protection window in nanoseconds (`0` = off).
+pub fn set_wake_protect_ns(ns: u64) {
+    WAKE_PROTECT_NS.store(ns, Ordering::Relaxed);
+}
+
+/// Returns the wakeup preemption-protection window in nanoseconds.
+pub(crate) fn wake_protect_ns() -> u64 {
+    WAKE_PROTECT_NS.load(Ordering::Relaxed)
+}
 
 const _: () = {
     assert!(MIN_RT_PRIORITY >= 1);

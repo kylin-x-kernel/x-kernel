@@ -595,11 +595,13 @@ fn request_immediate_completion_and_noop_flush() {
     reason = "CG-049-no-std-box-in-kernel-tests: BioVec uses the production Box<[u8]> constructor \
               and retains that owner until DMA retirement and terminal completion"
 )]
-fn completion_budget_keeps_unprocessed_dma_owned_and_close_waiting() {
+fn completion_drain_retires_burst_and_close_waits() {
     let (disk, hardware) = disk(1 << 28, false);
     let device = view(&disk);
     let returned = Arc::new(AtomicUsize::new(0));
-    let count = COMPLETION_BATCH_TRANSFERS * 2;
+    // A small burst within the hardware queue. The drain loop (G42) retires all
+    // available completions in one softirq pass rather than a single transfer.
+    let count = 3;
     for _ in 0..count {
         let returned = returned.clone();
         device.submit_bio(block::Bio::new(
@@ -615,24 +617,19 @@ fn completion_budget_keeps_unprocessed_dma_owned_and_close_waiting() {
         ));
     }
     assert_eq!(hardware.lock().complete_pending(), count);
-    assert_eq!(
-        disk.process_completed_requests(),
-        BlockCompletionStatus::MorePending
-    );
-    assert_eq!(returned.load(Ordering::Relaxed), COMPLETION_BATCH_TRANSFERS);
-    assert_eq!(
-        disk.state.lock().active_requests,
-        COMPLETION_BATCH_TRANSFERS
-    );
-    assert!(MAPPINGS.load(Ordering::Relaxed) > 0);
+    // Close is requested while the completed burst is still driver-owned (DMA
+    // mappings live, active_requests == count). It must wait for retirement.
     let drained = Arc::new(Signals::default());
     disk.begin_close(drained.clone());
     assert_eq!(drained.completion.load(Ordering::Relaxed), 0);
+    assert!(MAPPINGS.load(Ordering::Relaxed) > 0);
+    // One pass drains the whole burst: no MorePending round-trip is needed.
     assert_eq!(
         disk.process_completed_requests(),
         BlockCompletionStatus::CaughtUp
     );
     assert_eq!(returned.load(Ordering::Relaxed), count);
+    assert_eq!(disk.state.lock().active_requests, 0);
     assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
     assert_eq!(drained.completion.load(Ordering::Relaxed), 1);
     disk.finish_close();
@@ -723,4 +720,102 @@ fn scatter_transfers_preserve_addresses_and_split_only_at_device_limits() {
             );
         }
     }
+}
+
+/// G42 regression: a submission must reach the device even when the device has
+/// suppressed notifications (`used.flags` NO_NOTIFY). Without the unconditional
+/// post-dispatch re-kick, `should_notify()` observes suppression and skips the
+/// notify, so the fake device never sees the descriptor (the lost-notify stall).
+#[def_test(serial)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: BioVec uses the production Box<[u8]> constructor"
+)]
+fn submission_kicks_device_despite_notify_suppression() {
+    let (disk, hardware) = disk(1 << 9, false);
+    let device = view(&disk);
+    // Simulate the device suppressing driver→device notifications: set the used
+    // ring NO_NOTIFY flag (bit 0) so `should_notify()` returns false.
+    {
+        let hw = hardware.lock();
+        let flags = hw.used as *mut u16;
+        // SAFETY: queue_set retains the aligned used ring; offset zero is its
+        // flags word, exclusively written here under the hardware lock.
+        unsafe { flags.write_volatile(1) };
+    }
+    let result = Arc::new(SpinNoIrq::new(None));
+    let completed = result.clone();
+    device.submit_bio(block::Bio::new(
+        device.clone(),
+        3,
+        BioOperation::Read,
+        vec![block::BioVec::new(vec![0u8; SECTOR_SIZE].into_boxed_slice())],
+        move |status, vectors| {
+            *completed.lock() = Some((status, vectors));
+        },
+    ));
+    // The unconditional re-kick delivered the descriptor despite suppression.
+    assert_eq!(hardware.lock().submitted_count(), 1);
+    let token = hardware.lock().submitted[0];
+    hardware.lock().complete(token, 0);
+    assert!(disk.handle(0).handled());
+    while disk.process_completed_requests() == BlockCompletionStatus::MorePending {}
+    let (status, _vectors) = result.lock().take().unwrap();
+    assert_eq!(status, Ok(()));
+    assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
+}
+
+/// G42 regression: an orphaned used entry whose completion IRQ was lost must be
+/// retired by the periodic poll safety net even though no new I/O is submitted
+/// and `handle()` is never called (every waiter is blocked on this bio). Without
+/// `poll_completions`, the submission-time net cannot fire and the folio stays
+/// locked forever.
+#[def_test(serial)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: BioVec uses the production Box<[u8]> constructor"
+)]
+fn poll_reclaims_orphaned_completion_without_new_submission() {
+    let (disk, hardware) = disk(1 << 9, false);
+    let device = view(&disk);
+    let result = Arc::new(SpinNoIrq::new(None));
+    let completed = result.clone();
+    device.submit_bio(block::Bio::new(
+        device.clone(),
+        3,
+        BioOperation::Read,
+        vec![block::BioVec::new(vec![0u8; SECTOR_SIZE].into_boxed_slice())],
+        move |status, vectors| {
+            *completed.lock() = Some((status, vectors));
+        },
+    ));
+    assert_eq!(hardware.lock().submitted_count(), 1);
+    let token = hardware.lock().submitted[0];
+    // The device completes the descriptor, but its completion IRQ is lost: do
+    // NOT call disk.handle() and do NOT submit any further I/O.
+    hardware.lock().complete(token, 0);
+    assert!(result.lock().is_none());
+    assert_eq!(disk.state.lock().active_requests, 1);
+    // The periodic safety net reclaims the orphaned used entry and wakes the
+    // stalled waiter without a new submission or an IRQ.
+    disk.poll_completions();
+    let (status, _vectors) = result.lock().take().expect("poll retires orphaned completion");
+    assert_eq!(status, Ok(()));
+    assert_eq!(disk.state.lock().active_requests, 0);
+    assert!(disk.state.lock().requests.is_drained());
+    assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
+    // A subsequent poll on the now-idle drained queue is a harmless no-op.
+    disk.poll_completions();
+    assert_eq!(disk.state.lock().active_requests, 0);
+    assert_eq!(MAPPINGS.load(Ordering::Relaxed), 0);
 }

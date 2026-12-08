@@ -46,6 +46,8 @@ extern crate klogger;
 mod dynamic_ta;
 #[cfg(not(all(feature = "dynamic_apploader", target_arch = "aarch64")))]
 mod dynamic_ta_stub;
+#[cfg(target_arch = "x86_64")]
+pub mod g43inv;
 mod init_process;
 mod runtime;
 

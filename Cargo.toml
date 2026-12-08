@@ -14,6 +14,16 @@ members = [
     "util/kiface/crates/power-api",
     "util/kiface/crates/task-wait-api",
     "core/kpm",
+    "aosp/kbinder",
+    "aosp/kgoldfish",
+    "aosp/kproperties",
+    "aosp/kashmem",
+    "aosp/klogd",
+    "aosp/kselinux",
+    "mm/kpsi",
+    "fs/filesystems/kerofs",
+    "fs/filesystems/tracefs",
+    "fs/filesystems/fusectl",
     "drivers/base/pci",
     "drivers/firmware/fwnode",
     # kernel entry
@@ -203,6 +213,14 @@ ktimer = { path = "process/ktimer" }
 kprocess = { path = "process/kprocess" }
 osvm = { path = "process/osvm" }
 
+# Internal: Android (AOSP)
+kbinder = { path = "aosp/kbinder" }
+kgoldfish = { path = "aosp/kgoldfish" }
+kproperties = { path = "aosp/kproperties" }
+kashmem = { path = "aosp/kashmem" }
+klogd = { path = "aosp/klogd" }
+kselinux = { path = "aosp/kselinux" }
+
 # Internal: POSIX ABI compatibility
 posix-ipc = { path = "posix/ipc" }
 posix-fs = { path = "posix/fs" }
@@ -231,10 +249,13 @@ pipefs = { path = "fs/filesystems/pipefs" }
 cgroup2fs = { path = "fs/filesystems/cgroup2fs" }
 devfs = { path = "fs/filesystems/devfs" }
 devpts = { path = "fs/filesystems/devpts" }
+tracefs = { path = "fs/filesystems/tracefs" }
+fusectl = { path = "fs/filesystems/fusectl" }
 p9 = { path = "net/9p", default-features = false }
 v9fs = { path = "fs/filesystems/9p" }
 memaddr = { path = "mm/memaddr" }
 memacct = { path = "mm/memacct" }
+kpsi = { path = "mm/kpsi" }
 anon = { path = "mm/anon" }
 memspace = { path = "mm/memspace" }
 filemap = { path = "mm/filemap" }
@@ -243,6 +264,7 @@ page-meta = { path = "mm/page-meta" }
 page_table = { path = "mm/page_table" }
 vmobj = { path = "mm/vmobj" }
 kext4 = { path = "fs/filesystems/kext4", default-features = false }
+kerofs = { path = "fs/filesystems/kerofs" }
 
 # Internal: IO and network subsystem
 fbdevice = { path = "io/fbdevice" }

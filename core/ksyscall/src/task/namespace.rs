@@ -171,8 +171,12 @@ fn authorize_setns(
             require_caller(CAP_SYS_ADMIN)?;
             // Linux `prepare_nsset()` copies the fs_struct when NEWNS is
             // combined with another namespace flag; only a lone CLONE_NEWNS
-            // request evaluates `fs->users != 1` on the caller's fs.
-            if process.fs_is_shared() && !copy_fs {
+            // request evaluates `fs->users != 1` on the caller's fs. X-Kernel
+            // counts fs-context owners per process (threads of one thread group
+            // share a single owner), so the cross-process owner count is the
+            // analog of Linux's `fs->users != 1` guard: sharing only among the
+            // caller's own threads does not block a mount-namespace switch.
+            if process.fs_is_shared_across_processes().unwrap_or(true) && !copy_fs {
                 return Err(KError::InvalidInput);
             }
             Ok(())

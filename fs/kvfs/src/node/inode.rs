@@ -1891,6 +1891,7 @@ impl VfsInode {
             init,
         } = parts;
         let residency = inode_operations.cache_residency();
+        crate::diag::inode_alloc();
         Arc::new_cyclic(move |this| Self {
             identity: InodeIdentity::new(init.number),
             attributes,
@@ -2457,6 +2458,12 @@ impl VfsInode {
 
     /// Checks access through this inode's permission operation.
     pub fn permission(&self, permission: Permission, cred: &Cred) -> VfsResult<()> {
+        // SELinux (or any installed access sink) decides first; a denial is
+        // EACCES, as Linux's security_inode_permission. Permissive/no-sink
+        // always allows, so this never denies by default.
+        if !crate::security::inode_access(self, permission) {
+            return Err(VfsError::PermissionDenied);
+        }
         if permission.contains(Permission::MAY_WRITE) {
             self.check_mutable()?;
         }
@@ -2665,6 +2672,18 @@ impl VfsInode {
 
     pub(crate) fn open_file_operations(&self) -> &Arc<dyn FileOperations> {
         &self.file_operations
+    }
+
+    /// Opens this already-resolved inode into an existing open-file builder.
+    ///
+    /// This is the path-based delegation hook used by the bare `/dev/ptmx`
+    /// character node: after resolving the opener's `/dev/pts/ptmx` to a
+    /// devpts instance, the fallback multiplexer forwards the open to that
+    /// instance's inode so the pair is published in the right filesystem
+    /// (Linux `devpts_acquire()` semantics). Permission checks belong to the
+    /// caller's original open path, not this resolved-inode forward.
+    pub fn open_file(&self, file: &mut VfsFileBuilder) -> VfsResult<()> {
+        self.file_operations.clone().open(self, file)
     }
 
     pub(crate) fn magic_link(&self) -> Option<Arc<dyn crate::MagicLinkOps>> {
@@ -3049,6 +3068,7 @@ impl fmt::Debug for VfsInode {
 
 impl Drop for VfsInode {
     fn drop(&mut self) {
+        crate::diag::inode_drop();
         let cache = inode_cache();
         let cache_key = cache.begin_eviction(self);
         let result = self.evict_inode();
@@ -3058,6 +3078,9 @@ impl Drop for VfsInode {
         if let Err(err) = result {
             log::warn!("failed to evict inode {}: {err:?}", self.inode());
         }
+        // Drop the cached SELinux label so an evicted inode's label does not
+        // outlive it. No-op (one Acquire load) when no personality is installed.
+        crate::security::note_selinux_label(self.inode(), None);
     }
 }
 

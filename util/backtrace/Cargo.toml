@@ -18,6 +18,8 @@ symtab = []
 log = { workspace = true }
 klazy.workspace= true
 unittest.workspace = true
+# no_std demangling for the public symbol-lookup API (procfs wchan/stack).
+rustc-demangle = { version = "0.1", default-features = false }
 
 addr2line = { version = "0.25.1", default-features = false, optional = true, features = [
     "cpp_demangle",

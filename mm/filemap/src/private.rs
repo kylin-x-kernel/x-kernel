@@ -12,7 +12,7 @@ use khal::{
     paging::{MappingFlags, PageSize, PageTableMut, PagingError},
 };
 use ksync::Mutex;
-use kvfs::{AddressSpaceViewGuard, MappedFolio, VfsFile};
+use kvfs::{AddressSpaceViewGuard, MappedFolio, PinnedFolio, VfsFile};
 use memaddr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use memspace::{
     FaultContext, ForkCloneTarget, InvalidateHandle, MmObserver, MmSpace, VmArea, VmBackingInfo,
@@ -29,6 +29,26 @@ use memspace::{
 use vmobj::{MappingViewId, MappingViewKind, MappingViewSpec};
 
 use crate::runtime::FileRuntimeContext;
+
+/// G43 favorable-timing A/B gate: `xkernel.privatepin_nb=0` selects the
+/// pre-G72 blocking private-pin path (folio watchdog rescues the ABBA), `=1`
+/// (default) keeps the nonblocking `VM_FAULT_RETRY` path. Cached after first
+/// read; zero hot-path cost beyond one relaxed load once settled.
+fn private_pin_nonblocking() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=nb, 2=blocking
+    match STATE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let nb = !khal::cmdline()
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .any(|arg| arg == "xkernel.privatepin_nb=0");
+    STATE.store(if nb { 1 } else { 2 }, Ordering::Relaxed);
+    nb
+}
 
 #[derive(Clone)]
 pub(crate) struct FilePrivateRuntime {
@@ -116,7 +136,7 @@ impl FilePrivateRuntime {
             let index = object_offset / PAGE_SIZE_4K as u64;
             let page_off = (object_offset % PAGE_SIZE_4K as u64) as usize;
             let step = (max_read - copied).min(PAGE_SIZE_4K - page_off);
-            address_space.with_folio_or_create(index, |folio| {
+            address_space.with_folio_or_create_nonblocking(index, |folio| {
                 buf[start + copied..start + copied + step]
                     .copy_from_slice(&folio.data()[page_off..page_off + step]);
                 Ok(())
@@ -206,53 +226,62 @@ impl FilePrivateRuntime {
             return Ok(false);
         }
         let object_start = self.local_offset_for(va)?;
-        self.file
-            .mapping()
-            .with_pinned_file_page(file_start / PAGE_SIZE_4K as u64, |pin| {
-                // The invalidate read guard covers EOF validation, PTE publication
-                // and insertion of its file-owned reference.
-                let file_len = self.file.size();
-                if self.file_end.is_none() && file_start >= file_len {
-                    return Err(KError::BadAddress);
-                }
-                if page_end > file_len {
-                    return Ok(false);
-                }
-                let mut pages = self.file_pages.lock();
-                if pages.contains_key(&object_start) {
-                    // invalidate_present's zap_present_range and clear's
-                    // runtime.unmap call `on_invalidate_complete` after TLB
-                    // finalization; the runtime's release callback or its own
-                    // post-finish cleanup removes this token. The sparse unmap
-                    // path that retains a token retains its mapped PTE too, so
-                    // seeing this key with a missing PTE would mean a caller
-                    // violated the PTE/token ownership contract.
-                    return Err(KError::AlreadyExists);
-                }
-                // SAFETY: the invalidate guard covers current EOF and publication.
-                // The PTE owns its physical hold independently of this content token.
-                let Some(mapped) =
-                    (unsafe { pin.map_readonly(pgtbl, va, flags - MappingFlags::WRITE)? })
-                else {
-                    return Ok(false);
-                };
-                if flags.contains(MappingFlags::EXECUTE) {
-                    match pgtbl.query(va) {
-                        Ok((paddr, ..)) => {
-                            karch::flush_icache_range(p2v(paddr), self.size.into());
+        let populate = |pin: PinnedFolio| -> KResult<bool> {
+            // The invalidate read guard covers EOF validation, PTE publication
+            // and insertion of its file-owned reference.
+            let file_len = self.file.size();
+            if self.file_end.is_none() && file_start >= file_len {
+                return Err(KError::BadAddress);
+            }
+            if page_end > file_len {
+                return Ok(false);
+            }
+            let mut pages = self.file_pages.lock();
+            if pages.contains_key(&object_start) {
+                // invalidate_present's zap_present_range and clear's
+                // runtime.unmap call `on_invalidate_complete` after TLB
+                // finalization; the runtime's release callback or its own
+                // post-finish cleanup removes this token. The sparse unmap
+                // path that retains a token retains its mapped PTE too, so
+                // seeing this key with a missing PTE would mean a caller
+                // violated the PTE/token ownership contract.
+                return Err(KError::AlreadyExists);
+            }
+            // SAFETY: the invalidate guard covers current EOF and publication.
+            // The PTE owns its physical hold independently of this content token.
+            let Some(mapped) =
+                (unsafe { pin.map_readonly(pgtbl, va, flags - MappingFlags::WRITE)? })
+            else {
+                return Ok(false);
+            };
+            if flags.contains(MappingFlags::EXECUTE) {
+                match pgtbl.query(va) {
+                    Ok((paddr, ..)) => {
+                        karch::flush_icache_range(p2v(paddr), self.size.into());
+                    }
+                    Err(err) => {
+                        let rollback = pgtbl.unmap(va);
+                        if !matches!(rollback, Ok(_) | Err(PagingError::NotMapped)) {
+                            pages.insert(object_start, mapped);
                         }
-                        Err(err) => {
-                            let rollback = pgtbl.unmap(va);
-                            if !matches!(rollback, Ok(_) | Err(PagingError::NotMapped)) {
-                                pages.insert(object_start, mapped);
-                            }
-                            return Err(memspace::backend::map_paging_err(err));
-                        }
+                        return Err(memspace::backend::map_paging_err(err));
                     }
                 }
-                pages.insert(object_start, mapped);
-                Ok(true)
-            })
+            }
+            pages.insert(object_start, mapped);
+            Ok(true)
+        };
+        let mapping = self.file.mapping();
+        let index = file_start / PAGE_SIZE_4K as u64;
+        // G43 favorable-timing A/B: `xkernel.privatepin_nb=0` restores the
+        // pre-G72 blocking pin (folio watchdog rescues the ABBA), whose
+        // scheduling timing historically let boot reach boot_completed with
+        // zero ART Nterp segv; `=1` (default) keeps the nonblocking retry.
+        if private_pin_nonblocking() {
+            mapping.with_pinned_file_page_nonblocking(index, populate)
+        } else {
+            mapping.with_pinned_file_page(index, populate)
+        }
     }
 
     fn cow_file_page(
@@ -710,6 +739,14 @@ impl VmRuntimeOps for FilePrivateRuntime {
         pgtbl: &mut PageTableMut,
     ) -> FaultCompletionResult {
         self.handle_fault_impl(ctx, flags, pgtbl)
+    }
+
+    fn wait_for_fault(&self, page_index: u64) -> KResult<()> {
+        // A private file fault returned WouldBlock (VM_FAULT_RETRY) because the
+        // source folio was busy or needed read-in. Complete the read-in outside
+        // the address-space (MmSpace) mutex the fault released, breaking the
+        // folio-lock ↔ mutex ABBA before the retry re-copies the file page.
+        self.file.mapping().wait_for_read_in(page_index)
     }
 
     fn relocate_for_mremap(

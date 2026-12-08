@@ -29,4 +29,7 @@ config KFEAT_ALLOC_BUDDY
 
 endchoice
 
+source "mm/kalloc/Kconfig"
+source "mm/kpsi/Kconfig"
+
 endmenu

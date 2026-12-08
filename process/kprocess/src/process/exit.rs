@@ -232,6 +232,22 @@ pub struct WaitedChild {
 }
 
 impl WaitedChild {
+    /// Builds a ptrace signal-stop report for `tracee` stopped by `signo`.
+    ///
+    /// The status is the Linux `WIFSTOPPED` encoding (`(signo << 8) | 0x7f`);
+    /// the stop is not a reap (`consumed = false`), so the tracee remains
+    /// attached until the tracer continues or detaches it.
+    pub fn ptrace_stop(tracee: &Arc<Process>, signo: i32) -> Self {
+        Self {
+            process: tracee.clone(),
+            pid: tracee.pid(),
+            exit_code: (signo << 8) | 0x7f,
+            total_utime: TimeSpan::ZERO,
+            total_stime: TimeSpan::ZERO,
+            consumed: false,
+        }
+    }
+
     /// Returns the waited process identity.
     pub fn process(&self) -> &Arc<Process> {
         &self.process

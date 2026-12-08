@@ -7,7 +7,7 @@ It cannot establish atomic correspondence with another trace-file snapshot.
 No warning is emitted from the scheduler capture path, avoiding logging reentry.
 
 Scheduler trace callbacks run in non-sleepable context, including completion
-notification under its internal lock. The 4096-slot ring is fully reserved before
+notification under its internal lock. The 16384-slot ring is fully reserved before
 hook publication. Each slot contains fixed bytes and metadata with no owned heap
 payload or destructor, so neither insertion nor oldest-record eviction allocates
 or frees memory. Task state is copied into the event while the scheduler owns
@@ -45,7 +45,7 @@ close. Fairness consumers must detect overwritten records, verify clock and
 single-CPU assumptions, and reject incomplete evidence rather than infer equal
 service from a truncated trace.
 
-The 4096-event limit is per snapshot, not a system-wide memory quota. N
+The 16384-event limit is per snapshot, not a system-wide memory quota. N
 independent readable opens retain N generated buffers, and formatting CPU
 work scales with those opens. This change accepts that resource cost to
 preserve independent per-open generations; it does not add a global or
@@ -58,8 +58,11 @@ cloned snapshot Arc retains one generation without allocating another buffer.
 ## Kernel text protection
 
 Static-key text patching requires sleepable task context after runtime kernel
-mapping admission. The current control path is the procfs event-enable write;
-scheduler/IRQ capture does not patch text. One kernel address-space mutex covers
+mapping admission. The control paths are the procfs event-enable write and the
+`ksyscall` memtrace boot gate (`xkernel.schedtrace=1`), which arms both scheduler
+events from its spawned sleepable snapshot/monitor task. The boot cmdline is a
+trusted platform input, not a runtime user boundary; the gate defaults off.
+Scheduler/IRQ capture does not patch text. One kernel address-space mutex covers
 PTE edits and synchronous TLB completion. Early boot and IRQ/NMI callers must
 not invoke this control operation; IRQ root reads use the cached root.
 

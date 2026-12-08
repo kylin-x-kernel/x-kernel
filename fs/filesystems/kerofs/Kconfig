@@ -1,0 +1,21 @@
+menu "EROFS filesystem"
+
+config KFEAT_FS_EROFS
+    bool "EROFS read-only filesystem support"
+    depends on KFEAT_FS
+    default n
+    help
+      Enable the read-only EROFS filesystem (crate `kerofs`) and the Android
+      image-chain parsing helpers (GPT, dynamic-partition `super`, logical
+      partitions, APEX zip). EROFS is the filesystem of modern Android system
+      partitions and APEX payloads.
+
+      The filesystem is read-only: mount, lookup, readdir, file read and
+      symlink following are supported; mutation returns EROFS. LZ4-compressed
+      extents (full and compact indexes) are decoded. The image-chain helpers
+      parse partition layout but do not themselves mount anything; fs_boot
+      integration is described in fs/filesystems/kerofs/WIRING.md.
+
+      Say N unless you are bringing up Android userspace.
+
+endmenu

@@ -101,6 +101,61 @@ impl WaitQueue {
         });
     }
 
+    /// Blocks until `condition` becomes true or a fatal signal is pending.
+    ///
+    /// Like [`Self::wait_until`], but a pending `SIGKILL` / `exit_group` ends
+    /// the wait (Linux `wait_event_killable`). Returns `true` if the wait ended
+    /// because a fatal signal is pending, `false` if the condition became true.
+    ///
+    /// The wait is interruptible at the scheduler level so the signal-zap path
+    /// (`ktask::signal_task`) actually wakes the parked listener; a non-fatal
+    /// interrupt is consumed and the wait resumes, leaving the signal pending
+    /// for userspace delivery (killable, not interruptible, semantics). The
+    /// caller must still recheck its own predicate after a `false` return.
+    pub fn wait_until_killable<F>(&self, mut condition: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        loop {
+            if condition() {
+                return false;
+            }
+            if crate::current_fatal_signal_pending() {
+                return true;
+            }
+            let outcome = crate::future::block_on_interruptible(async {
+                listener!(self.event => listener);
+                if condition() {
+                    return false;
+                }
+                if crate::current_fatal_signal_pending() {
+                    return true;
+                }
+                #[cfg(unittest)]
+                if let Some(hook) = &self.on_wait_until_registered {
+                    hook();
+                }
+                listener.await;
+                false
+            });
+            match outcome {
+                Ok(killed) => {
+                    if killed {
+                        return true;
+                    }
+                    // Condition ready or event-woken: recheck at the loop top.
+                }
+                Err(_) => {
+                    // A signal interrupted the wait. Only a fatal signal ends
+                    // it; otherwise resume waiting (signal stays pending).
+                    if crate::current_fatal_signal_pending() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     /// Blocks the current task and put it into the wait queue, until other tasks
     /// notify it, or the given duration has elapsed.
     pub fn wait_timeout(&self, dur: TimeSpan) -> bool {

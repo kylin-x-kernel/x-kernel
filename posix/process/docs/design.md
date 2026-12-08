@@ -273,3 +273,34 @@ After robust-list marking, `do_exit` publishes the Thread exit flag and calls
 but never passed to ordinary wake. Kernel ownership is handed off independently
 of user mappings; each waiter repairs its word before returning to userspace.
 The exit flag and bucket-locked adoption check prevent attachment after sweep.
+
+## G43/G56 diagnostic TLS-base recording
+
+The `g43inv` module keeps a per-thread map of the user TLS base (`FS_BASE`) so
+the G56 one-shot ART thin-lock owner map can resolve idle threads'
+`Thread* = *(fs_base+0x38)` (then `Thread+8` thin_lock_thread_id, `Thread+12` OS
+tid) and trace a contended monitor's owner to the thread holding it while blocked
+elsewhere.
+
+`record_fs_base(tid, fs_base)` stores the kernel-owned `UserContext.fs_base` —
+the same validated value `program_fs_base` writes to hardware on every user
+entry. It is stable for the life of the thread (set once via `set_tls`), so a
+single atomic store per user-return (under the `xkernel.snaponly=1` gate) gives a
+reliable persistent map even for threads that have not trapped recently. This
+replaces a sampled `rdmsr` of hardware FS_BASE, which was stale for idle threads
+and could read a contaminated value mid-trap. The store is a few nanoseconds with
+no `rdmsr` and no address-space read, so it does not perturb the timing-sensitive
+boot. `fs_base_for_tid` exposes the map to the `core/ksyscall` memtrace owner-map
+dump.
+
+The companion RSP source is the per-thread ptrace register snapshot.
+`publish_ptrace_snapshot` copies the trap's `UserContext` into the Linux
+`user_regs_struct` layout (including `REG_RSP`) and retains it on the thread. It
+is gated by `xkernel.ptrace_regs=1` **or** `xkernel.snaponly=1`: the G56
+owner-stack probe (`core/ksyscall::memtrace::dump_one_userstack`) reads
+`ptrace_regs()[REG_RSP]` to scan a blocked owner's user stack, and the snaponly
+probe sets only `xkernel.snaponly=1`. Publishing under snaponly too fixes the
+regression where the FS_BASE map resolved (`artthread ok`) but every owner-stack
+dump returned false because the snapshot was never published. For a blocked
+thread the last trap is its blocking syscall entry, so the retained RSP is the
+live user stack at block time, not a stale sample.

@@ -192,6 +192,19 @@ fn file_fault_capacity_failure_is_a_bus_error() {
         aspace.finish_file_backend_fault(start, flags, Err(KError::NoMemory)),
         PageFaultOutcome::OutOfMemory
     );
+    // A killable file-backed wait interrupted by a pending fatal signal is a
+    // retryable admission outcome (Linux VM_FAULT_RETRY), not a SIGBUS-class
+    // backing rejection: the user-return tail must deliver the fatal signal.
+    assert_eq!(
+        aspace.finish_file_backend_fault(start, flags, Err(KError::Interrupted)),
+        PageFaultOutcome::Interrupted
+    );
+    assert_eq!(
+        aspace.finish_file_backend_fault(start, flags, Err(KError::IoWaitInterrupted)),
+        PageFaultOutcome::Interrupted
+    );
+    assert!(PageFaultOutcome::Interrupted.is_retryable());
+    assert!(!PageFaultOutcome::Interrupted.is_bus_error());
 }
 
 #[def_test]
@@ -720,6 +733,40 @@ fn test_mmap_resolve_addr_honors_fixed_and_no_replace_policies() {
 }
 
 #[def_test]
+fn test_mmap_unhinted_uses_linux_topdown_mmap_base() {
+    let mut aspace = new_test_aspace();
+    let size = PAGE_SIZE_4K * 4;
+    let addr = aspace
+        .mmap_resolve_addr(VirtAddr::from(0usize), size, PAGE_SIZE_4K, AddrPolicy::Any)
+        .expect("unhinted mmap must resolve");
+    // Linux places the mmap region below the stack and searches top-down. The
+    // search ceiling is min(mmap_base, address-space end); with no existing
+    // mappings the first fit ends exactly at that ceiling.
+    let mmap_base = kaddr_layout::USER_STACK_TOP
+        .saturating_sub(kaddr_layout::USER_STACK_SIZE)
+        .saturating_sub(0x1000_0000);
+    let ceiling = mmap_base.min(aspace.end().as_usize()) & !(PAGE_SIZE_4K - 1);
+    assert_eq!(addr.as_usize() + size, ceiling);
+    assert!(addr >= aspace.base());
+    assert!(aspace.contains_range(addr, size));
+}
+
+#[def_test]
+fn test_mmap_nonzero_hint_honored_when_free() {
+    // Linux arch_get_unmapped_area honors a nonzero hint (no MAP_FIXED) when
+    // [hint, hint+length) is free. ART reserves its boot-image space at an
+    // expected address (e.g. 0x70000000) this way; relocating it lower breaks
+    // image loading ("Failed to mmap at expected address", dex2oat G38).
+    let mut aspace = new_test_aspace();
+    let hint = VirtAddr::from(0x1_0000usize);
+    let size = PAGE_SIZE_4K * 4;
+    let addr = aspace
+        .mmap_resolve_addr(hint, size, PAGE_SIZE_4K, AddrPolicy::Any)
+        .expect("free hint must resolve");
+    assert_eq!(addr, hint, "a free nonzero hint must be honored exactly");
+}
+
+#[def_test]
 fn test_map_protect_and_access_checks_follow_permissions() {
     let mut aspace = new_test_aspace();
     let start = VirtAddr::from(0x9000usize);
@@ -942,6 +989,35 @@ fn map_with_max_flags_allows_protection_raise_within_may_permissions() {
         .protect(start, PAGE_SIZE_4K, raised)
         .expect("mprotect should allow permissions inside max flags");
     assert!(aspace.can_access_range(start, PAGE_SIZE_4K, raised));
+}
+
+#[def_test]
+fn mremap_source_rejoins_contiguous_anon_vmas_split_by_mprotect() {
+    // bionic's __cxa_atexit array is split by mprotect into RW/RO pieces, then
+    // grown with mremap over the whole range. The source resolver must rejoin
+    // contiguous anonymous-private VMAs (rightward) instead of rejecting the
+    // cross-VMA range with EFAULT.
+    let start = VirtAddr::from_usize(0x4000);
+    let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+    let mut aspace =
+        MmSpace::new_empty_user(start, PAGE_SIZE_4K * 8).expect("allocate test address space");
+    aspace
+        .map(
+            start,
+            PAGE_SIZE_4K * 2,
+            flags,
+            false,
+            VmRuntimeRef::new_anon_private(start, khal::paging::PageSize::Size4K),
+        )
+        .expect("map two-page anon region");
+    // Split: second page read-only.
+    aspace
+        .protect(start + PAGE_SIZE_4K, PAGE_SIZE_4K, MappingFlags::READ | MappingFlags::USER)
+        .expect("protect second page RO splits the VMA");
+    let source = aspace
+        .resolve_mremap_source(start, PAGE_SIZE_4K * 2)
+        .expect("mremap source must rejoin the split anon VMAs");
+    assert_eq!(source.end(), start + PAGE_SIZE_4K * 2);
 }
 
 #[def_test]

@@ -55,6 +55,19 @@ fn sys_riscv_flush_icache(flags: usize) -> KResult<isize> {
     Ok(0)
 }
 
+/// Clears the per-task syscall-site record when dispatch returns.
+///
+/// The record is published at entry for `/proc/<tid>/syscall`; a drop guard
+/// (rather than an explicit clear at each return) keeps every exit path —
+/// seccomp denial, `rt_sigreturn`, ordinary completion — consistent.
+struct SyscallSiteGuard;
+
+impl Drop for SyscallSiteGuard {
+    fn drop(&mut self) {
+        ktask::current().inner().clear_syscall_site();
+    }
+}
+
 /// Dispatches the syscall number and raw arguments in `uctx` for the current thread.
 ///
 /// # Arguments
@@ -99,6 +112,29 @@ pub fn handle_syscall(
     };
 
     trace!("Syscall {sysno:?}");
+
+    // Publish this entry site for /proc/<tid>/syscall while the handler runs
+    // (a blocked handler is exactly what the PMS-deadlock diagnosis reads).
+    // The guard clears the record on every dispatch return path, including
+    // seccomp denial and rt_sigreturn.
+    ktask::current().inner().record_syscall_site(
+        uctx.sysno() as u32,
+        [
+            uctx.arg0() as u64,
+            uctx.arg1() as u64,
+            uctx.arg2() as u64,
+            uctx.arg3() as u64,
+            uctx.arg4() as u64,
+            uctx.arg5() as u64,
+        ],
+        uctx.sp() as u64,
+        uctx.ip() as u64,
+    );
+    let _syscall_site_guard = SyscallSiteGuard;
+
+    // Gated busy-loop detector (G50): silent unless a thread repeats one syscall
+    // an abnormal number of consecutive times. One relaxed load when disabled.
+    crate::g50loop::record_entry(uctx.sysno() as u32, uctx.arg0() as u64);
 
     // One-time installation of the filesystem notification routing for
     // inotify; afterwards this is one relaxed load per syscall.
@@ -304,8 +340,18 @@ pub fn handle_syscall(
         // io
         Sysno::read => sys_read(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
         Sysno::readv => sys_readv(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
-        Sysno::write => sys_write(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
-        Sysno::writev => sys_writev(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
+        Sysno::write => {
+            crate::g42cap::capture_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            crate::g57cap::capture_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            crate::tombcap::capture_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            sys_write(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _)
+        }
+        Sysno::writev => {
+            crate::g42cap::capture_writev(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            crate::g57cap::capture_writev(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            crate::tombcap::capture_writev(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            sys_writev(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _)
+        }
         Sysno::lseek => sys_lseek(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::truncate => sys_truncate(uctx.arg0().into(), uctx.arg1() as _),
         Sysno::ftruncate => sys_ftruncate(uctx.arg0() as _, uctx.arg1() as _),
@@ -360,6 +406,22 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
             uctx.arg4() as _,
+        ),
+        Sysno::process_vm_readv => crate::mm::sys_process_vm_readv(
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3().into(),
+            uctx.arg4() as _,
+            uctx.arg5() as _,
+        ),
+        Sysno::process_vm_writev => crate::mm::sys_process_vm_writev(
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3().into(),
+            uctx.arg4() as _,
+            uctx.arg5() as _,
         ),
         Sysno::sendfile => sys_sendfile(
             uctx.arg0() as _,
@@ -598,6 +660,7 @@ pub fn handle_syscall(
         Sysno::mlock => sys_mlock(uctx.arg0(), uctx.arg1() as _),
         Sysno::mlock2 => sys_mlock2(uctx.arg0(), uctx.arg1() as _, uctx.arg2() as _),
         Sysno::mlockall => sys_mlockall(uctx.arg0() as _),
+        Sysno::munlock => crate::mm::sys_munlock(uctx.arg0(), uctx.arg1() as _),
         Sysno::munlockall => sys_munlockall(),
 
         // task info
@@ -722,6 +785,12 @@ pub fn handle_syscall(
             uctx.arg2().into(),
             uctx.arg3() as _,
             uctx.arg4().into(),
+        ),
+        Sysno::ptrace => sys_ptrace(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
         ),
         Sysno::getsid => sys_getsid(uctx.arg0() as i32),
         Sysno::setsid => sys_setsid(),
@@ -887,14 +956,18 @@ pub fn handle_syscall(
             uctx.arg3() as _,
         ),
         Sysno::shutdown => sys_shutdown(uctx.arg0() as _, uctx.arg1() as _),
-        Sysno::sendto => sys_sendto(
-            uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4().into(),
-            uctx.arg5() as _,
-        ),
+        Sysno::sendto => {
+            crate::g42cap::capture_sendto(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            crate::g57cap::capture_sendto(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            sys_sendto(
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+                uctx.arg4().into(),
+                uctx.arg5() as _,
+            )
+        }
         Sysno::recvfrom => sys_recvfrom(
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -903,7 +976,11 @@ pub fn handle_syscall(
             uctx.arg4().into(),
             uctx.arg5().into(),
         ),
-        Sysno::sendmsg => sys_sendmsg(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
+        Sysno::sendmsg => {
+            crate::g42cap::capture_sendmsg(uctx.arg0() as _, uctx.arg1() as _);
+            crate::g57cap::capture_sendmsg(uctx.arg0() as _, uctx.arg1() as _);
+            sys_sendmsg(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _)
+        }
         Sysno::recvmsg => sys_recvmsg(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
         Sysno::getsockopt => sys_getsockopt(
             uctx.arg0() as _,
@@ -919,12 +996,15 @@ pub fn handle_syscall(
             uctx.arg3().into(),
             uctx.arg4() as _,
         ),
-        Sysno::sendmmsg => sys_sendmmsg(
-            uctx.arg0() as _,
-            uctx.arg1().into(),
-            uctx.arg2() as _,
-            uctx.arg3() as _,
-        ),
+        Sysno::sendmmsg => {
+            crate::g57cap::capture_sendmmsg(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            sys_sendmmsg(
+                uctx.arg0() as _,
+                uctx.arg1().into(),
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+            )
+        }
         Sysno::recvmmsg => sys_recvmmsg(
             uctx.arg0() as _,
             uctx.arg1().into(),
@@ -954,11 +1034,11 @@ pub fn handle_syscall(
         #[cfg(feature = "ebpf")]
         Sysno::bpf => posix_bpf::sys_bpf(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
 
+        // userfaultfd: SIGBUS-mode subset for ART's compacting collector.
+        Sysno::userfaultfd => sys_userfaultfd(uctx.arg0() as u32),
+
         // dummy fds
-        Sysno::fanotify_init
-        | Sysno::userfaultfd
-        | Sysno::perf_event_open
-        | Sysno::memfd_secret => sys_dummy_fd(sysno),
+        Sysno::fanotify_init | Sysno::perf_event_open | Sysno::memfd_secret => sys_dummy_fd(sysno),
 
         Sysno::timer_create => {
             sys_timer_create(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2().into())
@@ -983,11 +1063,14 @@ pub fn handle_syscall(
         Sysno::ioprio_set => Ok(0),
         Sysno::ioprio_get => Ok(0),
 
-        // Known benign unimplemented syscalls (glibc handles ENOSYS gracefully)
-        Sysno::rseq => {
-            debug!("sys_rseq: not implemented, returning ENOSYS");
-            Err(kerrno::KError::Unsupported)
-        }
+        // Restartable sequences: registration/unregistration is implemented;
+        // the critical-section abort hook is wired separately (see WIRING.md).
+        Sysno::rseq => sys_rseq(
+            uctx.arg0(),
+            uctx.arg1() as u32,
+            uctx.arg2() as i32,
+            uctx.arg3() as u32,
+        ),
 
         // TEE syscalls (500-599)
         #[cfg(feature = "tee")]
@@ -1015,7 +1098,14 @@ pub fn handle_syscall(
 
     debug!("Syscall {sysno} return {result:?}");
 
-    uctx.set_retval(result.unwrap_or_else(|err| err.into_syscall_return()) as _);
+    let ret = result.unwrap_or_else(|err| err.into_syscall_return());
+    uctx.set_retval(ret as _);
+    crate::g50loop::record_return(ret as i64);
+    // G43: record the post-syscall user RIP for resume-path control-flow calls
+    // (rt_sigreturn restores the interrupted RIP here; futex/restart return to
+    // their caller). A fault dump correlates this with the ART transition window.
+    crate::g50loop::record_ctrl(sysno as u32, uctx.ip() as u64, ret as i64);
+    enomsg_trace(sysno, ret as i64);
 
     // The signal frame already recorded whether the interrupted syscall should
     // restart. Applying that decision again would roll back the restored context.
@@ -1027,6 +1117,36 @@ pub fn handle_syscall(
     } else {
         UserThreadRuntimeAction::Continue
     }
+}
+
+/// G43 diagnostic (`xkernel.enomsg=1`): logs any syscall returning `ENOMSG`
+/// (-42) with its number and the calling task name, to pinpoint which IPC path
+/// (e.g. `msgrcv` vs `recvmsg`) the Android tombstoned/crash_dump64 pipeline
+/// fails on. Default off; the hot path pays one relaxed atomic load.
+fn enomsg_trace(sysno: Sysno, ret: i64) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static INIT: AtomicBool = AtomicBool::new(false);
+    if ret != -42 {
+        return;
+    }
+    if !INIT.load(Ordering::Relaxed) {
+        let on = khal::firmware::cmdline()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .any(|a| a == "xkernel.enomsg=1");
+        ENABLED.store(on, Ordering::Relaxed);
+        INIT.store(true, Ordering::Relaxed);
+    }
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut name = [0_u8; 16];
+    let n = ktask::current().copy_name(&mut name);
+    let name = core::str::from_utf8(&name[..n]).unwrap_or("?");
+    let tid = kprocess::current_user_tid();
+    let pid = kprocess::current_user_pid();
+    warn!("ENOMSG sysno={sysno} pid={pid} tid={tid} comm={name}");
 }
 
 /// Evaluates the current thread's seccomp filters and, if a decision was

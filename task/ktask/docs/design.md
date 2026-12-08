@@ -127,6 +127,47 @@ SMP affinity migration, same-CPU reuse and a prepared timer armed from switch-ou
 to wake the blocked task. They use event handshakes rather than elapsed-time
 assertions; synchronous timer draining stays outside scheduler notifications.
 
+## Pressure-stall sampling (psi)
+
+`ktask::psi` samples the stalls a PSI consumer reports. It lives here because
+only the task layer can classify them, and it cannot depend on `kpsi`
+(`kpsi -> ksync -> ktask` would be a cycle). The consumer registers a sink
+instead, exactly as `ktracing` does through `tracing_hooks`; `kpsi::hooks::install`
+is that consumer.
+
+Two mechanisms, deliberately different in cost:
+
+- **CPU `some`** is per-task. `note_task_state` is called from `set_state` and
+  `transition_state`; `Ready` arms a runnable-wait timestamp and `Running` bills
+  the elapsed delta to the sink. No global counter or lock is involved, so the
+  scheduler's hottest path never serializes on PSI. System-level CPU `full` is
+  not reported, matching Linux's always-zero line.
+- **Memory / I/O `some` and `full`** are whole-machine union intervals. A resource
+  owner marks the current task with the RAII `stall_guard`; the sampler keeps
+  per-resource stalled counts and a non-idle population, and bills an interval
+  when its classification changes or when the consumer calls `sample_stalls`.
+  `full` means every non-idle task is stalled on that resource.
+
+Cost when no sink is registered: `note_task_state` is `#[inline]` and its gate is
+a single `klazy::Once::get` `Acquire` load, so the state-change path pays one
+predictable load and branch — no clock read, no counter update, no lock. The
+sampling body is a separate non-inlined function.
+
+Membership is idempotent: per-task `is_nonidle` and stall-bit masks are RMWs whose
+previous value decides whether a global counter moves, so a state note racing a
+concurrent wake cannot drift the counters. `note_nonidle` reads the flag before
+swapping, so the common `Ready -> Running` transition pays no RMW, and it only
+takes the population lock when some task is already stalled.
+
+Lock order: run-queue scheduler lock -> `POPULATION` (a leaf spinlock). The sink
+is therefore called with IRQs masked and possibly under `POPULATION`: it must be
+lock-free, non-blocking and allocation-free. `stall_guard` is task-context only;
+`Exited` clears any mark whose guard was not unwound.
+
+`ut-tests/psi.rs` covers the interval classification and billing on a local
+population with an explicit non-idle snapshot, so it neither installs the global
+sink nor mutates the counters a running kernel samples.
+
 ## Inline Scheduler Entries
 
 Task entry storage distinguishes an ordinary owned closure, an inline function
@@ -177,6 +218,37 @@ Internal task without reboxing the closure or allocating a PID. This enables
 callers with a rollback boundary to migrate independently of legacy `spawn`
 and worker-growth paths. Tests verify unchanged entry address, identity, and
 capture release on execution or cancellation. Stack allocation is unchanged.
+
+## procfs wait-point and syscall diagnostics
+
+`diag` and `syscall_site` back the standard procfs entries debuggerd reads for
+a native backtrace (`/proc/<pid>/task/<tid>/{wchan,stack,syscall}`). They are
+query/record helpers only; procfs owns the file nodes, permissions and text.
+
+`diag::kernel_backtrace(task)` captures the calling task's live stack
+(`Backtrace::capture`) or, for a task that has fully switched out, unwinds its
+saved context-switch frame (`Backtrace::capture_trap` from `ctx().backtrace_frame()`
+on x86_64, `r29`/`lr` on aarch64) — the same source the snapshot dump uses. A
+task that is running on another CPU, or still marked `on_cpu` mid-switch, has
+no stable stack to walk, so the query returns `None` rather than racing its
+execution. `diag::wchan(task)` returns `None` unless the task is blocked, then
+resolves the innermost non-scheduler frame to a demangled kernel symbol via
+`backtrace::lookup_symbol`. Scheduler machinery (`context_switch`, `switch_to`,
+`blocked_resched`, `park_task`, `::resched`, `schedule_tail`) is skipped so the
+name is the wait site (futex, epoll, completion), matching Linux `get_wchan()`.
+Both degrade to "no symbol" when the compact symbol table is absent.
+
+`syscall_site::SyscallSite` is a per-task record of the current syscall entry
+(`nr`, six args, user SP, user PC). Only the owning task writes it:
+`TaskInner::record_syscall_site` at dispatch entry and `clear_syscall_site` on
+return (the syscall layer drives both). Publication is a Release store of the
+syscall number paired with an Acquire load in `snapshot()`, so a reader that
+sees an active number observes at least that entry's arguments. It is a
+best-effort diagnostic sample, not a synchronized snapshot: a task entering its
+next syscall mid-sample can mix fields of two consecutive calls, the same
+contract Linux's unlocked `task_current_syscall` walk has. All fields are
+relaxed atomics (no lock), so the syscall-path cost is a handful of ordinary
+stores.
 
 ## Test Layout
 
@@ -371,6 +443,8 @@ task/ktask/
 │   │   ├── poll.rs            # poll helpers
 │   │   └── time.rs            # sleep timer future
 │   ├── wait_queue.rs          # event-driven blocking wait
+│   ├── diag.rs                # procfs wchan/stack queries (saved-frame unwind)
+│   ├── syscall_site.rs        # per-task current-syscall record for /proc syscall
 │   ├── timers.rs              # owned timer adapter and IRQ heartbeat hook
 │   ├── tracing_hooks.rs       # sched trace hook registration
 │   └── snapshot/              # optional task/CPU snapshot and backtrace
@@ -438,6 +512,8 @@ kruntime::init_scheduler()/init_scheduler_secondary()
 | `WaitQueue` | Event-driven blocking wait API |
 | `timers` | Owned timer adapter, static CPU queues and timer IRQ heartbeat hook |
 | `snapshot` / `task_registry` | Optional diagnostics: snapshot / watchdog / NMI share a task walk. Mutex-wait checks sample the current tick after each task snapshot and drop a start time later than that sample. |
+| `diag` | procfs `wchan`/`stack` queries: unwind the calling task's live stack or a switched-out task's saved context-switch frame; skip scheduler frames for the wait point. Refuses a task still `on_cpu` mid-switch. |
+| `syscall_site` | Per-task current-syscall entry record (`nr`, args, user SP/PC) published by `ksyscall` at dispatch entry and cleared on return; sampled by procfs `syscall`. |
 
 ### Prepared timer core dependency
 

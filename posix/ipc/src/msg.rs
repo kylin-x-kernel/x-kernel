@@ -13,6 +13,7 @@ use kcred::{
 use kerrno::{KError, KResult, LinuxError};
 use kprocess::{Pid, current_user_process};
 use ksync::{Mutex, static_lock};
+use ktask::WaitQueue;
 use linux_raw_sys::general::*;
 use osvm::VirtPtr;
 use posix_types::{IpcPerm, UserConstPtr, UserPtr, msgbuf, msginfo, msqid_ds};
@@ -83,6 +84,18 @@ pub struct MessageQueue {
     pub total_bytes: usize,
     /// Whether control operations marked this queue for removal.
     pub mark_removed: bool,
+    /// Receivers blocked in `sys_msgrcv` waiting for a matching message.
+    ///
+    /// `sys_msgsnd` notifies it after enqueueing; `IPC_RMID` notifies it so
+    /// waiters observe `mark_removed` and return `EIDRM`. Cloned out of the
+    /// queue mutex before sleeping so a sender can enqueue and wake without
+    /// holding the mutex across the receiver's predicate recheck.
+    pub recv_wq: Arc<WaitQueue>,
+    /// Senders blocked in `sys_msgsnd` waiting for byte capacity.
+    ///
+    /// `sys_msgrcv` notifies it after removing a message; `IPC_RMID` notifies it
+    /// so waiters observe `mark_removed` and return `EIDRM`.
+    pub send_wq: Arc<WaitQueue>,
 }
 
 impl MessageQueue {
@@ -131,6 +144,8 @@ impl MessageQueue {
             messages: Vec::new(),
             total_bytes: 0,
             mark_removed: false,
+            recv_wq: Arc::new(WaitQueue::new()),
+            send_wq: Arc::new(WaitQueue::new()),
         }
     }
 
@@ -229,6 +244,31 @@ impl MessageQueue {
         }
 
         Err(KError::from(LinuxError::ENOMSG))
+    }
+
+    /// Selects the message a receive would transfer, without mutating the queue.
+    ///
+    /// Returns `(index, should_remove)`: `MSG_COPY` selects by index and keeps
+    /// the message; type selection removes it. Shared by the transfer path and
+    /// the blocking-wait predicate so both agree on what counts as a match.
+    fn receive_target(&self, msgtyp: i64, flags: &MsgRcvFlags) -> Option<(usize, bool)> {
+        if flags.contains(MsgRcvFlags::MSG_COPY) {
+            let index = msgtyp as usize;
+            return (index < self.get_total_message_count()).then_some((index, false));
+        }
+        let matched = match msgtyp {
+            0 => self.find_first_message(),
+            typ if typ > 0 => {
+                if flags.contains(MsgRcvFlags::MSG_EXCEPT) {
+                    self.find_message_not_equal(typ)
+                } else {
+                    self.find_message_by_type(typ)
+                }
+            }
+            typ if typ < 0 => self.find_message_less_equal(typ.abs()),
+            _ => None,
+        };
+        matched.map(|(index, ..)| (index, true))
     }
 }
 
@@ -420,8 +460,11 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> KResult<isize> {
 
 /// Copies a user message into a queue and returns zero.
 ///
-/// `msgsz` excludes the type header. Requires sleepable current-process context;
-/// a full queue returns immediately even without IPC_NOWAIT.
+/// `msgsz` excludes the type header. Requires sleepable current-process context.
+/// Without `IPC_NOWAIT` a full queue blocks the sender on the queue's sender
+/// wait queue until a receiver frees capacity, the queue is removed (`EIDRM`),
+/// or a fatal signal arrives (`EINTR`); `IPC_NOWAIT` returns `EAGAIN` instead.
+/// Enqueueing wakes receivers blocked in `sys_msgrcv`.
 ///
 /// # Errors
 ///
@@ -457,30 +500,46 @@ pub fn sys_msgsnd(
     let cred = kprocess::current_cred();
     let current_pid = current_user_process().pid();
 
-    let msg_queue = {
+    let msg_queue_arc = {
         let msg_manager = MSG_MANAGER.lock();
         msg_manager
             .get_queue_by_msqid(msqid)
             .ok_or(KError::from(LinuxError::EINVAL))
     }?;
 
-    let mut msg_queue = msg_queue.lock();
+    let send_wq = msg_queue_arc.lock().send_wq.clone();
+    let recv_wq = msg_queue_arc.lock().recv_wq.clone();
 
-    check_queue_access(&msg_queue, &cred, IPC_WRITE)?;
+    let mut msg_queue = msg_queue_arc.lock();
+    loop {
+        check_queue_access(&msg_queue, &cred, IPC_WRITE)?;
 
-    let would_exceed_bytes =
-        msg_queue.total_bytes + data_vec.len() > msg_queue.msqid_ds.msg_qbytes as usize;
-    let would_exceed_messages =
-        (msg_queue.msqid_ds.msg_qnum + 1) as usize > msg_queue.msqid_ds.msg_qbytes as usize;
+        let would_exceed_bytes =
+            msg_queue.total_bytes + data_vec.len() > msg_queue.msqid_ds.msg_qbytes as usize;
+        let would_exceed_messages =
+            (msg_queue.msqid_ds.msg_qnum + 1) as usize > msg_queue.msqid_ds.msg_qbytes as usize;
 
-    if would_exceed_bytes || would_exceed_messages {
+        if !would_exceed_bytes && !would_exceed_messages {
+            break;
+        }
         if flags.contains(MsgSndFlags::IPC_NOWAIT) {
             return Err(KError::from(LinuxError::EAGAIN));
         }
 
-        warn!("sys_msgsnd: blocking send not implemented, returning EAGAIN");
-
-        return Err(KError::from(LinuxError::EAGAIN));
+        // Block until capacity frees, the queue is removed, or a fatal signal
+        // arrives (Linux `do_msgsnd()` sleeps on the queue's sender wait queue).
+        drop(msg_queue);
+        let payload_len = data_vec.len();
+        let killed = send_wq.wait_until_killable(|| {
+            let queue = msg_queue_arc.lock();
+            queue.mark_removed
+                || (queue.total_bytes + payload_len <= queue.msqid_ds.msg_qbytes as usize
+                    && (queue.msqid_ds.msg_qnum + 1) as usize <= queue.msqid_ds.msg_qbytes as usize)
+        });
+        if killed {
+            return Err(KError::from(LinuxError::EINTR));
+        }
+        msg_queue = msg_queue_arc.lock();
     }
 
     msg_queue.enqueue_message(mtype, data_vec)?;
@@ -489,7 +548,9 @@ pub fn sys_msgsnd(
 
     msg_queue.msqid_ds.msg_stime = current_unix_seconds();
 
-    warn!("sys_msgsnd: wakeup of waiting receivers not implemented");
+    drop(msg_queue);
+    // Wake receivers blocked in `sys_msgrcv` (Linux `ss_wakeup()`).
+    recv_wq.notify_all(false);
     Ok(0)
 }
 
@@ -497,7 +558,10 @@ pub fn sys_msgsnd(
 ///
 /// `msgtyp` selects FIFO (zero), exact/excluded type (positive), lowest type
 /// within an upper bound (negative), or an index with MSG_COPY. Requires
-/// sleepable current-process context. Empty queues do not block.
+/// sleepable current-process context. Without `IPC_NOWAIT`/`MSG_COPY` an empty
+/// (or unmatched) queue blocks the receiver on the queue's receiver wait queue
+/// until a matching message arrives, the queue is removed (`EIDRM`), or a fatal
+/// signal arrives (`EINTR`). Removing a message wakes senders blocked on capacity.
 ///
 /// # Errors
 ///
@@ -525,89 +589,71 @@ pub fn sys_msgrcv(
         }
     }
 
-    let msg_queue = {
+    let msg_queue_arc = {
         let msg_manager = MSG_MANAGER.lock();
         msg_manager
             .get_queue_by_msqid(msqid)
             .ok_or(KError::from(LinuxError::EINVAL))
     }?;
 
-    let mut msg_queue = msg_queue.lock();
+    let recv_wq = msg_queue_arc.lock().recv_wq.clone();
+    let send_wq = msg_queue_arc.lock().send_wq.clone();
 
-    check_queue_access(&msg_queue, &cred, IPC_READ)?;
+    loop {
+        let mut msg_queue = msg_queue_arc.lock();
+        check_queue_access(&msg_queue, &cred, IPC_READ)?;
 
-    let (mtype, data_slice, index, should_remove) = if flags.contains(MsgRcvFlags::MSG_COPY) {
-        let index = msgtyp as usize;
-
-        if index >= msg_queue.get_total_message_count() {
-            return Err(KError::from(LinuxError::ENOMSG));
-        }
+        let (index, should_remove) = match msg_queue.receive_target(msgtyp, &flags) {
+            Some(target) => target,
+            None => {
+                // MSG_COPY is inherently nonblocking; IPC_NOWAIT opts out of
+                // waiting. Otherwise sleep until a match arrives (Linux
+                // `do_msgrcv()` waits on the queue's receiver wait queue).
+                if flags.contains(MsgRcvFlags::IPC_NOWAIT) || flags.contains(MsgRcvFlags::MSG_COPY)
+                {
+                    return Err(KError::from(LinuxError::ENOMSG));
+                }
+                drop(msg_queue);
+                let killed = recv_wq.wait_until_killable(|| {
+                    let queue = msg_queue_arc.lock();
+                    queue.mark_removed || queue.receive_target(msgtyp, &flags).is_some()
+                });
+                if killed {
+                    return Err(KError::from(LinuxError::EINTR));
+                }
+                continue;
+            }
+        };
 
         let message = msg_queue
             .get_message_by_index(index)
             .ok_or(KError::from(LinuxError::ENOMSG))?;
-
-        (message.mtype, &message.data[..], index, false)
-    } else {
-        let matched_message = match msgtyp {
-            0 => msg_queue.find_first_message(),
-            typ if typ > 0 => {
-                if flags.contains(MsgRcvFlags::MSG_EXCEPT) {
-                    msg_queue.find_message_not_equal(typ)
-                } else {
-                    msg_queue.find_message_by_type(typ)
-                }
-            }
-            typ if typ < 0 => {
-                let abs_typ = typ.abs();
-                msg_queue.find_message_less_equal(abs_typ)
-            }
-            _ => None,
-        };
-
-        match matched_message {
-            Some((index, mtype, data_slice)) => (mtype, data_slice, index, true),
-            None => {
-                if flags.contains(MsgRcvFlags::IPC_NOWAIT) {
-                    return Err(KError::from(LinuxError::ENOMSG));
-                }
-
-                warn!("sys_msgrcv: blocking receive not implemented, returning ENOMSG");
-                return Err(KError::from(LinuxError::ENOMSG));
-            }
-        }
-    };
-
-    if data_slice.len() > msgsz {
-        if flags.contains(MsgRcvFlags::MSG_NOERROR) {
-            // truncate
-        } else {
+        let mtype = message.mtype;
+        let data_len = message.data.len();
+        if data_len > msgsz && !flags.contains(MsgRcvFlags::MSG_NOERROR) {
             return Err(KError::from(LinuxError::E2BIG));
         }
-    }
+        let copy_len = data_len.min(msgsz);
 
-    let mtype_ptr = msgp.cast::<i64>();
-    mtype_ptr.write_vm(mtype)?;
+        let mtype_ptr = msgp.cast::<i64>();
+        mtype_ptr.write_vm(mtype)?;
+        let data_ptr = UserPtr::<u8>::from(msgp.as_ptr() as usize + size_of::<i64>());
+        data_ptr.write_vm_slice(&message.data[..copy_len])?;
 
-    let data_ptr = UserPtr::<u8>::from(msgp.as_ptr() as usize + size_of::<i64>());
-    let copy_len = data_slice.len().min(msgsz);
-    data_ptr.write_vm_slice(&data_slice[..copy_len])?;
-
-    if should_remove {
-        msg_queue.remove_message_by_index(index)?;
-    }
-
-    if should_remove {
+        if should_remove {
+            msg_queue.remove_message_by_index(index)?;
+        }
         msg_queue.msqid_ds.msg_lrpid = current_pid as _;
         msg_queue.msqid_ds.msg_rtime = current_unix_seconds();
+        drop(msg_queue);
 
-        warn!("sys_msgrcv: wakeup of waiting senders not implemented");
-    } else {
-        msg_queue.msqid_ds.msg_lrpid = current_pid as _;
-        msg_queue.msqid_ds.msg_rtime = current_unix_seconds();
+        if should_remove {
+            // Removing a message frees byte capacity; wake blocked senders
+            // (Linux `rs_wakeup()`).
+            send_wq.notify_all(false);
+        }
+        return Ok(copy_len as isize);
     }
-
-    Ok(copy_len as isize)
 }
 
 /// Queries, updates or marks queue metadata for removal.
@@ -785,21 +831,20 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: UserPtr<u8>) -> KResult<isize> {
     }
     if cmd == IPC_RMID {
         msg_queue.mark_removed = true;
-
-        if msg_queue.msqid_ds.msg_qnum == 0 {
-            drop(msg_queue);
-
-            MSG_MANAGER.lock().remove_msqid(msqid);
-
-            warn!(
-                "sys_msgctl[IPC_RMID]: wakeup of waiting processes after queue deletion not \
-                 implemented"
-            );
-
-            return Ok(0);
-        }
-
         msg_queue.msqid_ds.msg_ctime = current_unix_seconds();
+        let recv_wq = msg_queue.recv_wq.clone();
+        let send_wq = msg_queue.send_wq.clone();
+        let is_empty = msg_queue.msqid_ds.msg_qnum == 0;
+        drop(msg_queue);
+
+        // Wake blocked receivers/senders so they recheck `mark_removed` and
+        // return EIDRM (Linux `freeque()` wakes both wait queues).
+        recv_wq.notify_all(false);
+        send_wq.notify_all(false);
+
+        if is_empty {
+            MSG_MANAGER.lock().remove_msqid(msqid);
+        }
 
         return Ok(0);
     }

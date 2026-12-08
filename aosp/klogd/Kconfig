@@ -1,0 +1,16 @@
+menu "Android logd"
+
+config KFEAT_AOSP_LOGD
+    bool "Android logd kernel-side socket service"
+    depends on KFEAT_FS && KFEAT_NET
+    default n
+    help
+      Enable the kernel-side Android log service (crate `klogd`): the
+      /dev/socket/logdw (datagram), logdr (seqpacket) and logd (stream)
+      endpoints, a log ring buffer, and logcat dump/stream/clear/getLogSize
+      support. It can run as a kernel-side tap before the real userspace logd
+      starts, and coexist with it afterwards.
+
+      Say N unless you are developing the Android logging stack.
+
+endmenu

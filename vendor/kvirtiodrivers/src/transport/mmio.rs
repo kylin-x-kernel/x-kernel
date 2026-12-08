@@ -1,21 +1,23 @@
 //! MMIO transport for VirtIO.
 
-use super::{DeviceStatus, DeviceType, DeviceTypeError, Transport};
-use crate::{
-    Error, PAGE_SIZE, PAGE_SIZE_PHYS, PhysAddr, align_up_phys, queue::Descriptor,
-    transport::InterruptStatus,
-};
 use core::{
     convert::{TryFrom, TryInto},
     mem::{align_of, size_of},
     ops::Deref,
     ptr::NonNull,
 };
+
 use safe_mmio::{
     UniqueMmioPointer, field, field_shared,
     fields::{ReadPure, ReadPureWrite, WriteOnly},
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+use super::{DeviceStatus, DeviceType, DeviceTypeError, Transport};
+use crate::{
+    Error, PAGE_SIZE, PAGE_SIZE_PHYS, PhysAddr, align_up_phys, queue::Descriptor,
+    transport::InterruptStatus,
+};
 
 const MAGIC_VALUE: u32 = 0x7472_6976;
 pub(crate) const LEGACY_VERSION: u32 = 1;
@@ -573,7 +575,8 @@ impl Transport for MmioTransport<'_> {
     fn read_config_space<T: FromBytes + IntoBytes>(&self, offset: usize) -> Result<T, Error> {
         assert!(
             align_of::<T>() <= 4,
-            "Driver expected config space alignment of {} bytes, but VirtIO only guarantees 4 byte alignment.",
+            "Driver expected config space alignment of {} bytes, but VirtIO only guarantees 4 \
+             byte alignment.",
             align_of::<T>()
         );
         assert!(offset.is_multiple_of(align_of::<T>()));
@@ -603,7 +606,8 @@ impl Transport for MmioTransport<'_> {
     ) -> Result<(), Error> {
         assert!(
             align_of::<T>() <= 4,
-            "Driver expected config space alignment of {} bytes, but VirtIO only guarantees 4 byte alignment.",
+            "Driver expected config space alignment of {} bytes, but VirtIO only guarantees 4 \
+             byte alignment.",
             align_of::<T>()
         );
         assert!(offset.is_multiple_of(align_of::<T>()));
@@ -644,8 +648,8 @@ mod tests {
     #[test]
     fn reads_modern_header() {
         let mut header = VirtIOHeader::make_fake_header(MODERN_VERSION, 1, 0, 0, 4);
-        let info = unsafe { read_mmio_header(header_pointer(&mut header), CONFIG_SPACE_OFFSET) }
-            .unwrap();
+        let info =
+            unsafe { read_mmio_header(header_pointer(&mut header), CONFIG_SPACE_OFFSET) }.unwrap();
         assert_eq!(
             info,
             MmioHeaderInfo {
@@ -658,8 +662,8 @@ mod tests {
     #[test]
     fn reads_legacy_header() {
         let mut header = VirtIOHeader::make_fake_header(LEGACY_VERSION, 2, 0, 0, 4);
-        let info = unsafe { read_mmio_header(header_pointer(&mut header), CONFIG_SPACE_OFFSET) }
-            .unwrap();
+        let info =
+            unsafe { read_mmio_header(header_pointer(&mut header), CONFIG_SPACE_OFFSET) }.unwrap();
         assert_eq!(info.version, MmioVersion::Legacy);
         assert_eq!(info.device_id, 2);
     }
@@ -728,8 +732,8 @@ mod tests {
         let mut header = VirtIOHeader::make_fake_header(MODERN_VERSION, 1, 0, 0, 4);
         header.status = ReadPureWrite(DeviceStatus::DRIVER_OK);
 
-        let info = unsafe { read_mmio_header(header_pointer(&mut header), CONFIG_SPACE_OFFSET) }
-            .unwrap();
+        let info =
+            unsafe { read_mmio_header(header_pointer(&mut header), CONFIG_SPACE_OFFSET) }.unwrap();
         assert_eq!(info.device_id, 1);
         assert_eq!(header.status.0, DeviceStatus::DRIVER_OK);
 

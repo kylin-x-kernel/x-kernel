@@ -175,6 +175,24 @@ pub(crate) fn init() {
     SYMTAB.call_once(|| KernelSymtab::parse(&KSYMTAB_BLOB));
 }
 
+/// Look up the symbol covering `ip` in the embedded table.
+///
+/// Returns `None` when the table is unavailable (built without `symtab`, or
+/// `backtrace::init` has not run) or no symbol covers the address.
+pub(crate) fn lookup(ip: usize) -> Option<crate::Symbol> {
+    let Some(Some(symtab)) = SYMTAB.get() else {
+        return None;
+    };
+    let symbol = symtab.lookup(ip)?;
+    let name = core::str::from_utf8(symbol.name).ok()?;
+    Some(crate::Symbol {
+        name,
+        start: ip - symbol.offset,
+        offset: symbol.offset,
+        size: symbol.size,
+    })
+}
+
 /// Append ` name+0xoff/0xsize` for the given instruction pointer.
 ///
 /// Outputs nothing when the symbol table is unavailable or the address is

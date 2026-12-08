@@ -4,11 +4,14 @@
 
 //! Stable folio ownership and synchronized content access.
 
-use alloc::sync::Arc;
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     cell::UnsafeCell,
     mem::MaybeUninit,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use kalloc::{PageRef, UsageKind, alloc_zeroed_page_ref};
@@ -25,11 +28,12 @@ use crate::PageIndex;
 
 mod wait;
 use wait::{FolioWaitBit, WaitMode};
-mod read_parts;
+pub(crate) mod read_parts;
 pub use read_parts::FolioReadPart;
 
 const LOCKED: u8 = 1;
 const WRITEBACK: u8 = 2;
+const REFERENCED: u8 = 4;
 const DIRTY: u8 = 8;
 const INVALIDATED: u8 = 16;
 const UPTODATE: u8 = 32;
@@ -195,6 +199,10 @@ pub struct Folio {
     page: PageRef,
     flags: AtomicU8,
     state: UnsafeCell<FolioState>,
+    /// G59: self-reference armed once after the folio is wrapped in its `Arc`,
+    /// so `wait_for_bit` can register the folio it waits on with the
+    /// abandoned-lock watchdog regardless of which lock path parked the waiter.
+    me: UnsafeCell<Weak<Folio>>,
 }
 
 // SAFETY: bytes and non-atomic state require the unique folio lock token.
@@ -211,12 +219,27 @@ impl Folio {
     /// Allocates a zeroed, non-uptodate page not yet associated with a mapping.
     pub fn new_zeroed(index: PageIndex) -> KResult<Self> {
         let page = alloc_zeroed_page_ref(UsageKind::PageCache).map_err(|_| KError::NoMemory)?;
+        crate::diag::folio_alloc();
         Ok(Self {
             index,
             page,
             flags: AtomicU8::new(0),
             state: UnsafeCell::new(FolioState::default()),
+            me: UnsafeCell::new(Weak::new()),
         })
+    }
+
+    /// G59: arm the self-reference once the folio lives in its `Arc`. Called at
+    /// every `Arc::new(Folio)` publication site before the folio is shared.
+    ///
+    /// # Safety
+    /// Caller holds the only `Arc` to this freshly created folio (no concurrent
+    /// reader of `me` yet), so writing the self-reference is exclusive.
+    pub(crate) unsafe fn arm_self(arc: &Arc<Self>) {
+        // SAFETY: the caller guarantees exclusive access to this just-created
+        // folio before publication; `me` is written once here and only read
+        // afterwards under the folio's publication ordering.
+        unsafe { *arc.me.get() = Arc::downgrade(arc) };
     }
 
     fn addr(&self) -> VirtAddr {
@@ -291,6 +314,24 @@ impl Folio {
         self.flags.load(Ordering::Acquire) & WRITEBACK != 0
     }
 
+    /// Marks this folio recently accessed, for second-chance reclaim.
+    ///
+    /// One relaxed atomic OR on the access path (the cost Linux's
+    /// `mark_page_accessed` pays); it publishes no other state, so `Relaxed` is
+    /// sufficient. Reclaim clears it via [`Self::take_referenced`] and gives a
+    /// set folio one pass of grace before evicting it.
+    pub(crate) fn mark_referenced(&self) {
+        self.flags.fetch_or(REFERENCED, Ordering::Relaxed);
+    }
+
+    /// Clears the referenced mark, returning whether it was set.
+    ///
+    /// Reclaim uses this as the clock hand: a folio that was accessed since the
+    /// last pass survives this pass (second chance); an unmarked one is evicted.
+    pub(crate) fn take_referenced(&self) -> bool {
+        self.flags.fetch_and(!REFERENCED, Ordering::Relaxed) & REFERENCED != 0
+    }
+
     pub(super) fn wait_writeback(&self, wait: &CompletionWait) {
         // A shared bit wait observes one completion. Without the folio lock,
         // writeback may restart before this task runs, so recheck here.
@@ -363,6 +404,7 @@ impl Folio {
 
 impl Drop for Folio {
     fn drop(&mut self) {
+        crate::diag::folio_drop();
         debug_assert_eq!(*self.flags.get_mut() & LOCKED, 0);
         let writeback = *self.flags.get_mut() & WRITEBACK != 0;
         let dirty = *self.flags.get_mut() & DIRTY != 0;
@@ -410,6 +452,7 @@ impl FolioGuard<'_> {
         let read = FolioRead {
             folio: folio.clone(),
         };
+        note_read_lock(folio);
         // Transfer the existing lock token; never unlock between publication
         // and handing initialization to the filesystem.
         core::mem::forget(self);
@@ -582,7 +625,271 @@ impl FolioRead {
 
 impl Drop for FolioRead {
     fn drop(&mut self) {
+        forget_read_lock(&self.folio);
         self.folio.unlock();
+    }
+}
+
+// Tracks live read-initialization locks so a watchdog can release one whose
+// owning token was abandoned (e.g. the initializing task died mid-read, freeing
+// its stack without running `Drop`). Without this, the folio stays locked
+// forever and every later demand read of that page wedges. Normal synchronous
+// nested bio reads complete in microseconds, so a lock held past the threshold
+// is treated as abandoned: the folio is invalidated and unlocked, letting
+// waiters retry with a fresh identity. The abandoned allocation itself leaks
+// but no longer blocks the cache.
+ksync::static_lock! {
+    static READ_LOCKS: ksync::spin::SpinNoIrq<Vec<(Weak<Folio>, u64)>> =
+        ksync::spin::SpinNoIrq::new(Vec::new());
+}
+// G59: folios a task is *waiting* to lock for read-in, tracked separately from
+// READ_LOCKS so a concurrent holder's `forget_read_lock` (which removes every
+// READ_LOCKS entry for the folio) cannot erase the waiter's registration. The
+// watchdog sweeps both registries; a `ReadWaitGuard` removes its own entry on
+// drop. This catches the nested-bio ABBA case where the folio is locked by a
+// plain `FolioGuard` holder absent from READ_LOCKS.
+ksync::static_lock! {
+    static WAIT_LOCKS: ksync::spin::SpinNoIrq<Vec<(Weak<Folio>, u64)>> =
+        ksync::spin::SpinNoIrq::new(Vec::new());
+}
+static READ_LOCK_WATCHDOG: AtomicBool = AtomicBool::new(false);
+
+fn abandoned_lock_threshold_ns() -> u64 {
+    if cfg!(unittest) {
+        return 50_000_000;
+    }
+    // G59: allow A/B tuning of the abandoned-read-lock release threshold via
+    // `xkernel.foliowd_ms=N` (default 10000ms). A shorter threshold lets the
+    // watchdog break a stuck nested-bio folio lock sooner; used to confirm the
+    // abandoned-lock theory behind the PMS parallel-parser stall.
+    ksync::static_lock! {
+        static CACHED: ksync::spin::SpinNoIrq<Option<u64>> = ksync::spin::SpinNoIrq::new(None);
+    }
+    let mut cached = CACHED.lock();
+    if let Some(ns) = *cached {
+        return ns;
+    }
+    let ms = khal::cmdline()
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .find_map(|arg| arg.strip_prefix("xkernel.foliowd_ms="))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10_000);
+    let ns = ms.saturating_mul(1_000_000);
+    *cached = Some(ns);
+    ns
+}
+
+pub(crate) fn note_read_lock(folio: &Arc<Folio>) {
+    READ_LOCKS
+        .lock()
+        .push((Arc::downgrade(folio), khal::time::monotonic_time_nanos()));
+    if !READ_LOCK_WATCHDOG.swap(true, Ordering::Relaxed) {
+        ktask::spawn_with_name(
+            || loop {
+                ktask::sleep(ktime_types::TimeSpan::from_millis(if cfg!(unittest) {
+                    10
+                } else {
+                    1000
+                }));
+                sweep_abandoned_read_locks();
+            },
+            alloc::string::String::from("folio-read-watchdog"),
+        );
+    }
+}
+
+pub(crate) fn forget_read_lock(folio: &Folio) {
+    let ptr = core::ptr::from_ref(folio);
+    READ_LOCKS
+        .lock()
+        .retain(|(weak, _)| !core::ptr::eq(weak.as_ptr(), ptr));
+}
+
+/// G59: registers a folio that a task is *waiting* to lock for read-in with the
+/// abandoned-read-lock watchdog. A nested-bio ABBA deadlock (folio lock held by
+/// a task blocked on the mapping lock while a package-parsing thread holds the
+/// mapping lock and waits the folio) leaves the folio locked with no active
+/// reader and, when the holder used a plain `FolioGuard` rather than `into_read`,
+/// absent from `READ_LOCKS`. Tracking the waited folio lets the watchdog release
+/// the abandoned lock so the waiter retries and the cycle breaks. The guard
+/// forgets the registration when the wait ends.
+pub(crate) struct ReadWaitGuard<'a> {
+    folio: &'a Arc<Folio>,
+}
+
+impl<'a> ReadWaitGuard<'a> {
+    pub(crate) fn new(folio: &'a Arc<Folio>) -> Self {
+        WAIT_LOCKS
+            .lock()
+            .push((Arc::downgrade(folio), khal::time::monotonic_time_nanos()));
+        Self { folio }
+    }
+}
+
+impl Drop for ReadWaitGuard<'_> {
+    fn drop(&mut self) {
+        // G60: remove exactly ONE registration for this folio, not every entry
+        // sharing its pointer. Multiple tasks can wait on the same folio; the
+        // old `retain` erased all of them when any one waiter finished, leaving
+        // a still-parked sibling untracked so the watchdog could never rescue
+        // it (the FOLIOWAITSTUCK index=8221 stranded-waiter boot wedge). Each
+        // waiter pushes one entry and drops one, so removing a single matching
+        // entry keeps the registry balanced while preserving sibling tracking.
+        let ptr = Arc::as_ptr(self.folio);
+        let mut locks = WAIT_LOCKS.lock();
+        if let Some(pos) = locks
+            .iter()
+            .position(|(weak, _)| core::ptr::eq(weak.as_ptr(), ptr))
+        {
+            locks.remove(pos);
+        }
+    }
+}
+
+/// G59: register the folio a `wait_for_bit` is about to park on with the
+/// watchdog, using the folio's armed self-reference. This covers every lock
+/// path (killable, uninterruptible, readahead, truncate, invalidate) without
+/// each caller having to wrap the wait. Returns a guard that removes the entry
+/// when the wait ends; `None` if the self-reference is not armed yet.
+pub(crate) fn note_wait_lock(folio: &Folio) -> Option<WaitLockReg> {
+    // SAFETY: `me` is armed once at publication before the folio is shared and
+    // only read afterwards; this read races no writer.
+    let me = unsafe { (*folio.me.get()).clone() };
+    let Some(arc) = me.upgrade() else {
+        if folio.flags.load(Ordering::Acquire) & LOCKED != 0
+            && khal::cmdline()
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .any(|arg| arg == "xkernel.foliostuck=1")
+        {
+            warn!(
+                "FOLIOWAITREG-FAIL index={} (me upgrade failed)",
+                folio.index
+            );
+        }
+        return None;
+    };
+    let ptr = Arc::as_ptr(&arc);
+    WAIT_LOCKS
+        .lock()
+        .push((Arc::downgrade(&arc), khal::time::monotonic_time_nanos()));
+    Some(WaitLockReg { ptr })
+}
+
+/// Removes a `note_wait_lock` registration when the wait ends.
+pub(crate) struct WaitLockReg {
+    ptr: *const Folio,
+}
+
+impl Drop for WaitLockReg {
+    fn drop(&mut self) {
+        // G60: remove exactly one matching registration (see ReadWaitGuard::drop)
+        // so a finishing waiter does not erase a still-parked sibling's tracking.
+        let mut locks = WAIT_LOCKS.lock();
+        if let Some(pos) = locks
+            .iter()
+            .position(|(weak, _)| core::ptr::eq(weak.as_ptr(), self.ptr))
+        {
+            locks.remove(pos);
+        }
+    }
+}
+
+/// G59 unittest helpers: inspect/age the abandoned-read-lock registry so a test
+/// can prove the watchdog releases a folio tracked only via `ReadWaitGuard`.
+#[cfg(unittest)]
+pub(crate) fn test_read_lock_registered(folio: &Arc<Folio>) -> bool {
+    WAIT_LOCKS
+        .lock()
+        .iter()
+        .any(|(weak, _)| weak.as_ptr() == Arc::as_ptr(folio))
+}
+
+#[cfg(unittest)]
+pub(crate) fn test_age_and_sweep_read_locks(folio: &Arc<Folio>) {
+    for entry in WAIT_LOCKS.lock().iter_mut() {
+        if entry.0.as_ptr() == Arc::as_ptr(folio) {
+            entry.1 = 0;
+        }
+    }
+    sweep_abandoned_read_locks();
+}
+
+fn sweep_abandoned_read_locks() {
+    let now = khal::time::monotonic_time_nanos();
+    let threshold = abandoned_lock_threshold_ns();
+    let diag = khal::cmdline()
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .any(|arg| arg == "xkernel.foliostuck=1");
+    if diag {
+        wait::dump_stuck_waits(3_000_000_000);
+    }
+    // G43: collect the folios to release/wake under the registry spinlock, then
+    // perform invalidate + bucket-lock wake OUTSIDE it. Holding the IRQ-off
+    // READ_LOCKS/WAIT_LOCKS spinlock across `clear_bit_and_wake`/`wake_waiters`
+    // (which take the hashed wait-bucket spinlock) stalls every concurrent
+    // `note_read_lock` — i.e. every folio read-in registration — system-wide for
+    // as long as the sweep walks the registry, wedging binder transaction file
+    // reads until the Android Watchdog fires. The registry lock now only protects
+    // the Vec retain; the slow wake path runs lock-free.
+    let mut release: Vec<(Arc<Folio>, u64)> = Vec::new();
+    let mut stranded: Vec<(Arc<Folio>, u64)> = Vec::new();
+    let classify = |locks: &mut alloc::vec::Vec<(Weak<Folio>, u64)>,
+                    keep_unlocked: bool,
+                    release: &mut Vec<(Arc<Folio>, u64)>,
+                    stranded: &mut Vec<(Arc<Folio>, u64)>| {
+        locks.retain(|(weak, since)| {
+            let Some(folio) = weak.upgrade() else {
+                return false;
+            };
+            let age = now.saturating_sub(*since);
+            let flags = folio.flags.load(Ordering::Acquire);
+            if diag && age > 1_000_000_000 && flags & LOCKED != 0 {
+                warn!(
+                    "FOLIOSTUCK index={} age_ms={} locked=true uptodate={} strong={}",
+                    folio.index,
+                    age / 1_000_000,
+                    flags & UPTODATE != 0,
+                    weak.strong_count()
+                );
+            }
+            if age <= threshold {
+                return true;
+            }
+            if flags & LOCKED == 0 {
+                // A WAIT_LOCKS entry whose folio is already unlocked but whose
+                // waiter waited past the threshold is a stranded waiter; force a
+                // wake (outside the registry lock) and keep the registration (the
+                // live WaitLockReg removes it on drop). READ_LOCKS entries are
+                // holder-owned and reclaimed here once unlocked.
+                if keep_unlocked {
+                    stranded.push((folio, age / 1_000_000));
+                    return true;
+                }
+                return false;
+            }
+            release.push((folio, age / 1_000_000));
+            false
+        });
+    };
+    classify(&mut READ_LOCKS.lock(), false, &mut release, &mut stranded);
+    classify(&mut WAIT_LOCKS.lock(), true, &mut release, &mut stranded);
+    for (folio, age_ms) in release {
+        warn!(
+            "folio read-watchdog: release abandoned read lock index={} age_ms={}",
+            folio.index, age_ms
+        );
+        folio.invalidate();
+        folio.clear_bit_and_wake(FolioWaitBit::Locked);
+    }
+    for (folio, age_ms) in stranded {
+        warn!(
+            "folio read-watchdog: wake stranded waiter index={} age_ms={}",
+            folio.index, age_ms
+        );
+        folio.wake_waiters(FolioWaitBit::Locked);
     }
 }
 

@@ -643,7 +643,68 @@ pub(crate) fn sys_clone(
         req.set_pidfd(parent_tid);
     }
 
-    req.do_clone(uctx)
+    let result = req.do_clone(uctx);
+    // G43 empirical A/B (`xkernel.cloneyield=1`): after a successful clone, yield
+    // the parent once before returning to user space. Tests whether letting the
+    // child / peer CPUs settle before the parent resumes its ART fork/GC transition
+    // reduces the Nterp mutator-unheld crash. Default off: zero behavior change.
+    if result.is_ok() && clone_yield_gate_on() {
+        g43_yield_and_settle();
+    }
+    result
+}
+
+/// G43 mitigation: yield once, then optionally sleep `xkernel.g43settle_us=N` µs.
+/// A single yield only reschedules this CPU; woken/child threads on other CPUs
+/// may not have completed their ART suspended->runnable transition (state CAS
+/// precedes mutator SharedLock). The short sleep gives cross-CPU threads time to
+/// settle, closing the window more reliably than yield alone. Default 0: yield-only.
+pub(crate) fn g43_yield_and_settle() {
+    ktask::yield_now();
+    let settle_us = g43_settle_us();
+    if settle_us > 0 {
+        ktask::sleep(ktime_types::TimeSpan::from_micros(settle_us));
+    }
+}
+
+/// Cached cmdline value for the G43 settle refinement (`xkernel.g43settle_us=N`).
+/// Returns the post-clone/post-futex-wake settle sleep in microseconds (0 = off).
+pub(crate) fn g43_settle_us() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static VAL: AtomicU64 = AtomicU64::new(u64::MAX);
+    let cached = VAL.load(Ordering::Relaxed);
+    if cached != u64::MAX {
+        return cached;
+    }
+    let parsed = khal::firmware::cmdline()
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .filter_map(|a| {
+            a.strip_prefix("xkernel.g43settle_us=")
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .next_back()
+        .unwrap_or(0);
+    VAL.store(parsed, Ordering::Relaxed);
+    parsed
+}
+
+/// Cached cmdline gate for the G43 clone-yield A/B test (`xkernel.cloneyield=1`).
+fn clone_yield_gate_on() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static GATE: AtomicU8 = AtomicU8::new(0);
+    match GATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = khal::firmware::cmdline()
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .any(|a| a == "xkernel.cloneyield=1");
+            GATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

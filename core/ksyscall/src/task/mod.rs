@@ -23,6 +23,7 @@ mod job;
 mod limits;
 mod namespace;
 mod pidfd;
+mod ptrace;
 mod restart;
 mod rusage;
 mod sched;
@@ -39,6 +40,6 @@ unittest::path_mod_test!(
 
 pub(crate) use self::{
     clone::*, clone3::*, cpu_time::*, credentials::*, ctl::*, execve::*, exit::*, ids::*, job::*,
-    limits::*, namespace::*, pidfd::*, restart::*, rusage::*, sched::*, seccomp::*, signal::*,
-    thread::*, umask::*, wait::*,
+    limits::*, namespace::*, pidfd::*, ptrace::*, restart::*, rusage::*, sched::*, seccomp::*,
+    signal::*, thread::*, umask::*, wait::*,
 };

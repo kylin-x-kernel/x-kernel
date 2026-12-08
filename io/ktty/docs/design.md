@@ -273,6 +273,12 @@ Incomplete canonical lines retain the existing requirement for a line delimiter;
 closure does not synthesize one or turn terminal control characters into data.
 Background readers report EIO immediately after peer closure without consuming
 foreground input; while the peer remains open, they retain foreground waiting.
+The background restriction is scoped to the terminal's controlling session
+(Linux `job_control()`): a reader whose session does not own the terminal is
+never a background job, so it reads and polls IN freely even while another
+session's group holds the foreground. This is the Android console case — init
+binds `/dev/ttyS0` first, and the console service runs in its own session that
+cannot acquire the terminal, yet its interactive input must still be delivered.
 Echo remains best effort because input processing cannot block on its peer's
 output capacity. It is not part of the program-write delivery guarantee.
 
@@ -496,6 +502,14 @@ Linux, a PTY master may query the job-control state of its paired slave.
 Explicit foreground changes and the initial controlling-terminal bind
 share `JobControl::set_foreground`, which wakes readers waiting for
 foreground state changes on success.
+
+Read and poll-IN gating use `JobControl::can_current_read`, which mirrors
+Linux `job_control()` (drivers/tty/tty_io.c): with no foreground group every
+reader passes; a reader in the foreground group passes; any other reader is
+restricted only when its own session is the terminal's controlling session.
+Readers from foreign sessions are not background jobs and receive input
+normally. The restriction itself is still the silent foreground wait described
+above; `SIGTTIN` delivery remains unimplemented.
 
 TTY `open` also implements Linux's implicit controlling-terminal
 acquisition: when `O_NOCTTY` is not set, the current user process is a

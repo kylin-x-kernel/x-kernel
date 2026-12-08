@@ -1,0 +1,18 @@
+menu "Kernel allocator diagnostics"
+
+config KFEAT_MEMTRACE
+    bool "Periodic kernel heap-growth monitor (xkernel.memtrace=1)"
+    default n
+    help
+      Enable kernel heap allocation tracking (crate `kalloc` tracking
+      feature) and a periodic monitor in `ksyscall`. With
+      `xkernel.memtrace=1` on the kernel command line the monitor prints
+      the byte-allocator usage split by category and the largest live
+      allocation sites (raw return addresses, symbolicated offline), to
+      diagnose kernel heap growth during long boots.
+
+      Diagnostic-only; per-allocation backtrace capture adds overhead.
+      Does not embed DWARF in the boot image. Say N unless you are
+      debugging kernel memory usage.
+
+endmenu

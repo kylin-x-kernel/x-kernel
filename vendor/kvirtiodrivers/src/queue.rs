@@ -632,6 +632,30 @@ impl<H: Hal, const SIZE: usize, B: DmaBackend> VirtQueue<H, SIZE, B> {
         }
     }
 
+    /// G43 diagnostic: snapshot the producer/consumer indices so a stalled
+    /// queue can be classified. `avail_published` is the driver's tracked
+    /// `avail.idx`; `avail_mem` is the value actually resident in the shared
+    /// avail ring (what the device reads); `used_mem` is the device's produced
+    /// `used.idx`; `last_used` is the driver's consumed index. A device that
+    /// never advances `used_mem` past `last_used` while `avail_mem` advanced
+    /// has not processed the published descriptors (notify/doorbell gap); a
+    /// `used_mem` ahead of `last_used` is an unclaimed completion (IRQ/drain gap).
+    pub fn ring_state(&self) -> [u16; 6] {
+        // SAFETY: `self.avail`/`self.used` point to valid, aligned, initialised,
+        // dereferenceable ring instances owned by this queue for its lifetime;
+        // these are plain Acquire loads of the shared index fields.
+        unsafe {
+            [
+                self.avail_idx,
+                (*self.avail.as_ptr()).idx.load(Ordering::Acquire),
+                (*self.used.as_ptr()).idx.load(Ordering::Acquire),
+                self.last_used_idx,
+                (*self.avail.as_ptr()).used_event.load(Ordering::Acquire),
+                (*self.used.as_ptr()).avail_event.load(Ordering::Acquire),
+            ]
+        }
+    }
+
     /// Returns the number of free descriptors.
     pub fn available_desc(&self) -> usize {
         #[cfg(feature = "alloc")]

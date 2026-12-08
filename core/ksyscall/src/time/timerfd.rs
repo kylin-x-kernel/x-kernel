@@ -17,15 +17,13 @@ use linux_raw_sys::general::{
 };
 use posix_types::{TimeSpanLike, UserConstPtr, UserPtr};
 
-use super::clock_id::{parse_clock_id, timerfd_clock};
+use super::clock_id::parse_timerfd_clock_id;
 
 /// Creates a timerfd file descriptor.
 pub(crate) fn sys_timerfd_create(clock_id: i32, flags: u32) -> KResult<isize> {
     debug!("sys_timerfd_create <= clock_id: {clock_id}, flags: {flags:#x}");
 
-    let clock = parse_clock_id(clock_id)
-        .and_then(timerfd_clock)
-        .ok_or(KError::InvalidInput)?;
+    let clock = parse_timerfd_clock_id(clock_id).ok_or(KError::InvalidInput)?;
 
     // Linux timerfd_create only accepts TFD_CLOEXEC and TFD_NONBLOCK;
     // TFD_TIMER_CANCEL_ON_SET is a settime-only flag (see sys_timerfd_settime).

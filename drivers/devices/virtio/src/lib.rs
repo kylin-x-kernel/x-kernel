@@ -35,7 +35,10 @@ extern crate net as driver_net;
 #[cfg(feature = "block")]
 mod blk;
 #[cfg(feature = "block")]
-pub use self::blk::{PART_BITS as VIRTIO_BLK_PART_BITS, VIRTIO_BLK_MAJOR, VirtIoBlkDev};
+pub use self::blk::{
+    BlockDiag, BlockPoll, PART_BITS as VIRTIO_BLK_PART_BITS, VIRTIO_BLK_MAJOR, VirtIoBlkDev,
+    dump_blk_diag, enable_blk_diag, poll_all_completions, register_blk_diag, register_block_poll,
+};
 
 #[cfg(feature = "gpu")]
 mod gpu;

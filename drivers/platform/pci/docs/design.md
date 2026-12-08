@@ -212,3 +212,30 @@ enabled and unmasked, while shutting down a currently enabled/unmasked
 function. Assertions check masked/disabled state, unrelated capability and
 command bits, INTx re-enable, and repeated shutdown. The backing storage is
 retained for program lifetime to satisfy `PciConfigAccess::new`.
+
+## Port-I/O Configuration Access (i440fx / emulator `ranchu`)
+
+`portio.rs` (x86_64-only) implements `ConfigurationAccess` over the legacy
+`0xCF8` (address) / `0xCFC` (data) I/O ports for machines that expose no
+MCFG/ECAM memory window — notably the Android emulator `ranchu` (i440fx)
+board. `PortIoCam` is zero-sized; each access is an address-then-data port
+pair serialized by a global `PORT_IO_LOCK` mutex so concurrent CPUs cannot
+interleave the two steps.
+
+- `PciBus<C>` is generic over the configuration access with `MmioCam` as the
+  default, so existing MMIO/ECAM callers are unchanged.
+  `PciBus::<PortIoCam>::new_portio()` brings up the port-I/O bus; it probes
+  the host-bridge vendor ID first and returns `InvalidRange` when no
+  port-I/O host responds.
+- `pci_uses_portio()` reports the selection condition: x86_64, no
+  firmware-described memory-mapped host (`fw::pci_host().is_none()`), and a
+  responding port-I/O host bridge. The PCI bus integration layer selects
+  `new_portio()` when this holds.
+- `PciConfigAccess::new_portio(bus_end)` routes configuration reads/writes
+  through the ports (narrow writes are read-modify-write of the enclosing
+  dword). BAR allocation still targets the PCI memory hole base from
+  `pci_bar_allocation_range()` (default `0xE0000000`), since port-I/O
+  machines decode a memory hole for BARs even though config uses ports.
+
+`ut-tests/portio.rs` pins the `0xCF8` address encoding (enable bit, BDF
+shifts, dword-aligned register) without hardware access.

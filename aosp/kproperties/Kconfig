@@ -1,0 +1,20 @@
+menu "Android System Properties"
+
+config KFEAT_AOSP_PROPERTIES
+    bool "Android system properties (prop_area + property service)"
+    depends on KFEAT_FS
+    default n
+    help
+      Enable the Android system-property stack (crate `kproperties`): the
+      bionic-compatible shared `prop_area` trie backed by a 1 MiB shmem file,
+      the serial dirty-bit publication protocol, read-only (`ro.*`)
+      enforcement, and the property-service request protocol (v1/v2).
+
+      The crate owns the area format and the service protocol. The device
+      nodes (/dev/__properties__), the AF_UNIX property-service socket, the
+      shared-futex wake adapter and init integration are wired separately;
+      see aosp/kproperties/WIRING.md.
+
+      Say N unless you are bringing up AOSP userspace.
+
+endmenu

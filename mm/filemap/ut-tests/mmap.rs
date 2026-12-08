@@ -72,7 +72,7 @@ fn physical_mapping_uses_absolute_backing_not_file_offset() {
         let offset = page * PAGE_SIZE_4K;
         let va = VirtAddr::from_usize(start.as_usize() + offset);
         let expected = PhysAddr::from(paddr.as_usize() + offset);
-        let (mapped, _, _) = pgtbl.query(va).expect("mapped page");
+        let (mapped, ..) = pgtbl.query(va).expect("mapped page");
         assert_eq!(mapped, expected);
     }
 }
@@ -90,4 +90,48 @@ fn physical_mapping_rejects_request_longer_than_backing() {
         mapper.map_physical(PhysAddrRange::from_start_size(paddr, 2 * PAGE_SIZE_4K)),
         Err(kvfs::VfsError::InvalidInput)
     ));
+}
+
+/// Binder's one-copy arena records read-only / DontCopy / populate overrides
+/// and a shared-anonymous runtime; the syscall layer installs the VMA.
+#[def_test]
+fn binder_arena_records_readonly_dontcopy_populate() {
+    let mut mapper = file_mapper("binder-arena", PAGE_SIZE_4K, 0);
+    mapper.map_binder_arena().expect("arena mapping");
+    let (flags, max_flags, dont_copy, populate) = mapper.overrides_for_test();
+    let ro = MappingFlags::USER | MappingFlags::READ;
+    assert_eq!(flags, Some(ro));
+    assert_eq!(max_flags, Some(ro));
+    assert!(dont_copy);
+    assert!(populate);
+    assert!(matches!(
+        mapper.into_runtime_for_test(),
+        Ok(VmRuntimeRef::AnonShared(_))
+    ));
+}
+
+/// The arena cap is enforced by the mapper, not only by the device.
+#[def_test]
+fn binder_arena_rejects_oversized_length() {
+    let mut mapper = file_mapper("binder-arena-big", 5 << 20, 0);
+    assert!(matches!(
+        mapper.map_binder_arena(),
+        Err(kvfs::VfsError::InvalidInput)
+    ));
+}
+
+/// ashmem's backing-file swap narrows protection to the region's PROT mask.
+#[def_test]
+fn backing_file_swap_caps_protection_to_mask() {
+    let mut mapper = file_mapper("ashmem-backing", PAGE_SIZE_4K, 0);
+    let backing = crate::test_support::page_cache_file("ashmem-memfd");
+    // PROT_READ only: the request's WRITE must be dropped.
+    mapper
+        .map_backing_file(backing, 0x1)
+        .expect("backing mapping");
+    let (flags, max_flags, dont_copy, populate) = mapper.overrides_for_test();
+    assert_eq!(flags, Some(MappingFlags::READ));
+    assert_eq!(max_flags, Some(MappingFlags::READ));
+    assert!(!dont_copy);
+    assert!(!populate);
 }

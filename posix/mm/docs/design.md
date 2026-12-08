@@ -167,6 +167,45 @@ opened `VfsFile`. The name is only a debugging label and does not enter the glob
 `MFD_ALLOW_SEALING` controls the initial seal state: when it is not set, the object carries
 `F_SEAL_SEAL`; when it is set, the object starts from an empty seal set.
 
+### userfaultfd (SIGBUS subset)
+
+`src/uffd.rs` implements `userfaultfd(2)` for ART's concurrent copying collector:
+a SIGBUS-mode descriptor whose ioctls negotiate features (`UFFDIO_API`), mark
+missing-page ranges (`REGISTER`/`UNREGISTER`), and resolve faults
+(`COPY`/`ZEROPAGE`); `WAKE` is a no-op because nothing sleeps in SIGBUS mode.
+The descriptor is an anonymous-inode file (`Uffd` + `UffdFops`), installed on the
+calling process's fd table. `mremap(MREMAP_DONTUNMAP)` (already in `mmap.rs`)
+provides the retained source VMA that ART registers.
+
+The address-space effects (range registration, missing-page fault → SIGBUS,
+page fill) belong to `mm/memspace` and are reached through the `UffdMmOps` hook
+(`install_mm_ops`). Until the hook is installed, `REGISTER`/`COPY`/`ZEROPAGE`
+return `ENOSYS`; `API`/`WAKE` work standalone. See `WIRING.md` for the exact
+integration contract. The ioctl ABI validates whole-page ranges, feature
+negotiation, copy overlap and mode bits before delegating.
+
+### Binder receive arena
+
+`src/binder_arena.rs` provides `binder_arena_validate`/`binder_arena_unmap` for
+the Android Binder driver (`aosp/kbinder`), plus direct-install
+`binder_arena_mmap`/`binder_arena_mmap_at` variants for tests/kernel-internal
+callers. The arena is a **shared anonymous, user read-only** VMA (`max_flags`
+read-only so `mprotect` cannot grant write), with `VmInheritance::DontCopy`
+(fork does not inherit) and populated pages. The kernel writes through
+`MmSpace::write` (physical pages), independent of the read-only user PTE. Size
+is page-aligned and capped at 4 MiB; errors are `ESRCH` (dead target), `EINVAL`
+(bad size), `ENOMEM`.
+
+The syscall `mmap` path does NOT call the direct-install variants: `sys_mmap`
+already holds the address-space mapping lock and installs the VMA itself.
+Instead `kvfs::MmapMapper::map_binder_arena` (implemented by
+`filemap::FileMapper`) records the read-only/DontCopy/populate overrides at the
+syscall-resolved address, `filemap::mmap_file` applies them and returns
+`FileMmapOutcome { vma, runtime, populate }`, and `sys_mmap` installs with
+`populate`. `BinderDevice::mmap` records the range via `World::set_area`;
+`release_proc` calls `binder_arena_unmap` exactly once after the exit hook.
+Only the public `memspace` API is used; `mm/memspace` is not edited.
+
 ## Calling Constraints / Execution Context
 
 - All syscalls run in process context.

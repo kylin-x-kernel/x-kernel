@@ -653,8 +653,9 @@ impl MntNamespace {
 
     /// Makes the mount rooted at `target` private.
     ///
-    /// KVFS does not yet model shared propagation groups, so registered mounts
-    /// are private by construction and this operation is idempotent.
+    /// Detaches `target` and its subtree from every propagation peer group so
+    /// later mounts on either side no longer cross namespaces. Namespace clones
+    /// are linked as peers by default (bring-up model); this restores isolation.
     ///
     /// # Errors
     ///
@@ -663,38 +664,51 @@ impl MntNamespace {
     pub fn make_mount_private(&self, target: &Path) -> VfsResult<()> {
         let mounts = self.mounts.lock();
         Self::registered_mount_at(&mounts, target)?;
+        for mount in target.mount().collect_subtree() {
+            mount.unlink_peers();
+        }
         Ok(())
     }
 
     /// Makes the mount rooted at `target` a slave.
     ///
-    /// KVFS does not yet model shared propagation groups, so no mount can ever
-    /// have a shared master: a slave mount would receive no mount events and is
-    /// therefore behaviorally identical to a private mount. This operation only
-    /// validates the target and is idempotent.
+    /// Re-attaches `target` and its subtree to their clone-source propagation
+    /// groups (bring-up bidirectional model: a slave receives mount events from
+    /// its master). Namespace clones are already peers by default, so this is
+    /// idempotent for them; it restores propagation after `make_mount_private`.
     ///
     /// # Errors
     ///
     /// Returns [`VfsError::InvalidInput`] unless `target` is the root of a
     /// mount registered in this namespace.
     pub fn make_mount_slave(&self, target: &Path) -> VfsResult<()> {
-        self.make_mount_private(target)
+        let mounts = self.mounts.lock();
+        Self::registered_mount_at(&mounts, target)?;
+        for mount in target.mount().collect_subtree() {
+            mount.establish_propagation();
+        }
+        Ok(())
     }
 
     /// Makes the mount rooted at `target` shared.
     ///
-    /// KVFS does not yet model shared propagation groups, so a shared mount
-    /// would propagate no mount events and is behaviorally identical to a
-    /// private mount. This operation only validates the target and is
-    /// idempotent. It exists so callers such as systemd, which remount the
-    /// namespace root `MS_SHARED` after `pivot_root`, are not rejected.
+    /// Re-attaches `target` and its subtree to their clone-source propagation
+    /// groups (bring-up bidirectional model). Namespace clones are already peers
+    /// by default, so this is idempotent for them; it restores propagation after
+    /// `make_mount_private`. Accepting `MS_SHARED` also lets systemd remount the
+    /// namespace root shared after `pivot_root` without rejection.
     ///
     /// # Errors
     ///
     /// Returns [`VfsError::InvalidInput`] unless `target` is the root of a
     /// mount registered in this namespace.
     pub fn make_mount_shared(&self, target: &Path) -> VfsResult<()> {
-        self.make_mount_private(target)
+        let mounts = self.mounts.lock();
+        Self::registered_mount_at(&mounts, target)?;
+        for mount in target.mount().collect_subtree() {
+            mount.establish_propagation();
+        }
+        Ok(())
     }
 
     /// Applies a propagation request to a mount that need not be registered.
@@ -996,6 +1010,17 @@ pub struct Mount {
     /// the old mount is stored here so it can be restored on unmount.
     covers: Mutex<Option<Arc<Self>>>,
     mnt_devname: Option<String>,
+    /// Shared-propagation peers: mounts linked through `make_mount_shared` /
+    /// `make_mount_slave`. A new child mount installed on this mount is
+    /// propagated to every peer so a mount added after `unshare` remains
+    /// visible in the cloned namespace (Linux shared/slave propagation,
+    /// bring-up bidirectional model). Private by default: peers are only
+    /// established when userspace requests shared/slave propagation.
+    mnt_peers: Mutex<Vec<Weak<Self>>>,
+    /// The mount this one was cloned from (namespace clone source). Linux
+    /// `copy_tree` records the master so a later `MS_SLAVE`/`MS_SHARED` can
+    /// attach this mount to the source's propagation group.
+    mnt_master: Mutex<Weak<Self>>,
 }
 
 impl Mount {
@@ -1030,6 +1055,8 @@ impl Mount {
             mnt_id: MOUNT_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
             covers: Mutex::default(),
             mnt_devname: devname.map(|s| s.to_string()),
+            mnt_peers: Mutex::default(),
+            mnt_master: Mutex::default(),
         }))
     }
 
@@ -1041,6 +1068,8 @@ impl Mount {
             mnt_id: MOUNT_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
             covers: Mutex::default(),
             mnt_devname: source.mount().mnt_devname.clone(),
+            mnt_peers: Mutex::default(),
+            mnt_master: Mutex::default(),
         }
     }
 
@@ -1248,6 +1277,73 @@ impl Mount {
 
     fn remove_child_mount(&self, mountpoint: &Dentry) {
         self.mnt_mounts.lock().remove(&mountpoint.key());
+    }
+
+    /// Links two mounts as shared-propagation peers (bidirectional, idempotent).
+    fn link_peer(self: &Arc<Self>, other: &Arc<Self>) {
+        if Arc::ptr_eq(self, other) {
+            return;
+        }
+        {
+            let mut peers = self.mnt_peers.lock();
+            if peers
+                .iter()
+                .any(|w| w.upgrade().is_some_and(|m| Arc::ptr_eq(&m, other)))
+            {
+                return;
+            }
+            peers.push(Arc::downgrade(other));
+        }
+        let mut other_peers = other.mnt_peers.lock();
+        if !other_peers
+            .iter()
+            .any(|w| w.upgrade().is_some_and(|m| Arc::ptr_eq(&m, self)))
+        {
+            other_peers.push(Arc::downgrade(self));
+        }
+    }
+
+    /// Attaches this mount to its clone source's propagation group (MS_SLAVE /
+    /// MS_SHARED). Private mounts without a living master stay private.
+    fn establish_propagation(self: &Arc<Self>) {
+        let master = self.mnt_master.lock().upgrade();
+        if let Some(master) = master {
+            self.link_peer(&master);
+        }
+    }
+
+    /// Removes this mount from every peer group (make-private).
+    fn unlink_peers(self: &Arc<Self>) {
+        let peers: Vec<Arc<Self>> = self
+            .mnt_peers
+            .lock()
+            .drain(..)
+            .filter_map(|w| w.upgrade())
+            .collect();
+        for peer in peers {
+            peer.mnt_peers
+                .lock()
+                .retain(|w| w.upgrade().is_some_and(|m| !Arc::ptr_eq(&m, self)));
+        }
+    }
+
+    /// Propagates a newly installed child mount to every peer mount so the
+    /// mountpoint is visible in cloned namespaces. The same child mount object
+    /// is shared (bring-up model); each peer indexes it under the mountpoint
+    /// dentry key, which is identical across namespace clones.
+    fn propagate_child_mount(self: &Arc<Self>, mountpoint: &Dentry, child: &Arc<Self>) {
+        let peers: Vec<Arc<Self>> = self
+            .mnt_peers
+            .lock()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .collect();
+        for peer in peers {
+            if Arc::ptr_eq(&peer, self) {
+                continue;
+            }
+            peer.install_child_mount(mountpoint, child);
+        }
     }
 
     fn detach(&self) {
@@ -2512,17 +2608,24 @@ impl Path {
     }
 
     fn graft_tree(&self, mount: Mount) -> VfsResult<Arc<Mount>> {
-        let inode = self.inode();
+        let mountpoint = self.lock_mount();
+        let inode = mountpoint.inode();
         let _inode_guard = inode.lock_inode_exclusive();
-        if mount.mnt.mnt_root.as_dir().is_ok() != self.is_dir() {
+        if mount.mnt.mnt_root.as_dir().is_ok() != mountpoint.is_dir() {
             // Linux `graft_tree()` returns `ENOTDIR` for either direction of
             // a directory/non-directory mismatch.
             return Err(VfsError::NotADirectory);
         }
-        let result = mount.into_arc_at(Some(self.clone()));
-        if let Some(old) = self.mnt.install_child_mount(&self.dentry, &result) {
+        let result = mount.into_arc_at(Some(mountpoint.clone()));
+        if let Some(old) = mountpoint
+            .mnt
+            .install_child_mount(&mountpoint.dentry, &result)
+        {
             *result.covers.lock() = Some(old);
         }
+        mountpoint
+            .mnt
+            .propagate_child_mount(&mountpoint.dentry, &result);
         Ok(result)
     }
 
@@ -2532,16 +2635,44 @@ impl Path {
     /// `Arc<Mount>` (it was exposed through an `fsmount` fd), so only its
     /// location is recorded rather than re-wrapping it.
     fn graft_tree_arc(&self, mount: Arc<Mount>) -> VfsResult<Arc<Mount>> {
-        let inode = self.inode();
+        let mountpoint = self.lock_mount();
+        let inode = mountpoint.inode();
         let _inode_guard = inode.lock_inode_exclusive();
-        if mount.mnt.mnt_root.as_dir().is_ok() != self.is_dir() {
+        if mount.mnt.mnt_root.as_dir().is_ok() != mountpoint.is_dir() {
             return Err(VfsError::NotADirectory);
         }
-        *mount.mnt_location.lock() = Some(self.clone());
-        if let Some(old) = self.mnt.install_child_mount(&self.dentry, &mount) {
+        *mount.mnt_location.lock() = Some(mountpoint.clone());
+        if let Some(old) = mountpoint
+            .mnt
+            .install_child_mount(&mountpoint.dentry, &mount)
+        {
             *mount.covers.lock() = Some(old);
         }
+        mountpoint
+            .mnt
+            .propagate_child_mount(&mountpoint.dentry, &mount);
         Ok(mount)
+    }
+
+    /// Normalizes a mount target to the mountpoint dentry in its parent mount.
+    ///
+    /// Linux `lock_mount()`: a target that resolves to a mount root (the walk
+    /// crossed into the topmost mount at that directory) must be attached at
+    /// the underlying mountpoint dentry in the parent mount, so the new mount
+    /// covers the existing one as a sibling instead of nesting under its root.
+    /// Recording the location in the parent mount is also what lets path
+    /// rendering recover the mountpoint name: a mount root's own name is empty,
+    /// so an overmount recorded against the covered root would render without
+    /// the mountpoint component (e.g. `/block/vda2` instead of `/dev/block/vda2`).
+    fn lock_mount(&self) -> Path {
+        let mut path = self.clone();
+        while path.dentry.ptr_eq(&path.mnt.mnt.mnt_root) {
+            match path.mnt.location() {
+                Some(location) => path = location,
+                None => break,
+            }
+        }
+        path
     }
 
     /// Unmount the filesystem rooted at this path.
@@ -2752,6 +2883,14 @@ fn clone_mount_tree(
 ) -> Arc<Mount> {
     let cloned = Mount::clone_mnt(&source.root_path()).into_arc_at(location_in_parent);
     mount_map.insert(Arc::as_ptr(source) as usize, cloned.clone());
+    // Bring-up propagation model: a namespace clone stays a peer of its source
+    // so mounts added after `unshare` remain visible in the clone (Android init
+    // mounts /data after SetupMountNamespaces). Linux defaults clones to private
+    // and relies on MS_SHARED/MS_SLAVE; KVFS links peers eagerly and honours
+    // make_mount_private() to detach. The clone source is also recorded as the
+    // propagation master for MS_SLAVE/MS_SHARED re-attachment.
+    *cloned.mnt_master.lock() = Arc::downgrade(source);
+    source.link_peer(&cloned);
 
     if let Some(covered) = source.covered_mount() {
         let location = cloned.location();

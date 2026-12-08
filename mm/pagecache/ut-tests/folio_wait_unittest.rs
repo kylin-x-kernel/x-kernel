@@ -96,6 +96,40 @@ fn wake_matches_folio_and_bit_with_exclusive_lock_waiters() {
 }
 
 #[def_test]
+fn unlock_wakes_enrolled_waiter_even_when_waiters_hint_stale_clear() {
+    // G43 regression: the relaxed WAITERS hint can be stale-clear while a lock
+    // waiter is enrolled (a prior wake cleared it, or the hint RMW raced
+    // enrollment). A hint-gated `clear_bit_and_wake` would then skip the wake and
+    // strand the waiter until the watchdog rescues it seconds later. The wake must
+    // walk the bucket unconditionally so an enrolled waiter is always notified.
+    let folio = Folio::new_zeroed(0).unwrap();
+    let address = core::ptr::from_ref(&folio) as usize;
+    let locks = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waiter = pin!(waiter(address, FolioWaitBit::Locked, &locks));
+    let _registration = FolioWaitRegistration(waiter.as_ref());
+    {
+        let mut entries = wait_queue(address).entries.lock();
+        // LOCKED held, WAITERS hint deliberately clear (stale).
+        folio.flags.store(LOCKED, Ordering::Relaxed);
+        // SAFETY: the entry is pinned and its scoped registration unlinks it
+        // before destruction; the address selects this bucket.
+        let entry = unsafe { UnsafeRef::from_raw(&*waiter) };
+        entries.push_back(entry);
+    }
+    assert_eq!(folio.flags.load(Ordering::Relaxed) & WAITERS, 0);
+
+    folio.clear_bit_and_wake(FolioWaitBit::Locked);
+
+    assert_eq!(
+        locks.0.load(Ordering::Relaxed),
+        1,
+        "enrolled waiter must be woken despite stale-clear WAITERS hint"
+    );
+    assert_eq!(waiter.progress.load(Ordering::Acquire) & WOKEN, WOKEN);
+    assert!(!waiter.link.is_linked());
+}
+
+#[def_test]
 fn handoff_exposes_data_written_after_waiter_enrollment() {
     use kcompletion::Completion;
 
@@ -184,6 +218,20 @@ pub(super) fn observe_notification(folio: &Folio) {
         observed
             .events
             .wait_until(|| observed.resume.load(Ordering::Acquire) >= round);
+    }
+}
+
+/// G60: when armed, simulate a waker that cleared the wait bit and lost the
+/// wake in the window between the pre-enroll recheck and enrollment (it saw the
+/// WAITERS hint but no enrolled waiter). Clearing the bit WITHOUT waking here,
+/// right after `push_back`, lets the post-enroll recheck prove it recovers the
+/// stranded waiter instead of parking on an already-clear bit.
+static POST_ENROLL_CLEAR: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn observe_post_enroll(folio: &Folio, bit: FolioWaitBit) {
+    if POST_ENROLL_CLEAR.swap(false, Ordering::AcqRel) {
+        folio.clear_bit(bit);
     }
 }
 
@@ -328,4 +376,117 @@ fn killed_reader_leaves_initialization_owned_by_the_completion_token() {
             core::assert_eq!(folio.unwrap().data()[0], 0x7b);
         })
         .unwrap();
+}
+
+/// G59: a folio locked by a plain `FolioGuard` holder that abandoned it (never
+/// ran `into_read`, so absent from the read-init tracking) must still be
+/// releasable by the watchdog once a stalled waiter registers it via
+/// `ReadWaitGuard`. This is the nested-bio ABBA case: a package-parsing thread
+/// holds the mapping lock and waits the folio while the folio holder is blocked
+/// on the mapping lock; without tracking the waited folio the watchdog never
+/// releases it and PMS package parsing wedges forever.
+#[def_test]
+fn watchdog_releases_waited_folio_locked_without_into_read() {
+    let folio = Arc::new(Folio::new_zeroed(643).unwrap());
+    // Abandoned holder: acquire the lock and leak the guard so the folio stays
+    // locked without an `into_read` registration.
+    let guard = folio.try_lock().unwrap();
+    core::mem::forget(guard);
+    assert!(folio.try_lock().is_none());
+
+    // A stalled waiter registers the folio it waits on.
+    let _wait = crate::folio::ReadWaitGuard::new(&folio);
+    assert!(
+        crate::folio::test_read_lock_registered(&folio),
+        "ReadWaitGuard must register the waited folio with the watchdog"
+    );
+
+    // Age the registration past the abandoned-lock threshold and sweep.
+    crate::folio::test_age_and_sweep_read_locks(&folio);
+
+    assert!(
+        folio.try_lock().is_some(),
+        "watchdog must release the abandoned lock the waiter waits on"
+    );
+    assert!(!folio.is_uptodate());
+}
+
+/// G60: a wake lost between the pre-enroll recheck and enrollment must be
+/// recovered by the post-enroll recheck under the bucket lock, not strand the
+/// waiter on an already-clear bit (the FOLIOSTUCK locked=0 PMS stall).
+#[def_test(serial)]
+fn post_enroll_recheck_recovers_lost_wake() {
+    let folio = Arc::new(Folio::new_zeroed(777).unwrap());
+    // SAFETY: freshly created folio, sole Arc, not yet shared.
+    unsafe { Folio::arm_self(&folio) };
+    // Mark locked so the pre-enroll recheck fails and the waiter enrolls.
+    folio.flags.store(LOCKED, Ordering::Relaxed);
+    // Arm the lost-wake simulation: the hook clears LOCKED without a wake right
+    // after enrollment, exactly the window the G60 recheck closes.
+    POST_ENROLL_CLEAR.store(true, Ordering::Release);
+    let reader_folio = folio.clone();
+    let reader = ktask::spawn(move || {
+        let guard = reader_folio.lock().unwrap();
+        drop(guard);
+    });
+    assert_eq!(reader.join(), 0, "reader must recover the lost wake, not park");
+    assert_eq!(
+        folio.flags.load(Ordering::Acquire) & LOCKED,
+        0,
+        "reader acquired and released the lock via the post-enroll recheck"
+    );
+    assert!(!POST_ENROLL_CLEAR.load(Ordering::Acquire));
+}
+
+/// G43: a non-handoff (progress=0) lock waiter must be woken even when a
+/// fast-path locker re-set LOCKED between `clear_bit` and `wake_waiters`. The old
+/// early return deferred its wake to the current holder, so a progress=0 waiter
+/// that never wakes never burns retries toward HANDOFF and stays parked forever
+/// under continuous fast-path barging (the folio read-in waiter boot wedge).
+#[def_test]
+fn non_handoff_waiter_woken_even_when_fastpath_relocks() {
+    let folio = Folio::new_zeroed(0).unwrap();
+    let address = core::ptr::from_ref(&folio) as usize;
+    let locks = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waiter = pin!(waiter(address, FolioWaitBit::Locked, &locks));
+    let _registration = FolioWaitRegistration(waiter.as_ref());
+    {
+        let mut entries = wait_queue(address).entries.lock();
+        folio.flags.store(LOCKED | WAITERS, Ordering::Relaxed);
+        // SAFETY: the entry is pinned and its scoped registration unlinks it
+        // before destruction; the address selects this bucket.
+        let entry = unsafe { UnsafeRef::from_raw(&*waiter) };
+        entries.push_back(entry);
+    }
+    // The unlock clears LOCKED, then a fast-path locker barges before the wake
+    // walks the bucket. The progress=0 waiter must still be notified so it can
+    // re-check, burn a retry, and progress toward HANDOFF.
+    folio.clear_bit(FolioWaitBit::Locked);
+    assert!(folio.acquire_lock(), "fast-path locker barges after clear_bit");
+    folio.wake_waiters(FolioWaitBit::Locked);
+    assert_eq!(
+        locks.0.load(Ordering::Relaxed),
+        1,
+        "non-handoff waiter must be woken despite a fast-path re-lock"
+    );
+    assert_eq!(waiter.progress.load(Ordering::Acquire) & WOKEN, WOKEN);
+    assert!(!waiter.link.is_linked());
+}
+
+/// G60: a finishing waiter must not erase a still-parked sibling's watchdog
+/// registration on the same folio (the old `retain`-by-pointer removed every
+/// entry, stranding the sibling — FOLIOWAITSTUCK index=8221 boot wedge).
+#[def_test]
+fn sibling_waiter_registration_survives_another_waiter_drop() {
+    let folio = Arc::new(Folio::new_zeroed(888).unwrap());
+    let wait_a = crate::folio::ReadWaitGuard::new(&folio);
+    let wait_b = crate::folio::ReadWaitGuard::new(&folio);
+    assert!(crate::folio::test_read_lock_registered(&folio));
+    drop(wait_a);
+    assert!(
+        crate::folio::test_read_lock_registered(&folio),
+        "a finishing waiter must not erase a still-parked sibling's tracking"
+    );
+    drop(wait_b);
+    assert!(!crate::folio::test_read_lock_registered(&folio));
 }

@@ -1,0 +1,36 @@
+[package]
+name = "kgoldfish"
+description = "Android emulator goldfish/ranchu device stubs (/dev/goldfish_pipe, goldfish_sync, ion, qemu_trace) for X-Kernel bring-up"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+dmabuf = { workspace = true, features = ["heap"] }
+kaddr_layout.workspace = true
+kalloc.workspace = true
+kcred.workspace = true
+khal.workspace = true
+kpoll.workspace = true
+kprocess.workspace = true
+ksync.workspace = true
+ktask.workspace = true
+ktime_types.workspace = true
+kvfs.workspace = true
+log.workspace = true
+macros.workspace = true
+memaddr.workspace = true
+memspace.workspace = true
+pci.workspace = true
+posix-types.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

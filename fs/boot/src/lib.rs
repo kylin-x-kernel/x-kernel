@@ -13,6 +13,14 @@
 
 extern crate alloc;
 
+#[cfg(feature = "android-image")]
+pub mod android;
+
+pub mod initramfs;
+
+#[cfg(unittest)]
+unittest::path_mod_test!(initramfs_tests, "../ut-tests/initramfs.rs");
+
 #[macro_use]
 extern crate log;
 
@@ -169,7 +177,11 @@ pub fn prepare_namespace() {
         DEVFS_MOUNT_FLAGS,
     )
     .expect("Failed to mount bootstrap devfs");
-    mount_root_file_system(&boot);
+    if ramdisk_present() {
+        unpack_ramdisk(&boot);
+    } else {
+        mount_root_file_system(&boot);
+    }
     let root = boot.namespace.visible_root_path();
     #[expect(
         clippy::expect_used,
@@ -188,6 +200,20 @@ pub fn prepare_namespace() {
 pub fn mount_virtual_filesystems() {
     info!("Initialize VFS...");
     BootVfs::initial().mount_virtual_filesystems();
+
+    // Android first-stage bring-up: once devfs has projected the GPT by-name
+    // links and the block inventory, map/mount the super logical partitions and
+    // metadata. Disabled by default: Android init performs its own
+    // FirstStageMount via /dev/mapper/control, and pre-creating the same dm
+    // names makes init's DM_DEV_CREATE fail with EBUSY. Opt in with
+    // androidboot.xkernel_premount=1 for bring-up debugging only.
+    #[cfg(feature = "android-image")]
+    if cmdline_value("androidboot.hardware").is_some()
+        && cmdline_value("androidboot.xkernel_premount").is_some()
+        && let Err(error) = android::android_first_stage_mount()
+    {
+        warn!("android first-stage mount bring-up failed ({error:?}); init will retry");
+    }
 }
 
 struct BootVfs {
@@ -273,26 +299,32 @@ impl BootVfs {
             TMPFS_MOUNT_FLAGS,
         )
         .expect("Failed to mount /dev/shm");
-        #[expect(
-            clippy::expect_used,
-            reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: failed to create /tmp \
-                      mountpoint; filesystem startup has no error return or recovery"
-        )]
-        self.ensure_directory_path("/tmp")
-            .expect("Failed to create /tmp mountpoint");
-        #[expect(
-            clippy::expect_used,
-            reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: failed to mount /tmp; \
-                      filesystem startup has no error return or recovery"
-        )]
-        self.mount_at(
-            "/tmp",
-            &memfs::TMPFS_TYPE,
-            None,
-            SuperBlockFlags::empty(),
-            TMPFS_MOUNT_FLAGS,
-        )
-        .expect("Failed to mount /tmp");
+        // Android first-stage init never mounts /tmp; SwitchRoot moves every
+        // /proc/mounts entry to the new root and mkdir("/system/tmp") fails
+        // EROFS on the read-only verity system image. Only mount /tmp for
+        // ordinary Linux boots.
+        if cmdline_value("androidboot.hardware").is_none() {
+            #[expect(
+                clippy::expect_used,
+                reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: failed to create /tmp \
+                          mountpoint; filesystem startup has no error return or recovery"
+            )]
+            self.ensure_directory_path("/tmp")
+                .expect("Failed to create /tmp mountpoint");
+            #[expect(
+                clippy::expect_used,
+                reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: failed to mount /tmp; \
+                          filesystem startup has no error return or recovery"
+            )]
+            self.mount_at(
+                "/tmp",
+                &memfs::TMPFS_TYPE,
+                None,
+                SuperBlockFlags::empty(),
+                TMPFS_MOUNT_FLAGS,
+            )
+            .expect("Failed to mount /tmp");
+        }
         #[expect(
             clippy::expect_used,
             reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: failed to create /proc \
@@ -466,6 +498,59 @@ impl BootVfs {
         )?;
         Ok(())
     }
+}
+
+/// Whether the boot loader handed off an initramfs/initrd.
+pub fn ramdisk_present() -> bool {
+    khal::firmware::ramdisk().is_some()
+}
+
+/// Unpacks the boot ramdisk into the bootstrap rootfs (Android first-stage
+/// init path). Fatal boot: a handed-off ramdisk that cannot be unpacked leaves
+/// no root filesystem and no recovery.
+fn unpack_ramdisk(boot: &BootVfs) {
+    let Some((addr, size)) = khal::firmware::ramdisk() else {
+        return;
+    };
+    // SAFETY: `addr..addr + size` is the immutable boot ramdisk image in the
+    // direct map; the memory source reserves these pages as Initrd so the
+    // allocator cannot reuse them before this unpack completes.
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, size) };
+    info!("Initialize initramfs root ({} bytes)...", size);
+    #[expect(
+        clippy::expect_used,
+        reason = "CG-021-no-panic-on-reachable-failure: Fatal boot: a handed-off initramfs that \
+                  cannot be unpacked leaves no root filesystem and no recovery"
+    )]
+    initramfs::unpack(&boot.root, bytes).expect("Failed to unpack initramfs");
+}
+
+/// Returns the PID 1 argv when booting an initramfs (`rdinit=`/`init=` or
+/// `/init`), or `None` for the block-backed rootfs fallback (`/bin/sh`).
+///
+/// Android passes `rdinit=/init` (first-stage init) on the kernel cmdline.
+pub fn init_argv() -> Option<alloc::vec::Vec<alloc::string::String>> {
+    if !ramdisk_present() {
+        return None;
+    }
+    let path = cmdline_value("rdinit")
+        .or_else(|| cmdline_value("init"))
+        .unwrap_or("/init");
+    Some(alloc::vec![alloc::string::String::from(path)])
+}
+
+/// Looks up a `key=value` token on the kernel cmdline.
+fn cmdline_value(key: &str) -> Option<&'static str> {
+    let cmdline = khal::firmware::cmdline()?;
+    for token in cmdline.split_ascii_whitespace() {
+        if let Some((k, v)) = token.split_once('=')
+            && k == key
+            && !v.is_empty()
+        {
+            return Some(v);
+        }
+    }
+    None
 }
 
 #[expect(

@@ -550,12 +550,9 @@ pub(crate) fn sys_getpriority(which: u32, who: u32) -> KResult<isize> {
 
     match which {
         PRIO_PROCESS => {
-            let proc = if who == 0 {
-                kprocess::current_user_process()
-            } else {
-                kprocess::scheduler::target_process(who)?
-            };
-            process_raw_priority(&proc)
+            let task = priority_target(who)?;
+            let thread = task.try_as_thread().ok_or(KError::NoSuchProcess)?;
+            Ok(raw_priority(thread.nice()))
         }
         PRIO_PGRP => {
             let pg = if who == 0 {
@@ -608,14 +605,8 @@ pub(crate) fn sys_setpriority(which: u32, who: u32, prio: i32) -> KResult<isize>
 
     match which {
         PRIO_PROCESS => {
-            let proc = if who == 0 {
-                kprocess::current_user_process()
-            } else {
-                kprocess::scheduler::target_process(who)?
-            };
-            let mut result = NiceUpdateResult::default();
-            update_process_nice(&proc, nice, &caller, &mut result);
-            result.finish()?;
+            let task = priority_target(who)?;
+            set_task_nice(&task, nice, &caller)?;
             Ok(0)
         }
         PRIO_PGRP => {
@@ -905,10 +896,20 @@ fn raw_priority(nice: NiceValue) -> isize {
     nice.getpriority_raw()
 }
 
-fn process_raw_priority(proc: &kprocess::Process) -> KResult<isize> {
-    process_min_nice(proc)
-        .map(raw_priority)
-        .ok_or(KError::NoSuchProcess)
+/// Resolves the single task targeted by `PRIO_PROCESS`.
+///
+/// Linux `setpriority`/`getpriority` with `PRIO_PROCESS` use
+/// `find_task_by_vpid(who)`: a nonzero `who` names any live published task by
+/// TID, not only a process leader. `who == 0` selects the calling task. Android
+/// `Process.setThreadPriority(tid)` passes a worker-thread TID (e.g. a
+/// `HandlerThread`), so resolving a process leader here would wrongly return
+/// `ESRCH` for a live thread and abort `system_server`.
+fn priority_target(who: u32) -> KResult<KtaskRef> {
+    if who == 0 {
+        Ok(current().clone())
+    } else {
+        kprocess::scheduler::task_by_tid(who)
+    }
 }
 
 fn check_setpriority_permission(

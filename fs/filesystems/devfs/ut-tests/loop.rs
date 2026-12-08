@@ -195,3 +195,102 @@ fn loop_passes_one_scatter_iterator_and_returns_short_io_memory() {
     }
     assert_eq!(operations.calls.load(Ordering::Relaxed), 2);
 }
+
+#[unittest::def_test]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: BioVec still transfers standard boxed slices through the driver completion API"
+)]
+fn loop_offset_shifts_backing_position_and_limits_capacity() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use block::BlockDeviceOperations;
+    use kvfs::{FileOperations, Kiocb};
+
+    struct Backing {
+        last_pos: AtomicU64,
+    }
+    impl FileOperations for Backing {
+        fn supports_read(&self) -> bool {
+            true
+        }
+
+        fn read_iter(
+            &self,
+            iocb: &mut Kiocb<'_>,
+            iter: &mut iov_iter::IovIterDest<'_>,
+        ) -> VfsResult<usize> {
+            self.last_pos.store(iocb.ki_pos(), Ordering::Relaxed);
+            let count = iter.count().min(512);
+            iter.copy_to_iter(&alloc::vec![0xAB; count])?;
+            iocb.advance(count);
+            Ok(count)
+        }
+    }
+    struct InodeOps;
+    impl kvfs::InodeOperations for InodeOps {}
+    let super_block = kvfs::SimpleFs::new_with(&crate::FILE_SYSTEM_TYPE, 0, |fs| {
+        kvfs::SimpleDir::new_maker(fs, Arc::new(kvfs::DirMapping::new()))
+    })
+    .unwrap();
+    let operations = Arc::new(Backing {
+        last_pos: AtomicU64::new(0),
+    });
+    let inode = kvfs::VfsInode::new_file_with_operations(
+        Arc::new(()),
+        Arc::new(InodeOps),
+        operations.clone(),
+        kvfs::NodeFlags::PRIVATE,
+        kvfs::VfsInodeInit::new(
+            2,
+            8192,
+            kvfs::Umode::new(NodeType::RegularFile, kvfs::NodePermission::default()),
+        ),
+    );
+    let dentry = kvfs::Dentry::new_file_from_inode(
+        inode,
+        Some(super_block.root_dir()),
+        "loop-offset-backing".into(),
+    );
+    let file = kvfs::dentry_open(
+        kvfs::Path::new(kvfs::Mount::new_root(&super_block), dentry),
+        linux_raw_sys::general::O_RDWR,
+        kcred::initial_cred(),
+    )
+    .unwrap();
+    let backend = Arc::new(LoopDevice::new(0));
+    *backend.file.lock() = Some(file);
+    // apexd points the loop at a payload inside a larger container file.
+    backend.offset.store(1024, Ordering::Relaxed);
+    backend.size_limit.store(2048, Ordering::Relaxed);
+    // effective length = min(8192 - 1024, 2048) = 2048 bytes = 4 sectors.
+    assert_eq!(backend.num_blocks(), 4);
+    let device = block::Gendisk::alloc_mq("loop-offset".into(), 0, 0, 1, backend)
+        .unwrap()
+        .part0();
+    let vectors = alloc::vec![block::BioVec::new(alloc::vec![0; 512].into_boxed_slice())];
+    let (status, _) = device.submit_bio_wait(1, block::BioOperation::Read, vectors);
+    assert_eq!(status, Ok(()));
+    // Sector 1 (512) plus the 1024-byte loop offset lands at 1536 in the file.
+    assert_eq!(operations.last_pos.load(Ordering::Relaxed), 1536);
+}
+
+#[unittest::def_test]
+fn loop_control_grows_pool_beyond_preallocated() {
+    super::init_devices();
+    let before = super::LOOP_DEVICES.lock().len();
+    assert!(before >= 16);
+    // Android apexd pre-allocates 26 loop devices; the pool must grow past the
+    // 16 preallocated minors instead of returning ENOMEM.
+    let target = before + 10;
+    assert_eq!(super::loop_ctl_add(target).unwrap(), target);
+    assert_eq!(super::LOOP_DEVICES.lock().len(), target + 1);
+    assert!(block::lookup_block_device(kvfs::DeviceId::new(7, target as u32)).is_some());
+    // Minor 0 is unbound in this test pool, so GET_FREE returns it.
+    assert_eq!(super::loop_ctl_get_free().unwrap(), 0);
+}

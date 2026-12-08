@@ -1,0 +1,32 @@
+[package]
+name = "kpsi"
+description = "Pressure Stall Information (PSI) accounting, triggers, and reclaim for X-Kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kalloc.workspace = true
+kerrno.workspace = true
+khal.workspace = true
+klogger.workspace = true
+klazy.workspace = true
+kpoll.workspace = true
+ksync.workspace = true
+ktask.workspace = true
+ktime.workspace = true
+ktime_types.workspace = true
+kvfs.workspace = true
+memacct.workspace = true
+memspace.workspace = true
+pagecache.workspace = true
+unittest.workspace = true
+
+[lints]
+workspace = true

@@ -35,6 +35,15 @@ bitflags::bitflags! {
         const FLEX_BG = 0x0200;
         /// Metadata checksums use the stored checksum seed.
         const CSUM_SEED = 0x2000;
+        /// The filesystem supports fscrypt file encryption.
+        ///
+        /// Bring-up tolerance: the flag only advertises encryption capability.
+        /// X-Kernel does not implement fscrypt, but a freshly formatted Android
+        /// `/data` carries this flag (libfs_mgr enables it via `tune2fs -O
+        /// encrypt`) with no encrypted inodes. Mounting is allowed; any inode
+        /// actually marked `EXT4_ENCRYPT_FL` is still rejected at load time
+        /// (`UnsupportedKind::EncryptedName`), so no ciphertext is misread.
+        const ENCRYPT = 0x10000;
     }
 
     /// Read-only-compatible ext4 superblock feature flags.
@@ -68,7 +77,8 @@ const SUPPORTED_INCOMPAT: IncompatFeatures = IncompatFeatures::FILETYPE
     .union(IncompatFeatures::BIT_64)
     .union(IncompatFeatures::EA_INODE)
     .union(IncompatFeatures::FLEX_BG)
-    .union(IncompatFeatures::CSUM_SEED);
+    .union(IncompatFeatures::CSUM_SEED)
+    .union(IncompatFeatures::ENCRYPT);
 
 /// Ext4 feature flags decoded and negotiated during mount.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

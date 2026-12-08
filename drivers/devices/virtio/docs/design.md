@@ -633,7 +633,32 @@ This changes neither the block completion context nor DMA-before-callback order.
 - **blk:** Submission and completion use one device `SpinNoIrq` for queue and
   state. Caller waits and terminal callbacks occur outside it. IRQ
   acknowledgement uses the same lock, and the host serializes per-device
-  completion passes.
+  completion passes. A completion pass drains available used entries in a
+  bounded loop (`COMPLETION_DRAIN_BATCH` × `COMPLETION_MAX_PASSES`) rather than a
+  single transfer, then issues a `SeqCst` fence before the final `peek_used`
+  empty-check. The fence orders the `used_event` store published by `pop_used`
+  ahead of the `used.idx` re-read, closing the event-index lost-interrupt window
+  (the device must observe `used_event` before the driver decides the queue is
+  empty, mirroring Linux `virtio_mb()` + `virtqueue_poll()`). Submission and
+  replenishment both end with an unconditional notify so a suppressed
+  driver→device notify cannot strand a published descriptor (G42).
+  **The notify VM-exit is issued OUTSIDE the IRQ-disabled lock (G46).** The
+  virtqueue rings live in DMA memory, so reclaim/dispatch under the lock are
+  fast memory ops; the notify doorbell (a ranchu I/O port write, or a memory BAR
+  write) is a slow VM-exit. Holding the `SpinNoIrq` device lock across that
+  VM-exit lets other CPUs spin IRQ-disabled waiting for the lock, masking their
+  local timer interrupts and livelocking the guest (all vCPUs 100%, guest time
+  frozen). The driver therefore caches a copyable `Doorbell` (the queue's fixed
+  notify-slot address, resolved once at init via `Transport::doorbell`) and rings
+  it after releasing the lock, once `avail.idx` is published. x86 TSO orders the
+  ring's `avail.idx` store ahead of the doorbell write, so the device re-reads the
+  available ring on the notify. A single doorbell ring per drain suffices — the
+  device processes every available descriptor on one notify, replacing the old
+  per-pass `kick()`. Early-boot polling mode (single CPU, no concurrent IRQ-off
+  contention) still kicks under the lock; transports that expose no fixed
+  doorbell (`Transport::doorbell` returns `None`) fall back to an under-lock
+  `kick()`. The always-on completion poll thread (G42) uses the same lock-free
+  notify, so its 2 ms cadence no longer widens the IRQ-off critical section.
 - **gpu:** A sleepable mutex serializes control and cursor commands. A queue
   IRQ wakes the submitting task, which checks its used token before reclaiming
   the buffers. An invalid completion retires both queues and resets the device

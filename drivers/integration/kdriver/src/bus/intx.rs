@@ -10,7 +10,7 @@
 //! driver-neutral discovery status. Firmware-specific failures are logged here
 //! and never escape as ACPI types.
 
-use driver_os_api::{IrqOp, IrqResource};
+use driver_os_api::{IrqOp, IrqResource, IrqTrigger};
 use kdevice::{DiscoveryOrigin, IntxRouteStatus};
 use pci::{DeviceFunction, PciConfigAccess};
 
@@ -38,6 +38,25 @@ pub(super) fn resolve(
         return Err(IntxRouteStatus::NotConnected);
     }
     if origin != DiscoveryOrigin::Acpi {
+        // i440fx / emulator `ranchu` machines reach PCI config through port-I/O
+        // and have no ACPI _PRT or DT interrupt-map. The BIOS programs the
+        // Interrupt Line register (0x3C) with the GSI it routed the pin to, so
+        // use that as the legacy INTx route (PCI INTx is active-low level).
+        if origin == DiscoveryOrigin::PlatformStatic {
+            const INTERRUPT_LINE_OFFSET: u16 = 0x3c;
+            let line = (config.read_word(bdf, INTERRUPT_LINE_OFFSET) & 0xff) as u8;
+            if line != 0 && line != 0xff {
+                let provider = crate::resource::resource_provider();
+                return provider
+                    .map_gsi(u32::from(line), IrqTrigger::LevelLow)
+                    .map_err(|error| {
+                        log::warn!(
+                            "PCI {bdf:?}: static INTx line {line} mapping failed: {error:?}"
+                        );
+                        IntxRouteStatus::Failed
+                    });
+            }
+        }
         log::warn!("PCI {bdf:?}: INTx pin {pin} present but routing origin is {origin:?}");
         return Err(IntxRouteStatus::Failed);
     }

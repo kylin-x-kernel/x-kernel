@@ -14,6 +14,8 @@ use memaddr::PAGE_SIZE_4K;
 
 use crate::{Folio, MappingPages, PageIndex};
 
+#[path = "folio_referenced_unittest.rs"]
+mod folio_referenced;
 #[path = "index_check.rs"]
 mod index_check;
 #[path = "invalidate_unittest.rs"]
@@ -81,7 +83,7 @@ impl WritebackWaitObservation {
 impl Drop for WritebackWaitObservation {
     fn drop(&mut self) {
         let mut signals = WRITEBACK_WAIT_SIGNAL.lock();
-        signals.retain(|(observed, _, _)| !Arc::ptr_eq(observed, &self.folio));
+        signals.retain(|(observed, ..)| !Arc::ptr_eq(observed, &self.folio));
     }
 }
 

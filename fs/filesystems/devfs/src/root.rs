@@ -13,6 +13,7 @@ pub(crate) fn builder(fs: Arc<SimpleFs>, console: Arc<ktty::tty::NTtyDriver>) ->
     let mut root = DirMapping::new();
 
     nodes::null_zero_full::add_root_entries(&mut root, fs.clone());
+    nodes::kmsg::add_root_entries(&mut root, fs.clone());
     nodes::random::add_root_entries(&mut root, fs.clone());
     nodes::cpu_dma_latency::add_root_entries(&mut root, fs.clone());
     nodes::rtc::add_root_entries(&mut root, fs.clone());
@@ -22,9 +23,12 @@ pub(crate) fn builder(fs: Arc<SimpleFs>, console: Arc<ktty::tty::NTtyDriver>) ->
     nodes::dma_heap::add_root_entries(&mut root, fs.clone());
     nodes::tty_nodes::add_root_entries(&mut root, fs.clone(), console);
     nodes::r#loop::init_devices();
+    nodes::r#loop::add_control(&mut root, fs.clone());
     nodes::shm::add_root_entries(&mut root, fs.clone());
     nodes::dtb::add_root_entries(&mut root, fs.clone());
     nodes::virtdev::add_root_entries(&mut root, fs.clone());
+    nodes::block::add_root_entries(&mut root, fs.clone());
+    nodes::dm::add_root_entries(&mut root, fs.clone());
 
     #[cfg(feature = "memtrack")]
     nodes::memtrack::add_root_entries(&mut root, fs.clone());
@@ -36,6 +40,12 @@ pub(crate) fn builder(fs: Arc<SimpleFs>, console: Arc<ktty::tty::NTtyDriver>) ->
     nodes::dice::add_root_entries(&mut root, fs.clone());
     #[cfg(feature = "vmm")]
     nodes::kvmm_vm::add_root_entries(&mut root, fs.clone());
+    #[cfg(feature = "aosp-binder")]
+    nodes::binder::add_root_entries(&mut root, fs.clone());
+    #[cfg(feature = "aosp-ashmem")]
+    nodes::ashmem::add_root_entries(&mut root, fs.clone());
+    #[cfg(feature = "goldfish")]
+    nodes::goldfish::add_root_entries(&mut root, fs.clone());
 
     SimpleDir::new_maker(fs.clone(), Arc::new(dynamic::WritableDir::new(fs, root)))
 }

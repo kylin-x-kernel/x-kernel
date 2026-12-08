@@ -823,11 +823,19 @@ impl Ext4SbInfo<'_> {
                     .read_only_compat()
                     .contains(features::ReadOnlyCompatFeatures::GDT_CSUM)
             {
-                // TODO: Implement the legacy UUID-based CRC16 GDT checksum.
-                return Err(Ext4Error::UnsupportedFeature {
-                    class: crate::FeatureClass::ReadOnlyCompatible,
-                    bits: features::ReadOnlyCompatFeatures::GDT_CSUM.bits(),
-                });
+                // Legacy uninit_bg: UUID-based CRC16 over the descriptor prefix.
+                // Verified (not skipped) so a corrupt descriptor is still caught
+                // on read-only mounts of Android system images.
+                let computed =
+                    checksum::group_descriptor_checksum_legacy(encoded, group, &superblock.uuid())
+                        .ok_or(Ext4Error::Corrupt(CorruptKind::Truncated))?;
+                if computed != descriptor.checksum() {
+                    return Err(Ext4Error::ChecksumMismatch {
+                        target: ChecksumTarget::BlockGroup(group),
+                        expected: u32::from(computed),
+                        actual: u32::from(descriptor.checksum()),
+                    });
+                }
             }
 
             validate_group(&superblock, &layout, group, &descriptor)?;

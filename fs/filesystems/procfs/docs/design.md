@@ -263,6 +263,7 @@ Paths in this table are relative to `fs/filesystems/procfs/`.
 | `src/name.rs` | Strict canonical-decimal parsing of numeric proc entry names (Linux `name_to_int()`) |
 | `src/task_nodes/root.rs` | PID/TID directories, task metadata, maps, FD magic links, fdinfo rendering (including inotify watches), namespaces, process controls |
 | `src/task_nodes/mounts.rs` | Mount-tree traversal and mounts/mountinfo/mountstats formatting |
+| `src/task_nodes/diag.rs` | Per-task `wchan`, `stack`, `syscall` diagnostics over `ktask::diag` and the compact symbol table |
 | `src/task_nodes/tee.rs` | Feature-gated TA metadata through `tee_task_iface` |
 | `src/basic_nodes/root.rs` | Boot command line, core root entries, filesystem information, `/proc/sys/kernel` settings and `/proc/sys/fs` (`inotify`, `quota`) controls |
 | `src/basic_nodes/cpuinfo.rs` | Per-CPU text formatting and Linux feature-name table over kcpu snapshots |
@@ -348,6 +349,42 @@ generic DAC's fsuid. Reads sample the `kfd_objects` ledger. Writes pass the
 writing task's current credential to the provider, which parses Linux's base-0
 number format (`0..=i32::MAX`), rechecks `euid == 0` on every write, and mutates
 the live limit only after validation succeeds.
+
+### Task wait-point and kernel-stack diagnostics
+
+`/proc/<pid>/{wchan,stack,syscall}` and the per-thread
+`/proc/<pid>/task/<tid>/{wchan,stack,syscall}` are the standard procfs entries
+debuggerd reads when it dumps a native backtrace (`debuggerd -b <pid>`). They
+live in `src/task_nodes/diag.rs` and are materialized by the same `ThreadDir`
+lookup as the other task files, so the process-leader and per-thread paths
+share one implementation.
+
+- `wchan` reports the kernel symbol a blocked task waits in, with no trailing
+  newline, and `0` when the task is not blocked or no wait point resolves
+  (Linux `proc_pid_wchan`). It is world-readable (`0444`) and sampled per read.
+  The wait point comes from `ktask::diag::wchan`, which unwinds the target's
+  saved context-switch frame and skips the scheduler machinery
+  (`context_switch`, `switch_to`, `blocked_resched`, `park_task`, …) so the
+  reported name is the wait site (futex, epoll, completion), not the switch.
+- `stack` renders the symbolized kernel stack, one
+  `[<addr>] symbol+0xoff/0xsize` line per frame (Linux `proc_pid_stack`). It is
+  an open-time snapshot (`SimpleFile::new_snapshot_with_owner`), owner-read
+  (`0400`), and gated by `PTRACE_MODE_ATTACH_REALCREDS`
+  (`check_attach_real_creds_access`). Frames come from
+  `ktask::diag::kernel_backtrace`; a task running on another CPU has no stable
+  stack to walk and reports an empty file, as Linux does.
+- `syscall` renders `nr arg0..arg5 sp pc` (hex arguments) for a task stopped in
+  a syscall, `running` for a task in user mode, and `-1 0x0 0x0` for a blocked
+  task with no recorded entry (Linux `proc_pid_syscall`). It is an open-time
+  snapshot, owner-read, gated by `PTRACE_MODE_READ_FSCREDS`. The entry site is
+  recorded by the syscall layer (`ksyscall`) into `ktask::syscall_site` at
+  dispatch entry and cleared on return.
+
+Symbol names come from the compact embedded symbol table
+(`backtrace::lookup_symbol`, `KFEAT_SYMTAB`). Without it the files degrade
+gracefully rather than failing: `wchan` reports `0` and `stack` prints raw
+addresses. The wait-point and saved-stack queries refuse a task that is still
+`on_cpu` mid-switch, so they never walk a stack another CPU is mutating.
 
 ## Calling Constraints and Execution Context
 

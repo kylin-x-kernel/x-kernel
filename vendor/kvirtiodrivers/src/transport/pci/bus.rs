@@ -1,6 +1,5 @@
 //! Module for dealing with a PCI bus in general, without anything specific to VirtIO.
 
-use bitflags::bitflags;
 use core::{
     array,
     convert::TryFrom,
@@ -8,6 +7,8 @@ use core::{
     ops::Deref,
     ptr::NonNull,
 };
+
+use bitflags::bitflags;
 use log::warn;
 use safe_mmio::{UniqueMmioPointer, fields::ReadPureWrite};
 use thiserror::Error;

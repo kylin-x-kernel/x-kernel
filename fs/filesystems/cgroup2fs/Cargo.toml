@@ -8,12 +8,17 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[features]
+psi = ["dep:kpsi", "dep:kpoll"]
+
 [dependencies]
 kalloc-types.workspace = true
 kcgroup.workspace = true
 kcred.workspace = true
 klazy.workspace = true
+kpoll = { workspace = true, optional = true }
 kprocess.workspace = true
+kpsi = { workspace = true, optional = true }
 memacct.workspace = true
 ksync.workspace = true
 ktask.workspace = true

@@ -237,7 +237,19 @@ impl VsockTransportOps for VsockStreamTransport {
 
             let guest_cid = manager.guest_cid();
             if guest_cid == 0 {
-                k_bail!(NotFound, "vsock transport not registered");
+                // No vsock device is registered (e.g. ranchu without
+                // virtio-vsock). Userspace retries connect in a loop, so warn
+                // only once instead of on every attempt to keep the console
+                // readable and avoid per-retry logging overhead.
+                static WARNED: core::sync::atomic::AtomicBool =
+                    core::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    log::warn!(
+                        "vsock transport not registered; connect fails until a vsock device is \
+                         added"
+                    );
+                }
+                return Err(KError::NotFound);
             }
             let local_addr = VsockAddr {
                 cid: guest_cid,

@@ -16,6 +16,34 @@ use crate::{
     InodeKind, LogicalBlock, io::FilesystemDevice,
 };
 
+/// Gated diagnostic (`xkernel.g72io=1`): log asynchronous read-in completion
+/// errors so an intermittent `PageFaultOutcome::Failed` (file-backed APEX read
+/// fault → segfault) can be traced to the failing bio/status. Zero cost when off.
+fn g72_trace_enabled() -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    static ON: AtomicBool = AtomicBool::new(false);
+    if !CHECKED.load(Ordering::Relaxed) {
+        let on = khal::firmware::cmdline()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .any(|arg| arg == "xkernel.g72io=1");
+        ON.store(on, Ordering::Relaxed);
+        CHECKED.store(true, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
+}
+
+fn g72_readin_err(context: &str, first: FilesystemBlock, status: &DriverResult) {
+    if g72_trace_enabled() && status.is_err() {
+        warn!(
+            "G72READIN {context} first_block={} status={:?}",
+            first.get(),
+            status
+        );
+    }
+}
+
 enum FolioMapping {
     Zero,
     Contiguous {
@@ -157,6 +185,7 @@ fn submit_part(
         .map_err(|(error, _)| into_vfs_err(Ext4Error::Device(error)))?;
     device
         .submit_read(physical, vec![vector], move |status, vectors| {
+            g72_readin_err("part", physical, &status);
             let result = status.map_err(|error| into_vfs_err(Ext4Error::Device(error)));
             for vector in vectors {
                 let Ok(mut part) = vector.into_memory::<FolioReadPart>() else {
@@ -185,6 +214,7 @@ fn submit_pending(
     };
     device
         .submit_read(first, vectors, move |status, vectors| {
+            g72_readin_err("pending", first, &status);
             complete_read(status, vectors, file_len);
         })
         .map_err(into_vfs_err)

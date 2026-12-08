@@ -89,6 +89,19 @@ impl PlatformPowerIf {
         karch::stop_cpu()
     }
 
+    fn reset() -> ! {
+        info!("Restarting system...");
+        // Pulse the i8042 keyboard-controller reset line. QEMU and most PC
+        // firmware honour command 0xFE on port 0x64 as a system reset. The
+        // ACPI FADT reset register is a follow-up for machines without an
+        // i8042; a reset that returns degrades to a halt with power kept.
+        // SAFETY: 0x64 is the i8042 command port and a single 8-bit write of
+        // the reset-pulse command is the access this register accepts.
+        unsafe { PortWriteOnly::new(0x64).write(0xFEu8) };
+        warn!("keyboard-controller reset returned; halting the current CPU");
+        karch::stop_cpu()
+    }
+
     fn suspend_to_ram() -> KResult {
         // Entering S3 needs the `\_S3` `SLP_TYP` from the DSDT (an AML
         // interpreter) plus a resume path; neither exists yet.

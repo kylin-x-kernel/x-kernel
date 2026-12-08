@@ -39,8 +39,20 @@ qualifying type, or indexed `MSG_COPY`; it copies type/payload out before
 removing a consumed message. `MSG_NOERROR` permits truncation. Control
 operations query metadata/statistics, change selected metadata or mark removal.
 An empty removed queue is removed from the manager; nonempty removed queues
-remain stored. Blocking send/receive and wakeups are
-not implemented: full queues return EAGAIN and no match returns ENOMSG.
+remain stored.
+
+Each `MessageQueue` owns two `ktask::WaitQueue`s cloned out of the queue mutex
+before sleeping: `recv_wq` (receivers awaiting a matching message) and `send_wq`
+(senders awaiting byte capacity). Without `IPC_NOWAIT`, `sys_msgrcv` blocks on
+`recv_wq` until a match arrives, and `sys_msgsnd` blocks on `send_wq` until a
+receiver frees capacity; both predicates recheck `mark_removed` so a concurrent
+`IPC_RMID` wakes waiters to return `EIDRM`, and a pending fatal signal ends the
+killable wait with `EINTR`. `sys_msgsnd` notifies `recv_wq` after enqueueing
+(Linux `ss_wakeup`), `sys_msgrcv` notifies `send_wq` after removing a message
+(Linux `rs_wakeup`), and `IPC_RMID` notifies both (Linux `freeque`). `IPC_NOWAIT`
+still returns `ENOMSG`/`EAGAIN` immediately, and `MSG_COPY` is inherently
+nonblocking. The wait predicate and the transfer path share
+`MessageQueue::receive_target` so both agree on what counts as a match.
 
 ## Shared-memory flow and state
 

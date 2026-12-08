@@ -1,0 +1,49 @@
+[package]
+name = "binder-raw-test"
+description = "Binder guest raw-protocol regression (T11): port of zeroemu guest/binder*.c"
+enabled = true
+order = 60
+
+[prepare]
+commands = [
+  "sh -c 'mkdir -p out && for f in binder_basic binder_refs binder_nested binder_unwind; do ${CROSS_COMPILE}gcc -static -nostdlib -ffreestanding -fno-pie -no-pie -O2 -std=c11 -Wall -Wextra -Werror -o out/$f $f.c || exit 1; done'",
+]
+
+[[install]]
+src = "out/binder_basic"
+dest = "/usr/local/bin/binder_basic"
+mode = "0755"
+
+[[install]]
+src = "out/binder_refs"
+dest = "/usr/local/bin/binder_refs"
+mode = "0755"
+
+[[install]]
+src = "out/binder_nested"
+dest = "/usr/local/bin/binder_nested"
+mode = "0755"
+
+[[install]]
+src = "out/binder_unwind"
+dest = "/usr/local/bin/binder_unwind"
+mode = "0755"
+
+[[install]]
+src = "run-binder-raw-tests.sh"
+dest = "/usr/local/bin/binder-raw-test"
+mode = "0755"
+
+# Manual invocation only; installing a regression must not change boot behavior.
+# Run /usr/local/bin/binder-raw-test in the guest to execute all four suites.
+#
+# Guest-runtime verification autostart (sixth wave): on a rootfs that falls
+# through to the login shell (no openrc/systemd handoff), /etc/profile.d sources
+# this hook, runs all four suites, prints the summed result, and exits the
+# shell so PID 1 exits and the kernel shuts down. `exit = true` is what makes
+# the run non-interactive; the runner itself still sums failure counts.
+[[autostart]]
+name = "binder-raw-test"
+command = "/usr/local/bin/binder-raw-test"
+background = false
+exit = true

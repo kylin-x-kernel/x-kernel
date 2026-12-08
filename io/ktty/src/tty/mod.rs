@@ -27,7 +27,7 @@ mod pty;
 mod pty_pair;
 mod vt;
 
-pub use ntty::{NTtyDriver, native_tty, try_handoff_console};
+pub use ntty::{NTtyDriver, native_tty, register_fixed_serial_devices, try_handoff_console};
 pub use pty::PtyDriver;
 #[cfg(unittest)]
 use pty::create_pty_pair;
@@ -686,9 +686,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceFileOps for Tty<R, W> {
             IoEvents::IN,
             file.is_nonblocking(),
             || {
-                if self.kind == TtyKind::PtyMaster
-                    || self.terminal.job_control.current_in_foreground()
-                {
+                if self.kind == TtyKind::PtyMaster || self.terminal.job_control.can_current_read() {
                     let mut input = self.input.lock();
                     if self.writer.is_closed() {
                         input.read_after_peer_close(buf)

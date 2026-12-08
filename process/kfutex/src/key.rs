@@ -98,8 +98,36 @@ impl FutexKey {
         }))
     }
 
+    /// Builds a shared key directly from a backing object and page coordinates.
+    ///
+    /// Kernel-side services that own a shared file (for example the Android
+    /// property area) wake futex waiters without a process address space: they
+    /// know the backing object and the absolute byte offset, and resolve the
+    /// page coordinates themselves. This is the wake-side counterpart of the
+    /// `FutexBacking::Shared` arm of [`Self::resolve`]; both must produce the
+    /// same key for the same word so waiters and wakers meet.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EINVAL` (`InvalidInput`) when `offset_in_page` is not
+    /// `u32`-aligned or is not below the 4 KiB page size.
+    pub fn shared(object: VmObjectId, page_index: u64, offset_in_page: u16) -> KResult<Self> {
+        if !offset_in_page.is_multiple_of(size_of::<u32>() as u16)
+            || usize::from(offset_in_page) >= memaddr::PAGE_SIZE_4K
+        {
+            return Err(KError::InvalidInput);
+        }
+        Ok(Self(FutexKeyKind::Shared {
+            object,
+            page_index,
+            offset_in_page,
+        }))
+    }
+
     #[cfg(unittest)]
     pub(crate) fn private_for_test(mm_id: u64, address: usize) -> Self {
         Self(FutexKeyKind::Private { mm_id, address })
     }
 }
+
+unittest::path_mod_test!(tests, "../ut-tests/key.rs");

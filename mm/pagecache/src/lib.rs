@@ -11,12 +11,14 @@
 
 extern crate alloc;
 
+pub mod diag;
 mod filemap;
 mod folio;
 mod folio_batch;
 mod invalidate;
 mod mapping_pages;
 mod readahead;
+pub mod reclaim;
 mod truncate;
 mod writeback;
 mod writeback_control;

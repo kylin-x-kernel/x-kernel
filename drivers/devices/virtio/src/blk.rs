@@ -3,22 +3,27 @@
 // See LICENSES for license details.
 
 //! VirtIO block driver adapter.
-use alloc::{string::String, sync::Arc};
+use alloc::{
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use block::{BlockDeviceOperations, completion::BlockSignals};
 use driver_base::{Device, DeviceKind, DriverError, DriverResult};
-use kspin::SpinNoIrq;
+use kspin::{SpinNoIrq, static_lock};
 use virtio_drivers::{
     Hal,
     device::blk::{SECTOR_SIZE, VirtIOBlk as InnerDev},
-    transport::Transport,
+    transport::{Doorbell, Transport},
 };
 
 use crate::as_driver_error;
 
 mod requests;
 use requests::BlockRequests;
+pub use requests::enable_blk_diag;
 #[cfg(unittest)]
 pub use requests::requests_unittest::{
     Hardware as BlockTestHardware, QueueTransport as BlockTestTransport,
@@ -33,6 +38,12 @@ struct BlockState<H: Hal, T: Transport> {
     is_suspended: bool,
     active_requests: usize,
     drain_notification: Option<Arc<dyn BlockSignals>>,
+    /// G43: last observed device `used.idx` for one-shot stall detection.
+    stall_last_used: u16,
+    /// G43: consecutive poll passes with in-flight work but no `used.idx` advance.
+    stall_polls: u32,
+    /// G43: one-shot latch so a sustained stall is reported once, not per poll.
+    stall_dumped: bool,
 }
 
 /// Number of minor bits reserved for partitions of one virtio disk.
@@ -87,6 +98,10 @@ fn vd_name(index: u32) -> String {
 /// ```
 pub struct VirtIoBlkDev<H: Hal, T: Transport> {
     state: SpinNoIrq<BlockState<H, T>>,
+    /// Cached queue doorbell for notifying the device outside the IRQ-disabled
+    /// `state` lock (G46). `None` falls back to kicking under the lock. Stable
+    /// for the device lifetime; the notify VM-exit must not be held IRQ-off.
+    doorbell: Option<Doorbell>,
     num_blocks: u64,
     is_read_only: bool,
     name: String,
@@ -140,11 +155,15 @@ impl<H: Hal, T: Transport> VirtIoBlkDev<H, T> {
         Ok(Self::from_device(device, true))
     }
 
-    fn from_device(device: InnerDev<H, T>, is_irq_driven: bool) -> Self {
+    fn from_device(mut device: InnerDev<H, T>, is_irq_driven: bool) -> Self {
         let num_blocks = device.capacity();
         let is_read_only = device.readonly();
         let index = VD_INDEX.fetch_add(1, Ordering::Relaxed);
         let requests = BlockRequests::new(device.virt_queue_size());
+        // Cache the doorbell once at init (queue notify index is already set up)
+        // so completion/submission can notify the device outside the IRQ-off
+        // lock, keeping the slow notify VM-exit out of the critical section.
+        let doorbell = device.doorbell();
         Self {
             state: SpinNoIrq::new(BlockState {
                 device: Some(device),
@@ -154,7 +173,11 @@ impl<H: Hal, T: Transport> VirtIoBlkDev<H, T> {
                 is_suspended: false,
                 active_requests: 0,
                 drain_notification: None,
+                stall_last_used: 0,
+                stall_polls: 0,
+                stall_dumped: false,
             }),
+            doorbell,
             num_blocks,
             is_read_only,
             name: alloc::format!("vd{}", vd_name(index)),
@@ -318,6 +341,98 @@ impl<H: Hal, T: Transport> BlockDeviceOperations for VirtIoBlkDev<H, T> {
 
     fn is_inherently_read_only(&self) -> bool {
         self.is_read_only
+    }
+}
+
+/// Gated block-I/O stall diagnostic (G42): type-erased state dump so a host
+/// periodic dumper can log every device's queue state even when submissions
+/// have stopped (the submission-time `BLKDIAG` cannot sample a frozen queue).
+pub trait BlockDiag: Send + Sync {
+    /// Logs the current queue state under the device lock.
+    fn diag_dump(&self);
+}
+
+impl<H: Hal, T: Transport> BlockDiag for VirtIoBlkDev<H, T> {
+    fn diag_dump(&self) {
+        let mut state = self.state.lock();
+        let used_pending = state
+            .device
+            .as_mut()
+            .is_some_and(|device| device.peek_used().is_some());
+        log::warn!(
+            "BLKSTATE {} active={} pend={} inflight={} used_pending={} irq_driven={} accepting={} \
+             suspended={}",
+            self.name,
+            state.active_requests,
+            state.requests.pending_len(),
+            state.requests.in_flight_count(),
+            used_pending,
+            state.is_irq_driven,
+            state.is_accepting,
+            state.is_suspended,
+        );
+    }
+}
+
+static_lock! {
+    static BLK_DIAG_REGISTRY: SpinNoIrq<Vec<Weak<dyn BlockDiag>>> = SpinNoIrq::new(Vec::new());
+}
+
+/// Registers a device for periodic stall-state dumping (G42 diagnostic).
+pub fn register_blk_diag(device: Arc<dyn BlockDiag>) {
+    BLK_DIAG_REGISTRY.lock().push(Arc::downgrade(&device));
+}
+
+/// Dumps every live registered device's queue state. Called periodically by the
+/// host dumper; upgraded Arcs are collected under the registry lock and dumped
+/// after releasing it so the device lock is never nested under the registry.
+pub fn dump_blk_diag() {
+    let devices: Vec<Arc<dyn BlockDiag>> = {
+        let mut registry = BLK_DIAG_REGISTRY.lock();
+        registry.retain(|weak| weak.strong_count() > 0);
+        registry.iter().filter_map(Weak::upgrade).collect()
+    };
+    for device in devices {
+        device.diag_dump();
+    }
+}
+
+/// Always-on periodic completion reclaim (G42 safety net): type-erased so a host
+/// poll thread can retire orphaned completions on every device without relying on
+/// a new I/O submission or a (possibly lost) completion IRQ.
+pub trait BlockPoll: Send + Sync {
+    /// Reclaims already-completed used entries and resubmits replenishment.
+    /// No-op (and no kick) when the queue is idle and drained.
+    fn poll_completions(&self);
+}
+
+impl<H: Hal, T: Transport> BlockPoll for VirtIoBlkDev<H, T> {
+    fn poll_completions(&self) {
+        VirtIoBlkDev::poll_completions(self);
+    }
+}
+
+static_lock! {
+    static BLOCK_POLL_REGISTRY: SpinNoIrq<Vec<Weak<dyn BlockPoll>>> = SpinNoIrq::new(Vec::new());
+}
+
+/// Registers a device for the always-on completion poll safety net (G42).
+pub fn register_block_poll(device: Arc<dyn BlockPoll>) {
+    BLOCK_POLL_REGISTRY.lock().push(Arc::downgrade(&device));
+}
+
+/// Polls every live registered device for orphaned completions. Called
+/// periodically by the host poll thread; upgraded Arcs are collected under the
+/// registry lock and polled after releasing it so the device lock is never
+/// nested under the registry lock.
+pub fn poll_all_completions() {
+    let devices: Vec<Arc<dyn BlockPoll>> = {
+        let mut registry = BLOCK_POLL_REGISTRY.lock();
+        registry.retain(|weak| weak.strong_count() > 0);
+        registry.iter().filter_map(Weak::upgrade).collect()
+    };
+    for device in devices {
+        device.poll_completions();
     }
 }
 

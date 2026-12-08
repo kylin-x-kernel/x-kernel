@@ -7,9 +7,9 @@
 use kfd_objects::timerfd::TimerFdClock;
 use ktime_types::ClockId;
 use linux_raw_sys::general::{
-    __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
-    CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_COARSE,
-    CLOCK_THREAD_CPUTIME_ID,
+    __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,
+    CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+    CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
 };
 
 /// Parse supported Linux clock IDs without unsigned wrapping.
@@ -81,6 +81,25 @@ pub(super) fn timerfd_clock(clock: ClockId) -> Option<TimerFdClock> {
         | ClockId::RealtimeCoarse
         | ClockId::MonotonicCoarse => None,
     }
+}
+
+/// Parse the clock IDs accepted by `timerfd_create`, including the alarm clocks.
+///
+/// `CLOCK_REALTIME_ALARM` and `CLOCK_BOOTTIME_ALARM` are timerfd-only clocks that
+/// additionally wake the system from suspend when they fire. X-Kernel bring-up
+/// has no suspend path, so an alarm timer fires on its base clock domain
+/// (realtime / boottime) exactly like the non-alarm clock; the wakeup-source
+/// accounting is the only missing semantics. Android's `AlarmManagerService`
+/// native init and `health@2.1` `HealthLoop` create these alarm timerfds and
+/// stall when `timerfd_create` rejects the clock ID.
+pub(super) fn parse_timerfd_clock_id(raw: __kernel_clockid_t) -> Option<TimerFdClock> {
+    if raw == CLOCK_REALTIME_ALARM as __kernel_clockid_t {
+        return Some(TimerFdClock::Realtime);
+    }
+    if raw == CLOCK_BOOTTIME_ALARM as __kernel_clockid_t {
+        return Some(TimerFdClock::Boottime);
+    }
+    parse_clock_id(raw).and_then(timerfd_clock)
 }
 
 unittest::path_mod_test!(tests, "../../ut-tests/time_clock_id.rs");

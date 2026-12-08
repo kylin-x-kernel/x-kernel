@@ -25,6 +25,7 @@ kvfs.workspace = true
 kcred.workspace = true
 kerrno.workspace = true
 fs_context.workspace = true
+fs_boot.workspace = true
 xcover.workspace = true
 kfeat.workspace = true
 khal.workspace = true

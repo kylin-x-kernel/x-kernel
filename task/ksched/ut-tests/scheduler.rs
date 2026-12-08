@@ -18,7 +18,7 @@ use unittest::{assert, assert_eq, def_test};
 use crate::{
     DEFAULT_RR_SLICE_NS, DEFAULT_RT_PERIOD_NS, DEFAULT_RT_RUNTIME_NS, DEFAULT_SLICE_NS, Decision,
     DlParams, EnqueueKind, KernelClass, Nice, RtPrio, SchedAttr, SchedClass, SchedError,
-    SchedPolicy, SchedTask, Scheduler, UpdateKind,
+    SchedPolicy, SchedTask, Scheduler, UpdateKind, set_wake_protect_ns,
 };
 
 const UNIT_NS: u64 = 4096;
@@ -346,6 +346,36 @@ fn eevdf_sync_wake_preempts_later_deadline() {
     let d = s.enqueue(wakee, EnqueueKind::Wake { sync: true }, UNIT_NS);
     // Eligible buddy after sync wake should take the CPU.
     assert!(d.resched);
+}
+
+#[def_test(serial)]
+fn wake_protect_shields_freshly_woken_curr_from_peer_preempt() {
+    // G43: a freshly-woken task gets a protected runtime window (Linux
+    // sched_wakeup_granularity analogue) so it can finish a user-space critical
+    // section before a peer preempts it. The expired-window control proves the
+    // peer is otherwise eligible to preempt.
+    set_wake_protect_ns(1_000_000);
+    let mut s = sched();
+    let curr = task(1);
+    let peer = task(2);
+    enqueue_new(&mut s, curr.clone());
+    let _ = s.pick_next(0);
+    let _ = s.update(UNIT_NS, UpdateKind::Account);
+    s.block_current(UNIT_NS);
+    // Freshly wake curr; the protection window opens at UNIT_NS.
+    let _ = s.enqueue(curr.clone(), EnqueueKind::Wake { sync: false }, UNIT_NS);
+    let _ = s.pick_next(UNIT_NS);
+    // An eligible sync-wake peer must NOT preempt the protected curr.
+    let d = s.enqueue(peer.clone(), EnqueueKind::Wake { sync: true }, UNIT_NS);
+    assert!(!d.resched);
+    // Once the window expires the same peer may preempt (control). Take it off
+    // the ready tree first so the re-enqueue does not double-link it.
+    let _ = s.dequeue(&peer, UNIT_NS);
+    let later = UNIT_NS + 2_000_000;
+    let _ = s.update(later, UpdateKind::Account);
+    let d2 = s.enqueue(peer, EnqueueKind::Wake { sync: true }, later);
+    assert!(d2.resched);
+    set_wake_protect_ns(0);
 }
 
 #[def_test]

@@ -186,6 +186,12 @@ pub(crate) fn sys_tgkill(tgid: Pid, tid: Pid, signo: u32) -> KResult<isize> {
     let tgid = translate_caller_pid(tgid)?;
     let signo = sig.as_ref().map(SignalInfo::signo);
     kprocess::process_signals::check_thread_signal(Some(tgid), tid, signo)?;
+    // G43: ART raises SIGABRT via tgkill after writing the CHECK abort message to
+    // logd; dump the per-pid recent-logd ring so the "Check failed:" condition is
+    // captured even though the fatal record itself may miss the socket hooks.
+    if signo == Some(ksignal::Signo::SIGABRT) {
+        crate::g57cap::dump_ring(kprocess::current_user_pid() as usize);
+    }
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }
@@ -309,6 +315,12 @@ pub(crate) fn sys_rt_tgsigqueueinfo(
     let sig = make_queue_signal_info(tid, signo, sig)?;
     let signo = sig.as_ref().map(SignalInfo::signo);
     kprocess::process_signals::check_thread_signal(Some(tgid), tid, signo)?;
+    // G43: ART raises SIGABRT via tgkill after writing the CHECK abort message to
+    // logd; dump the per-pid recent-logd ring so the "Check failed:" condition is
+    // captured even though the fatal record itself may miss the socket hooks.
+    if signo == Some(ksignal::Signo::SIGABRT) {
+        crate::g57cap::dump_ring(kprocess::current_user_pid() as usize);
+    }
     kprocess::process_signals::send_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }

@@ -231,6 +231,32 @@ fn pty_last_slave_close_does_not_retire_live_master() {
     assert_eq!(pty_allocated_count(), before);
 }
 
+#[def_test]
+fn pty_last_slave_close_reports_master_eof_and_hup() {
+    let pair = PtyPair::allocate(&test_owner_fs()).unwrap();
+    let master_open = pair.acquire_open(TtyKind::PtyMaster).unwrap();
+    pair.publish_slave(slave_inode()).unwrap();
+    let slave_open = pair.acquire_open(TtyKind::Terminal).unwrap();
+    let master = pair.state.lock().resources.as_ref().unwrap().master.clone();
+    assert!(!Pollable::poll(&*master).contains(IoEvents::HUP));
+
+    let wake = Arc::new(HangupWake::default());
+    let waker = Waker::from(wake.clone());
+    let context = Context::from_waker(&waker);
+    let mut registrations = PollRegistrations::new();
+    Pollable::register(&*master, &mut registrations.context(&context), IoEvents::IN).unwrap();
+    assert!(!wake.0.load(Ordering::Relaxed));
+
+    // Closing the last slave reference must wake a master poll waiter and
+    // report end-of-file (Linux pty: master read EOF / POLLHUP after slave close).
+    drop(slave_open);
+    assert!(wake.0.load(Ordering::Relaxed));
+    let events = Pollable::poll(&*master);
+    assert!(events.contains(IoEvents::HUP));
+    assert!(events.contains(IoEvents::IN));
+    drop(master_open);
+}
+
 #[def_test(user, serial)]
 fn pty_master_close_preserves_unprocessed_input_before_read_eio() {
     let before = pty_allocated_count();
@@ -278,27 +304,19 @@ fn pty_master_close_preserves_unprocessed_input_before_read_eio() {
         Err(KError::Io)
     );
 
-    // A private foreground group forces the background branch without moving
-    // the calling process or altering its real session's controlling terminal.
+    // A foreground group in a foreign session must not restrict the calling
+    // reader: Linux job_control() applies only inside the terminal's
+    // controlling session (the Android console-service case). Pending input
+    // therefore stays readable after peer closure, and EIO follows only once
+    // it is exhausted. An in-session background reader cannot be constructed
+    // here without moving the calling process, so the silent foreground-wait
+    // branch is not exercised by this case.
     let foreground = kprocess::ProcessGroup::new_isolated_for_test();
     let session = foreground.session();
     let job_control = &slave.terminal.job_control;
     assert!(job_control.ensure_session(&session).unwrap());
     job_control.set_foreground(&foreground).unwrap();
-    assert!(!job_control.current_in_foreground());
-    let room = master.writer.write_room();
-    for is_nonblocking in [true, false] {
-        file.set_nonblocking(is_nonblocking);
-        let mut bytes = [0; 31];
-        assert_eq!(
-            DeviceFileOps::read(&*slave, &file, &mut bytes, 0),
-            Err(KError::Io)
-        );
-        assert_eq!(master.writer.write_room(), room);
-        assert!(!slave.input.lock().poll_read());
-    }
-    assert!(job_control.clear_session_if_matches(&session));
-    assert!(job_control.current_in_foreground());
+    assert!(job_control.can_current_read());
 
     file.set_nonblocking(true);
     let mut received = Vec::new();
@@ -312,6 +330,8 @@ fn pty_master_close_preserves_unprocessed_input_before_read_eio() {
         file.set_nonblocking(!file.is_nonblocking());
     }
     assert_eq!(received, data);
+    assert!(job_control.clear_session_if_matches(&session));
+    assert!(job_control.can_current_read());
     for is_nonblocking in [true, false] {
         file.set_nonblocking(is_nonblocking);
         let mut bytes = [0; 31];
@@ -319,6 +339,7 @@ fn pty_master_close_preserves_unprocessed_input_before_read_eio() {
             DeviceFileOps::read(&*slave, &file, &mut bytes, 0),
             Err(KError::Io)
         );
+        assert!(!slave.input.lock().poll_read());
     }
     drop(registrations);
     drop(slave_open);

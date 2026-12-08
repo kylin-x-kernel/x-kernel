@@ -76,7 +76,44 @@ impl Ext4MountOptions {
                 // Linux accepts these explicit positive defaults. KExt4 has no
                 // per-mount state to change for either compatibility spelling.
                 b"acl" | b"user_xattr" => {}
-                _ => return Err(VfsError::InvalidInput),
+                // Write-barrier control. Android fstab entries (e.g. /system)
+                // pass `barrier=1`; KExt4 has no per-mount barrier state, so the
+                // spelling is accepted as a compatibility no-op like Linux's
+                // `nobarrier`/`barrier=0` toggle on a read-only bring-up mount.
+                b"nobarrier" | b"barrier=0" | b"barrier=1" => {}
+                // SELinux mount-context options (Android apexd / fstab). The
+                // personality is permissive at bring-up; accept the spelling
+                // without applying a mount label.
+                _ if option.starts_with(b"context=")
+                    || option.starts_with(b"fscontext=")
+                    || option.starts_with(b"defcontext=")
+                    || option.starts_with(b"rootcontext=") => {}
+                // Common read-only / journal / error-behaviour no-ops.
+                b"ro"
+                | b"rw"
+                | b"noload"
+                | b"norecovery"
+                | b"journal_checksum"
+                | b"journal_async_commit"
+                | b"errors=continue"
+                | b"errors=remount-ro"
+                | b"errors=panic"
+                | b"nojournal_checksum" => {}
+                // Legacy / Android fstab ext4 spellings that KExt4 accepts as
+                // compatibility no-ops (Linux treats several as deprecated).
+                b"nomblk_io_submit" | b"nodelalloc" | b"delalloc" | b"noauto_da_alloc"
+                | b"auto_da_alloc" | b"discard" | b"nodiscard" | b"noatime" | b"nodiratime"
+                | b"relatime" | b"norelatime" | b"lazytime" | b"nolazytime" | b"debug"
+                | b"nocheck" => {}
+                _ if option.starts_with(b"commit=")
+                    || option.starts_with(b"data=")
+                    || option.starts_with(b"jqfmt=")
+                    || option.starts_with(b"resuid=")
+                    || option.starts_with(b"resgid=")
+                    || option.starts_with(b"check=") => {}
+                _ => {
+                    return Err(VfsError::InvalidInput);
+                }
             }
         }
         Ok(options)

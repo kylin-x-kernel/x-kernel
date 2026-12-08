@@ -425,11 +425,17 @@ pub fn cow_private_object_page(
         };
     // Logical sharing must remain conservative while an old private mapping
     // can still observe this page, even though its physical hold is independent.
-    if pgtbl.try_finish().is_ok() {
-        drop(retired);
-    } else {
+    // A failed completion means the TLB invalidation did not finish: the PTE was
+    // replaced but remote CPUs may still cache the old translation. Returning
+    // Resolved here would let the faulting store re-execute against a stale TLB
+    // (or, worse, claim success without revoked permissions). Retry instead: the
+    // re-fault takes the is_exclusive path whose protect() completes the flush
+    // before Resolved. The retired hold is retained until invalidation completes.
+    if pgtbl.try_finish().is_err() {
         core::mem::forget(retired);
+        return Ok(PrivateCowResult::Retry);
     }
+    drop(retired);
     if flags.contains(MappingFlags::EXECUTE) {
         karch::flush_icache_range(p2v(new_paddr), size.into());
     }

@@ -40,6 +40,14 @@ identity comes from the existing block registry rather than kdevice's character
 DeviceNode classes. Physical-bus canonical block paths and partition entries
 are outside this change's scope.
 
+Device-mapper disks (`dm-<minor>`) additionally project `dm/name` and `dm/uuid`.
+These are identified by the `dm-` disk-name prefix, not by a dm-registry probe at
+rebuild time: `add_disk` fires the inventory rebuild before
+`add_dm_device_with_uuid` inserts the registry entry, so a probe would always miss
+the device being added and omit the attribute. ueventd reads `dm/name` after the
+`add` uevent to build `/dev/block/mapper/<name>`; the file must exist by then. Its
+content is a live read from the dm registry (below), resolved after the insert.
+
 Projection initialization subscribes and snapshots the block inventory under
 its registry lock. Notifications re-snapshot under sysfs's existing event and
 projection serialization, then invalidate changed dentries after unlocking.

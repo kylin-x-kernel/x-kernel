@@ -228,6 +228,9 @@ pub struct Thread {
     cgroup: TaskMembership,
     #[cfg(feature = "tee")]
     tee_session_ctx: Mutex<Option<KBox<dyn TeeSessionCtxTrait>>>,
+    /// Ptrace stop-state snapshot (registers + stopping siginfo + tracer) read
+    /// by `PTRACE_GETREGS`/`PTRACE_GETSIGINFO` while this thread is blocked.
+    ptrace: super::ptrace_state::PtraceState,
 }
 
 /// Restores fault resolution when the owning thread leaves a no-fault window.
@@ -249,6 +252,64 @@ impl Thread {
     /// Returns this task's descriptor-table binding.
     pub fn files(&self) -> &kresources::TaskFiles {
         &self.files
+    }
+
+    /// Publishes the user register snapshot captured at a trap so a ptrace
+    /// tracer can read it with `PTRACE_GETREGS` while this thread is blocked.
+    ///
+    /// `regs` uses the Linux x86_64 `struct user_regs_struct` slot order.
+    pub fn publish_ptrace_regs(&self, regs: [u64; super::USER_REGS_SLOTS]) {
+        self.ptrace.publish_regs(regs);
+    }
+
+    /// Publishes the stopping signal's `siginfo` for `PTRACE_GETSIGINFO`.
+    pub fn publish_ptrace_siginfo(&self, siginfo: [u64; super::SIGINFO_SLOTS]) {
+        self.ptrace.publish_siginfo(siginfo);
+    }
+
+    /// Returns the published ptrace register snapshot, if any.
+    pub fn ptrace_regs(&self) -> Option<[u64; super::USER_REGS_SLOTS]> {
+        self.ptrace.regs()
+    }
+
+    /// Returns the published stopping `siginfo`, if any.
+    pub fn ptrace_siginfo(&self) -> Option<[u64; super::SIGINFO_SLOTS]> {
+        self.ptrace.siginfo()
+    }
+
+    /// Records `tracer` as the attaching thread's TID (0 clears the attachment).
+    pub fn set_ptrace_tracer(&self, tracer: u32) {
+        self.ptrace.set_tracer(tracer);
+    }
+
+    /// Returns the attaching thread's TID, or 0 when this thread is untraced.
+    pub fn ptrace_tracer(&self) -> u32 {
+        self.ptrace.tracer()
+    }
+
+    /// Records a ptrace signal-stop by `signo`; the tracee blocks until resumed.
+    pub fn ptrace_stop(&self, signo: i32) {
+        self.ptrace.set_stop_signal(signo);
+    }
+
+    /// Returns the ptrace stopping signal number, or 0 when not stopped.
+    pub fn ptrace_stop_signal(&self) -> i32 {
+        self.ptrace.stop_signal()
+    }
+
+    /// Clears the ptrace signal-stop after the tracer resumes this tracee.
+    pub fn clear_ptrace_stop(&self) {
+        self.ptrace.clear_stop_signal();
+    }
+
+    /// Returns the resume event a ptrace-stopped tracee registers on.
+    pub fn ptrace_resume_event(&self) -> &Arc<kpoll::PollSet> {
+        self.ptrace.resume_event()
+    }
+
+    /// Wakes this tracee from a ptrace signal-stop (`PTRACE_CONT`/`DETACH`).
+    pub fn wake_ptrace_resume(&self) {
+        self.ptrace.wake_resume();
     }
 
     /// Applies the caller's files transition and process-shared post-exec update.
@@ -341,6 +402,7 @@ impl Thread {
                 cgroup,
                 #[cfg(feature = "tee")]
                 tee_session_ctx: Mutex::new(None),
+                ptrace: super::ptrace_state::PtraceState::new(),
             },
             flags,
         )

@@ -22,8 +22,9 @@ use linux_raw_sys::{
     general::{
         GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, LINUX_REBOOT_CMD_CAD_OFF,
         LINUX_REBOOT_CMD_CAD_ON, LINUX_REBOOT_CMD_HALT, LINUX_REBOOT_CMD_POWER_OFF,
-        LINUX_REBOOT_CMD_SW_SUSPEND, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
-        LINUX_REBOOT_MAGIC2A, LINUX_REBOOT_MAGIC2B, LINUX_REBOOT_MAGIC2C,
+        LINUX_REBOOT_CMD_RESTART, LINUX_REBOOT_CMD_RESTART2, LINUX_REBOOT_CMD_SW_SUSPEND,
+        LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_MAGIC2A, LINUX_REBOOT_MAGIC2B,
+        LINUX_REBOOT_MAGIC2C,
     },
     system::new_utsname,
 };
@@ -272,9 +273,10 @@ pub(crate) fn sys_sethostname(name: UserConstPtr<u8>, len: usize) -> KResult<isi
 /// system powered, `POWER_OFF` cuts power through the platform power-off
 /// agent, and `SW_SUSPEND` requests suspend-to-RAM through the platform
 /// sleep agent, failing with the platform's error where no agent exists.
-/// Other commands (`RESTART`, `RESTART2`, `KEXEC`) are rejected with
-/// `EINVAL`, since `reboot(2)` returns `EINVAL` — not `ENOSYS` — for an
-/// unsupported command.
+/// `RESTART`/`RESTART2` restart the system through the platform reset agent
+/// (Android init's `InitFatalReboot` path); `RESTART2`'s argument string is
+/// not yet forwarded to firmware. `KEXEC` is rejected with `EINVAL`, since
+/// `reboot(2)` returns `EINVAL` — not `ENOSYS` — for an unsupported command.
 pub(crate) fn sys_reboot(
     magic1: u32,
     magic2: u32,
@@ -284,15 +286,7 @@ pub(crate) fn sys_reboot(
     if !kprocess::current_cred().has_cap(kcred::CAP_SYS_BOOT) {
         return Err(KError::OperationNotPermitted);
     }
-    if magic1 != LINUX_REBOOT_MAGIC1
-        || !matches!(
-            magic2,
-            LINUX_REBOOT_MAGIC2
-                | LINUX_REBOOT_MAGIC2A
-                | LINUX_REBOOT_MAGIC2B
-                | LINUX_REBOOT_MAGIC2C
-        )
-    {
+    if !reboot_magic_valid(magic1, magic2) {
         return Err(KError::InvalidInput);
     }
 
@@ -323,8 +317,28 @@ pub(crate) fn sys_reboot(
             khal::power::suspend_to_ram()?;
             Ok(0)
         }
+        LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => {
+            // TODO: flush/sync filesystems before the terminal; the final
+            // orderly-shutdown supervisor owns that cleanup, and
+            // `khal::power::reset()` never returns. RESTART2's argument
+            // string is not yet forwarded to the platform reset agent.
+            warn!("reboot: restarting system (command {command:#x})");
+            khal::power::reset()
+        }
         _ => Err(KError::InvalidInput),
     }
+}
+
+/// Validates the `reboot(2)` magic pair before any terminal command runs.
+fn reboot_magic_valid(magic1: u32, magic2: u32) -> bool {
+    magic1 == LINUX_REBOOT_MAGIC1
+        && matches!(
+            magic2,
+            LINUX_REBOOT_MAGIC2
+                | LINUX_REBOOT_MAGIC2A
+                | LINUX_REBOOT_MAGIC2B
+                | LINUX_REBOOT_MAGIC2C
+        )
 }
 
 bitflags::bitflags! {
@@ -423,3 +437,4 @@ pub fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> KResult<isize> {
 }
 unittest::path_mod_test!(tests_sysinfo, "../ut-tests/sys/tests_sysinfo.rs");
 unittest::path_mod_test!(tests_syslog, "../ut-tests/sys/tests_syslog.rs");
+unittest::path_mod_test!(tests_reboot, "../ut-tests/sys/tests_reboot.rs");

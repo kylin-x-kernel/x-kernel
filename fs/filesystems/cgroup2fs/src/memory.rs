@@ -17,7 +17,7 @@ use alloc::{
 };
 
 use kcgroup::Cgroup;
-use kvfs::{CommandFile, SimpleFile, SimpleFileOperation, SimpleFs, VfsError, VfsResult};
+use kvfs::{CommandFile, SimpleFile, SimpleFileOperation, SimpleFs, VfsError, VfsInode, VfsResult};
 
 use crate::{command, control};
 
@@ -53,6 +53,28 @@ pub(crate) fn files(
         });
     }
     files
+}
+
+/// Custom memory-controller inodes (the per-memcg `memory.pressure` node).
+///
+/// Gated by the `psi` feature; without it the memory controller contributes no
+/// custom inodes and this returns an empty list.
+pub(crate) fn extra_files(
+    fs: Arc<SimpleFs>,
+    cgroup: Arc<Cgroup>,
+) -> Vec<(&'static str, Arc<VfsInode>)> {
+    #[cfg(feature = "psi")]
+    {
+        alloc::vec![(
+            "memory.pressure",
+            crate::pressure::PressureFile::new(fs, cgroup).inode(),
+        )]
+    }
+    #[cfg(not(feature = "psi"))]
+    {
+        let _ = (fs, cgroup);
+        Vec::new()
+    }
 }
 
 fn current_file(fs: Arc<SimpleFs>, cgroup: Arc<Cgroup>) -> Arc<SimpleFile> {
