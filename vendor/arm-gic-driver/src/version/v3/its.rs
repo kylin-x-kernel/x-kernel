@@ -343,10 +343,10 @@ impl Its {
         bytes: usize,
         entry_size: usize,
     ) -> u64 {
-        let pages = bytes.div_ceil(4096).clamp(1, 256);
+        let pages = bytes.div_ceil(64 * 1024).clamp(1, 256);
         (BASER::Valid::SET
             + BASER::Size.val((pages - 1) as u64)
-            + BASER::PageSize::Size4K
+            + BASER::PageSize::Size64K
             + BASER::PhysicalAddress.val(phys >> 12)
             + BASER::Shareability::InnerShareable
             + BASER::InnerCache::RaWaWb

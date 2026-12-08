@@ -1277,7 +1277,7 @@ GITS_TYPER = 0x1f0001efb1
 HCC is encoded as count-minus-one: HCC=0 plus a successful real
 `MAPC(icid=0)` proves one collection exists. This supersedes the earlier
 Linux-transcription reading of HCC as a plain count. QEMU therefore uses one
-collection; the collection table remains 4 KiB.
+collection; the collection table is 64 KiB aligned (KVM ITS compatibility).
 
 ### Table budgets
 
@@ -1287,8 +1287,8 @@ collection; the collection table remains 4 KiB.
 PROP = max(64 KiB, align_up(L, 64 B))
 PEND = C * max(64 KiB, align_up(ceil(L/8), 64 KiB))
 CMD  = 64 KiB
-DEV  = align_up(next_pow2(N_dev) * E_dev, 4 KiB)
-COLL = align_up((HCC + 1) * E_coll, 4 KiB)
+DEV  = align_up(next_pow2(N_dev) * E_dev, 64 KiB)
+COLL = align_up((HCC + 1) * E_coll, 64 KiB)
 ITT  = N_dev * align_up(max(2, next_pow2(N_vec)) * E_itt, 256 B)
 ```
 
@@ -1300,17 +1300,20 @@ ITT  = N_dev * align_up(max(2, next_pow2(N_vec)) * E_itt, 256 B)
 | PROP | 64 KiB | 64 KiB |
 | PEND | 256 KiB | 512 KiB |
 | CMD | 64 KiB | 64 KiB |
-| DEV / COLL | 4 / 4 KiB | 4 / 4 KiB |
+| DEV / COLL | 64 / 64 KiB | 64 / 64 KiB |
 | ITT | 64 KiB | 16 KiB |
-| Total | **456 KiB** | **664 KiB** |
+| Total | **576 KiB** | **784 KiB** |
 
-BASER readback compares only the programmed physical-address field. GICR
-PENDBASER bit 62 (`PTZ`) and implementation-defined cache bits are status or
-readback fields, not values software writes; a full-register equality would
-reject valid hardware.
+BASER readback verifies Valid, Type, physical address, PageSize and Size.
+Shareability/cache fields may be sanitized and are not compared. KVM forces
+PageSize=64K and reinterprets Size in 64 KiB units, so accepting a 4 KiB
+encoding made ITS save/restore scan outside our allocation. GICR PENDBASER bit
+62 (`PTZ`) and implementation-defined cache bits are status or readback fields,
+not values software writes; a full-register equality would reject valid
+hardware.
 
 RK3588 has no board evidence in B2c; its inputs are the platform budget, not a
-probe result. The QEMU runtime log reports `total=466944` bytes (456 KiB).
+probe result. The QEMU runtime log reports `total=589824` bytes (576 KiB).
 
 ### Command queue and timeout contract
 

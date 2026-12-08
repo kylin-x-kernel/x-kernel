@@ -19,6 +19,15 @@ export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 mkdir -p "$HOME" "$FIXTURE_ROOT/hooks"
 ln -s "$HOOK" "$FIXTURE_ROOT/hooks/commit-msg"
 
+# Reword must actually change the message. `GIT_EDITOR=true` leaves an
+# empty-tree reword identical to the original commit, which modern Git
+# refuses as an empty amend before commit-msg can add the Intent trailer.
+cat > "$FIXTURE_ROOT/reword-editor" <<'EDITOR'
+#!/bin/sh
+printf '\nreword marker\n' >> "$1"
+EDITOR
+chmod +x "$FIXTURE_ROOT/reword-editor"
+
 KIT=kit-7K2M9Q4X1Z
 OTHER=kit-ABCDEFGH12
 REPO="$FIXTURE_ROOT/repo"
@@ -146,9 +155,12 @@ expect_intents broken_config_warns_and_passes ''
 # A reword during a rebase runs on a detached HEAD; the kit still comes
 # from the branch being rebased.
 git checkout -q -b reworded main
-git commit -q --allow-empty -m 'feat: before the kit' --no-verify
+printf 'reword payload\n' > reworded.txt
+git add reworded.txt
+git commit -q -m 'feat: before the kit' --no-verify
 git config branch.reworded.xreviewKit "$KIT"
-GIT_SEQUENCE_EDITOR="sed -i.bak -e 's/^pick/reword/'" GIT_EDITOR=true \
+GIT_SEQUENCE_EDITOR="sed -i.bak -e 's/^pick/reword/'" \
+    GIT_EDITOR="$FIXTURE_ROOT/reword-editor" \
     git rebase -q -i --keep-empty HEAD~1 > "$FIXTURE_ROOT/output" 2>&1 \
     || fail 'rebase_reword_uses_branch_kit failed to rebase'
 expect_intents rebase_reword_uses_branch_kit "$KIT"

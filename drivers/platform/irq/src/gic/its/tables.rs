@@ -19,8 +19,12 @@ use super::super::lpi::{self, LpiTableError};
 /// 12; the byte-address ceiling is therefore 2^48 for this driver.
 const BASER_PHYS_LIMIT: u64 = 1 << 48;
 const BASER_ADDR_MASK: u64 = ((1u64 << 36) - 1) << 12;
+const BASER_VALID: u64 = 1 << 63;
+const BASER_SIZE_MASK: u64 = 0xff;
+const BASER_PAGE_SIZE_MASK: u64 = 0b11 << 8;
+const BASER_TYPE_MASK: u64 = 0b111 << 56;
 const COMMAND_ALIGN: usize = 64 * 1024;
-const TABLE_ALIGN: usize = 4 * 1024;
+const TABLE_ALIGN: usize = 64 * 1024;
 const ITT_ALIGN: usize = 256;
 const PROPERTY_ALIGN: usize = 64 * 1024;
 const PENDING_ALIGN: usize = 64 * 1024;
@@ -461,9 +465,13 @@ fn program_baser(
 ) -> Result<(), TableError> {
     regs.write_baser(index, value);
     let actual = regs.read_baser(index);
-    // Shareability, cacheability and page-size attributes are not guaranteed
-    // to stick. Verify the table address, which is the safety-critical part.
-    if actual & BASER_ADDR_MASK != value & BASER_ADDR_MASK {
+    // Shareability/cache attributes may be sanitized. Address, page size,
+    // page count, type and Valid must match: KVM reinterprets Size in 64 KiB
+    // units after forcing PageSize=64K, so accepting a 4 KiB encoding would
+    // make its save/restore scan run past the allocation.
+    let check =
+        BASER_ADDR_MASK | BASER_VALID | BASER_SIZE_MASK | BASER_PAGE_SIZE_MASK | BASER_TYPE_MASK;
+    if actual & check != value & check {
         return Err(TableError::BaserReadback {
             table,
             expected: value,

@@ -11,11 +11,11 @@ use super::tables::{ItsTableSizing, ItsTables, TableError, TableRegisters, valid
 fn qemu_and_rk_tables_match_the_reviewed_budget() {
     assert_eq!(
         ItsTableSizing::qemu().bytes(),
-        (65_536, 65_536, 262_144, 4_096, 4_096, 65_536, 456 * 1024)
+        (65_536, 65_536, 262_144, 65_536, 65_536, 65_536, 576 * 1024)
     );
     assert_eq!(
         ItsTableSizing::rk3588().bytes(),
-        (65_536, 65_536, 524_288, 4_096, 4_096, 16_384, 664 * 1024)
+        (65_536, 65_536, 524_288, 65_536, 65_536, 16_384, 784 * 1024)
     );
 }
 
@@ -87,11 +87,26 @@ fn its_table_program_verifies_both_basers_and_rejects_readback_mismatch() {
     tables.program_its(&mut fake).unwrap();
     assert_ne!(fake.values[0], 0);
     assert_ne!(fake.values[1], 0);
+    assert_eq!((fake.values[0] >> 8) & 0x3, 2, "DEV BASER PageSize=64K");
+    assert_eq!((fake.values[1] >> 8) & 0x3, 2, "COLL BASER PageSize=64K");
 
     // InnerCache is implementation-defined; the address-only comparison must
     // tolerate it. A full-register equality would fail here.
     fake.flip = Some((0, 1 << 59));
     assert_eq!(tables.program_its(&mut fake), Ok(()));
+
+    // KVM forces PageSize=64K; a readback that changed the encoded page size
+    // must not be accepted.
+    fake.flip = Some((0, 1 << 8));
+    let expected = fake.values[0];
+    assert_eq!(
+        tables.program_its(&mut fake),
+        Err(TableError::BaserReadback {
+            table: "device",
+            expected,
+            actual: expected ^ (1 << 8),
+        })
+    );
 
     // The physical address is safety-critical and remains a hard failure.
     fake.flip = Some((0, 1 << 12));
