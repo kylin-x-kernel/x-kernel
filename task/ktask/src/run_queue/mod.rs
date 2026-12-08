@@ -271,10 +271,15 @@ pub(crate) struct WakeRunQueueRef<G: BaseGuard> {
 impl<G: BaseGuard> WakeRunQueueRef<G> {
     /// Unblocks `task` on the selected queue with the placement's sync hint.
     #[inline]
-    pub(crate) fn unblock_task(self, task: KtaskRef, resched: bool) {
-        let state = task.state();
+    pub(crate) fn unblock_task(mut self, task: KtaskRef, resched: bool) {
+        // Sample the state under the target run queue lock: `blocked_resched`
+        // publishes `Blocked` under that same lock, so this sample cannot
+        // observe a state from before the publication. Sampling without the
+        // lock can drop a wake whose parker has already consumed its latch.
+        let state = self.rq.sample_state_locked(&task);
         if state.is_blocked() && state != TaskState::Frozen {
-            self.unblock_task_in_state(task, state, resched);
+            self.rq
+                .unblock_task(task, state, resched, self.is_wake_sync);
         }
     }
 

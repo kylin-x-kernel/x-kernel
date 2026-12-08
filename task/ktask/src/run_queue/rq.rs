@@ -134,6 +134,14 @@ impl<G: BaseGuard> Drop for CurrentRunQueueRef<'_, G> {
 
 /// Management operations for run queue, including adding tasks, unblocking tasks, etc.
 impl<G: BaseGuard> KRunQueueRef<'_, G> {
+    /// Samples `task`'s state while holding this run queue's scheduler lock.
+    ///
+    /// `RunQueue::blocked_resched` publishes `Blocked` under the same lock, so a
+    /// wake decision made from this sample cannot miss a concurrent block.
+    pub(super) fn sample_state_locked(&self, task: &KtaskRef) -> TaskState {
+        self.inner.with_sched(|_| task.state())
+    }
+
     /// Adds a task to the scheduler.
     ///
     /// This function is used to add a new task to the scheduler.
@@ -554,7 +562,12 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         // publication self-unblocks instead of being lost.
         debug_assert!(state.is_blocked());
         curr.uninterruptible_load.enter(state, curr.is_idle_wait());
-        curr.set_state(state);
+        // Publish `Blocked` under the run queue lock. A waker inspects the state
+        // under this same lock before it enqueues, so publishing outside it
+        // lets the waker sample a state from before the publication and drop
+        // the wake: the task then sleeps forever with its wake latch set and
+        // nothing spins with IRQs disabled, so no lockup watchdog fires.
+        self.inner.with_sched(|_| curr.set_state(state));
         // Pending-signal inspection serializes with the signal-state writer,
         // which releases that lock before signal_task(). Once sleep is visible,
         // either that wake succeeds or this recheck supplies the wake. The

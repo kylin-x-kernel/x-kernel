@@ -603,6 +603,12 @@ run queue lock  ->  bandwidth registry (TRACKED, MEMBERS)  ->  task state atomic
   while it waits for a run queue is not.
 - **The rollover path allocates only when a window actually closes**, so the
   common accounting path stays allocation-free.
+- **`Blocked` publication shares the run queue lock with the wake decision.**
+  `CurrentRunQueueRef::blocked_resched` stores `TaskState::Blocked` inside the
+  run queue lock, and `WakeRunQueueRef::unblock_task` samples the state inside
+  that same lock before enqueueing. Publishing outside the lock lets a waker
+  sample a state from before the publication and drop the wake: the waiter sleeps
+  with its latch set and nothing spins, so no lockup watchdog fires.
 - **Wake latches are never locks.** `park::ParkLatch` is a lock-free
   `AtomicBool` (`record` / `take`). A parker consumes it before publishing
   `Blocked`, publishes the state, then consumes it once more: a waker that
