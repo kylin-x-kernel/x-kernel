@@ -4,12 +4,21 @@
 
 //! Unified device discovery manager.
 
+use alloc::collections::{BTreeMap, BTreeSet};
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use driver_base::DriverResult;
+use kdevice::{DeviceId, DeviceLocation};
 use ksync::Mutex;
 use lazyinit::LazyInit;
+use smallvec::SmallVec;
 
 use crate::{
-    bus::manager::{BusManager, default_bus_manager},
+    bus::{
+        backend::SlotOutcome,
+        manager::{BusManager, default_bus_manager},
+        slot_evidence::{LedgerKey, MissingLedger, PciSlot, RoundInput, ledger_update},
+    },
     driver_registry,
     enumeration::EnumerationContext,
 };
@@ -20,6 +29,14 @@ static DEVICE_MANAGER: LazyInit<DeviceManager> = LazyInit::new();
 pub struct DeviceManager {
     bus_mgr: Mutex<BusManager>,
     driver_registrar: driver_registry::DriverRegistrar,
+    /// Disappearance ledger state (M4-R4). Updated once per rescan round;
+    /// never read by anything that executes — the verdicts are observable
+    /// only until the teardown executor slice lands.
+    slot_ledger: Mutex<MissingLedger>,
+    /// Until the first rescan round completes, the ledger builds books but
+    /// never dismantles on first sight (the registry may simply not be
+    /// populated yet).
+    first_slot_pass: AtomicBool,
 }
 
 impl DeviceManager {
@@ -28,6 +45,8 @@ impl DeviceManager {
         let mut manager = Self {
             bus_mgr: Mutex::new(default_bus_manager()),
             driver_registrar: driver_registry::DriverRegistrar::new(),
+            slot_ledger: Mutex::new(MissingLedger::new()),
+            first_slot_pass: AtomicBool::new(true),
         };
         manager.register_default_drivers();
         manager
@@ -54,6 +73,7 @@ impl DeviceManager {
             bus_mgr.early_init_all();
             bus_mgr.enumerate_all(&mut context);
         }
+        self.run_slot_ledger_round(&context);
 
         let activated_from_desc = context.probe_pending();
 
@@ -90,6 +110,7 @@ impl DeviceManager {
             let mut bus_mgr = self.bus_mgr.lock();
             bus_mgr.rescan_all(&mut context);
         }
+        self.run_slot_ledger_round(&context);
         let activated_from_desc = context.probe_pending();
         let activated = active_device_count().saturating_sub(active_before);
         log::info!(
@@ -99,6 +120,92 @@ impl DeviceManager {
             context.unclaimed_count()
         );
         context
+    }
+
+    /// Run one disappearance-ledger round against the slot reports this
+    /// enumeration recorded.
+    ///
+    /// The round input is assembled OUTSIDE the bus lock (registry snapshot
+    /// plus the context's own report set); the ledger lock only guards the
+    /// pure update. Verdicts are logged and dropped — the teardown executor
+    /// slice (M4-R4 s3) is their first consumer, so until then a round
+    /// changes books, never devices.
+    fn run_slot_ledger_round(&self, context: &EnumerationContext) {
+        let mut reports: BTreeMap<LedgerKey, SlotOutcome> = BTreeMap::new();
+        for (key, outcome) in context.slots() {
+            // The channel is first-wins by contract; the map cannot
+            // reintroduce a later report.
+            reports.entry(*key).or_insert(*outcome);
+        }
+        let invalid: BTreeSet<LedgerKey> = context.transient_slots().iter().copied().collect();
+        // Book snapshot: every PCI-form descriptor, duplicates included.
+        let mut on_book: BTreeMap<LedgerKey, SmallVec<[DeviceId; 2]>> = BTreeMap::new();
+        let mut parent_of: BTreeMap<DeviceId, DeviceId> = BTreeMap::new();
+        for desc in kdevice::device_descs_snapshot() {
+            let DeviceLocation::Pci {
+                segment,
+                bus,
+                device,
+                function,
+            } = desc.location()
+            else {
+                continue;
+            };
+            let key = (
+                desc.bus_id(),
+                PciSlot {
+                    segment,
+                    bus,
+                    device,
+                    function,
+                },
+            );
+            on_book.entry(key).or_default().push(desc.device_id());
+            if let Some(parent) = desc.parent() {
+                parent_of.insert(desc.device_id(), parent);
+            }
+        }
+        let first_pass = self.first_slot_pass.swap(false, Ordering::AcqRel);
+        let input = RoundInput {
+            reports: &reports,
+            invalid: &invalid,
+            on_book: &on_book,
+            parent_of: &parent_of,
+            first_pass,
+        };
+        let verdict = {
+            let mut ledger = self.slot_ledger.lock();
+            let (verdict, next) = ledger_update(&ledger, &input);
+            *ledger = next;
+            verdict
+        };
+        // Verdict-only observability: name every decision the ledger made,
+        // in full, so the first real hardware signal is a boot log nobody
+        // has to guess at.
+        for order in &verdict.teardown {
+            log::warn!(
+                "slot ledger: teardown bus {} slot {}:{:02x}:{:02x}.{:x} channel {:?} devices {:?}",
+                order.key.0.raw(),
+                order.key.1.segment,
+                order.key.1.bus,
+                order.key.1.device,
+                order.key.1.function,
+                order.channel,
+                order.devices.as_slice()
+            );
+        }
+        for order in &verdict.reclaim {
+            log::warn!(
+                "slot ledger: reclaim bus {} slot {}:{:02x}:{:02x}.{:x} keep {:?} victims {:?}",
+                order.key.0.raw(),
+                order.key.1.segment,
+                order.key.1.bus,
+                order.key.1.device,
+                order.key.1.function,
+                order.keep,
+                order.victims.as_slice()
+            );
+        }
     }
 
     /// Quiesce every bus backend so they stop emitting new events.

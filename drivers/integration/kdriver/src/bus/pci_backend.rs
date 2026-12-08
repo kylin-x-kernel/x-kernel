@@ -13,7 +13,11 @@
 //! for the ECAM region and `configure_pci_device_if_needed` is a no-op when
 //! BARs are already assigned.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec::Vec,
+};
 
 use driver_base::DriverResult;
 #[cfg(not(target_arch = "x86_64"))]
@@ -24,14 +28,66 @@ use kdevice::{
     NeverMatcher, PciIdentity, PlatformIdentity, ResourceDesc, ResourceSet,
 };
 use lazyinit::LazyInit;
-use pci::{Cam, HeaderType, PciBus, PciConfigSource};
+use pci::{Cam, HeaderType, PciBus, PciConfigAccess, PciConfigSource};
 use smallvec::SmallVec;
 
-use super::{backend::BusBackend, pci_support::configure_pci_device_if_needed};
+use super::{
+    backend::{BusBackend, SlotIdentity, SlotOutcome},
+    pci_support::configure_pci_device_if_needed,
+    slot_evidence::PciSlot,
+};
 use crate::{
     driver_registry::virtio_ids::{VIRTIO_PCI_VENDOR_ID, pci_device_id_to_virtio_type},
     enumeration::EnumerationContext,
 };
+
+/// A config dword where every bit reads one: the shape of "nothing
+/// answered" on an ECAM/CAM reachable bus.
+const ALL_ONES: u32 = 0xFFFF_FFFF;
+
+/// Classify one slot by its raw double-dword config read and vote it into
+/// the round's report set.
+///
+/// The classification is deliberately dumb — facts, not conclusions. Both
+/// dwords all-ones is the endpoint-silence signal (`Unresponsive`); one
+/// dword all-ones and one not is a read window that proves neither
+/// presence nor absence (a device mid-reset reads exactly that), so the
+/// slot is marked transient and casts no vote; real values in both are
+/// presence, with the raw pair as the identity the ledger remembers
+/// against a card swap.
+fn report_slot(
+    context: &mut EnumerationContext,
+    bus_id: BusId,
+    bdf: pci::DeviceFunction,
+    config: &PciConfigAccess,
+) {
+    let vendor_device = config.read_word(bdf, 0x0);
+    let class_header = config.read_word(bdf, 0x8);
+    // Single-segment reality: the backend owns one host bridge and every
+    // descriptor it books uses segment 0 (see the registration sites).
+    let key = (
+        bus_id,
+        PciSlot {
+            segment: 0,
+            bus: bdf.bus,
+            device: bdf.device,
+            function: bdf.function,
+        },
+    );
+    match (vendor_device == ALL_ONES, class_header == ALL_ONES) {
+        (true, true) => context.record_slot(key, SlotOutcome::Unresponsive),
+        (false, false) => context.record_slot(
+            key,
+            SlotOutcome::Present {
+                identity: SlotIdentity {
+                    vendor_device,
+                    class_header,
+                },
+            },
+        ),
+        _ => context.record_transient(key),
+    }
+}
 
 /// Synthetic driver representing a PCI host bridge instance.
 ///
@@ -403,6 +459,65 @@ impl BusBackend for PciBackend {
                         err
                     );
                 }
+            }
+        }
+
+        // Slot evidence pass (M4-R4 s2). It runs AFTER the bridge pass
+        // because a report must carry the same (BusId, slot) key that
+        // endpoint registration will use: endpoints behind a PCI-to-PCI
+        // bridge are booked on that bridge's child bus instance, and a
+        // root-keyed report for their slot could never meet its book —
+        // the ledger would escalate a live device on silence alone.
+        //
+        // The enumeration iterator skips functions whose first dword reads
+        // all-ones, so a removed endpoint produces no entry in `endpoints`
+        // — the vote comes from a direct double-dword read instead. Every
+        // slot that answered votes `Present` with its raw identity; every
+        // slot this backend books that did not answer gets one direct
+        // re-read to tell the silent shapes apart: consistent all-ones is
+        // `Unresponsive` (the ledger's weak evidence), a half all-ones
+        // window is a transient read (neither yes nor no), and a device
+        // that still reads real values was merely skipped by the iterator
+        // and votes `Present` after all.
+        {
+            let owner_bus = |bus_nr: u8| bus_id_map.get(&bus_nr).copied().unwrap_or(bus_id);
+            let mut voted: BTreeSet<(u8, u8, u8)> = BTreeSet::new();
+            let (_, config) = bus.parts_mut();
+            for (bdf, _) in &endpoints {
+                let addr = (bdf.bus, bdf.device, bdf.function);
+                if voted.insert(addr) {
+                    report_slot(context, owner_bus(bdf.bus), *bdf, config);
+                }
+            }
+            for bridge in &bridges {
+                let addr = (bridge.bdf.bus, bridge.bdf.device, bridge.bdf.function);
+                if voted.insert(addr) {
+                    report_slot(context, owner_bus(bridge.bdf.bus), bridge.bdf, config);
+                }
+            }
+            for desc in kdevice::device_descs_snapshot() {
+                let DeviceLocation::Pci {
+                    bus,
+                    device,
+                    function,
+                    ..
+                } = desc.location()
+                else {
+                    continue;
+                };
+                // A descriptor whose bus id disagrees with this backend's
+                // bus map belongs to another host (or was registered on a
+                // child bus this pass does not own); its evidence is that
+                // owner's job, so it stays out of `voted` and out of here.
+                if desc.bus_id() != owner_bus(bus) || voted.contains(&(bus, device, function)) {
+                    continue;
+                }
+                let bdf = pci::DeviceFunction {
+                    bus,
+                    device,
+                    function,
+                };
+                report_slot(context, desc.bus_id(), bdf, config);
             }
         }
 

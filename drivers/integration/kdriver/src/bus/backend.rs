@@ -13,6 +13,56 @@ use kdevice::{BusId, BusTypeId};
 
 use crate::enumeration::EnumerationContext;
 
+/// Raw identity a PCI endpoint reports through its configuration header:
+/// the dword at 0x0 (vendor/device) and the dword at 0x8 (class/header).
+///
+/// This is the *identity* of whatever currently answers at a slot, distinct
+/// from the slot's address ([`crate::bus::slot_evidence::PciSlot`]): a card
+/// swap keeps the address and changes the identity.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct SlotIdentity {
+    /// Raw config dword at offset 0x0.
+    pub(crate) vendor_device: u32,
+    /// Raw config dword at offset 0x8.
+    pub(crate) class_header: u32,
+}
+
+/// One round's observation of one slot, produced by a bus backend during
+/// (re)enumeration. Carries facts, not policies: what the slot said, never
+/// what should be done about it.
+///
+/// "No report" is deliberately not a variant — absence from the report set
+/// is judged by the ledger, so a backend that read nothing cannot
+/// accidentally vote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SlotOutcome {
+    /// Header reads are valid and a device answers; `identity` is the raw
+    /// double-dword read this round.
+    Present {
+        /// Identity read from the config header this round.
+        identity: SlotIdentity,
+    },
+    /// Both config dwords (0x0 and 0x8) agree on all-ones: the slot is
+    /// reachable but the endpoint stopped answering — a removal is the
+    /// leading explanation, yet a device held in reset reads the same.
+    Unresponsive,
+    /// Authoritative negative: the slot was reachable, the read was valid,
+    /// and trusted information says nothing is inserted. A backend emits
+    /// this only with a real source (native hotplug or hypervisor event);
+    /// a PCI config read alone never yields `Absent`.
+    #[cfg_attr(
+        not(unittest),
+        expect(
+            dead_code,
+            reason = "CG-024-lint-exceptions: dead_code: no in-tree event source produces \
+                      authoritative negatives yet (native hotplug / hypervisor); the ledger \
+                      already consumes the variant (slot_evidence::on_absent), only a constructor \
+                      is pending"
+        )
+    )]
+    Absent,
+}
+
 /// A bus backend that can enumerate devices.
 ///
 /// Implementations call into the shared device core through [`EnumerationContext`]

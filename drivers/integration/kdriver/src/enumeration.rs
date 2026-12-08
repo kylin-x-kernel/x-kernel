@@ -13,6 +13,8 @@ use alloc::vec::Vec;
 use driver_base::DriverResult;
 use kdevice::{DeviceDesc, DeviceDescId, DeviceDescSpec, ProbeOutcome};
 
+use crate::bus::{backend::SlotOutcome, slot_evidence::LedgerKey};
+
 /// Context used while bus backends enumerate device descriptors.
 ///
 /// The backend-facing API records descriptors only. Probing remains a separate
@@ -22,6 +24,49 @@ pub struct EnumerationContext {
     pending: Vec<DeviceDesc>,
     unclaimed: Vec<DeviceDesc>,
     registered_count: usize,
+    // Observation-only channels: the rescan reporting path records slot
+    // views here; no consumer reads them until the teardown executor lands.
+    slots: Vec<(LedgerKey, SlotOutcome)>,
+    transient_slots: Vec<LedgerKey>,
+}
+
+/// Slot observation channels on the enumeration context.
+///
+/// First report per slot wins, and the rule must stay one-directional:
+/// a later partial or degraded reading may not overwrite an earlier
+/// definite one (a `Present` followed by `Unresponsive` is scan degradation
+/// noise; an `Unresponsive` followed by `Present` would double-vote).
+/// First-seen-is-final keeps the round's judgement monotone.
+///
+/// Transient markers are the non-outcome channel: a slot whose read failed
+/// in a way that proves neither presence nor absence is recorded there,
+/// never as a `SlotOutcome` — absence of a vote is decided by the ledger
+/// against the books, not by a backend guessing.
+impl EnumerationContext {
+    /// Record one slot observation for this round.
+    pub(crate) fn record_slot(&mut self, key: LedgerKey, outcome: SlotOutcome) {
+        if self.slots.iter().any(|(seen, _)| *seen == key) {
+            return;
+        }
+        self.slots.push((key, outcome));
+    }
+
+    /// Record a slot whose read this round was a transient failure.
+    pub(crate) fn record_transient(&mut self, key: LedgerKey) {
+        if !self.transient_slots.contains(&key) {
+            self.transient_slots.push(key);
+        }
+    }
+
+    /// This round's slot reports, in recording order.
+    pub(crate) fn slots(&self) -> &[(LedgerKey, SlotOutcome)] {
+        &self.slots
+    }
+
+    /// Slots marked transient this round.
+    pub(crate) fn transient_slots(&self) -> &[LedgerKey] {
+        &self.transient_slots
+    }
 }
 
 impl EnumerationContext {
@@ -31,6 +76,8 @@ impl EnumerationContext {
             pending: Vec::new(),
             unclaimed: Vec::new(),
             registered_count: 0,
+            slots: Vec::new(),
+            transient_slots: Vec::new(),
         }
     }
 

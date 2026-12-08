@@ -28,6 +28,7 @@ pub(crate) mod manager;
 pub(crate) mod pci_backend;
 pub(crate) mod pci_support;
 pub(crate) mod platform_backend;
+pub(crate) mod slot_evidence;
 
 /// Returns the firmware host bridge with the architecture's legacy INTx
 /// decoder installed.
