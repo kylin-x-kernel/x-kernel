@@ -156,6 +156,10 @@ checked through the configured kernel's `make clippy` during this migration.
 | [CG-049-no-std-box-in-kernel-tests](CG-049-no-std-box-in-kernel-tests.md) | MUST | dylint | `std_box_in_kernel_tests` |
 | [CG-050-scheduler-lock-order](CG-050-scheduler-lock-order.md) | MUST | ai | — |
 | [CG-051-unit-test-context-placement](CG-051-unit-test-context-placement.md) | SHOULD | ai | — |
+| [CG-052-unit-test-effective-assertion](CG-052-unit-test-effective-assertion.md) | MUST | ai | — |
+| [CG-053-kernel-test-isolation](CG-053-kernel-test-isolation.md) | MUST | ai | — |
+| [CG-054-unit-test-determinism](CG-054-unit-test-determinism.md) | MUST | ai | — |
+| [CG-055-cross-harness-test-dedup](CG-055-cross-harness-test-dedup.md) | MUST | ai | — |
 
 ### Candidates not yet ruled
 
