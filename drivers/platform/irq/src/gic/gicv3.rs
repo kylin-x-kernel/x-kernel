@@ -437,13 +437,12 @@ fn ack_irq() -> Option<(usize, usize, bool)> {
     }
     let irq = ack.to_u32() as usize;
 
-    // The architectural INTID range is 0..=1023 (SGI 0-15, PPI 16-31, SPI
-    // 32-1019, special 1020-1023); anything above that is not something the
-    // distributor can have handed us without an ITS, so either the CPU
-    // interface is misconfigured or the read itself is wrong. Dispatching such
-    // a value as a real line produces an interrupt nothing claims, which the
-    // line then asserts again immediately — a storm at the interrupt rate.
-    if irq > 1023 {
+    // The distributor range is 0..=1023 (SGI 0-15, PPI 16-31, SPI 32-1019,
+    // special 1020-1023). An ITS LPI is the one documented exception above
+    // that range; everything else is a CPU-interface inconsistency, and
+    // dispatching it as a real line would produce a storm at the interrupt
+    // rate.
+    if irq > 1023 && !super::its::is_lpi(irq) {
         report_out_of_range(irq);
         // Return the value the CPU interface gave us before dropping it:
         // leaving an ack active keeps the wrong source asserted, and the
@@ -459,7 +458,9 @@ fn ack_irq() -> Option<(usize, usize, bool)> {
     // skip it otherwise to keep the IRQ hot path free of system-register
     // traffic.
     #[cfg(feature = "nmi-pseudo")]
-    let is_nmi = {
+    let is_nmi = if super::its::is_lpi(irq) {
+        false
+    } else {
         let rpr: u64;
         // SAFETY: reading ICC_RPR_EL1, a read-only system register.
         unsafe { core::arch::asm!("mrs {}, ICC_RPR_EL1", out(reg) rpr, options(nomem, nostack)) };
@@ -519,7 +520,7 @@ pub(super) unsafe fn dispatch_irq_from_irqson() -> Option<kirq::Virq> {
         // SAFETY: ack_irq classified this unique claim as NMI. The caller
         // retains CPU/ordinary IRQ exclusion through its completion here.
         let pending = unsafe {
-            kirq::PendingIrq::new(kirq::IrqRef::Domain(super::gic_domain(), irq), cookie)
+            kirq::PendingIrq::new(kirq::IrqRef::Domain(super::claim_domain(irq), irq), cookie)
         };
         kirq::generic_handle_nmi(pending);
     }
@@ -535,7 +536,7 @@ pub(super) unsafe fn dispatch_irq_from_irqson() -> Option<kirq::Virq> {
         // SAFETY: this is the unique normal claim; opening NMI nesting did
         // not admit ordinary IRQs or migration or leave hardirq context.
         let pending = unsafe {
-            kirq::PendingIrq::new(kirq::IrqRef::Domain(super::gic_domain(), irq), cookie)
+            kirq::PendingIrq::new(kirq::IrqRef::Domain(super::claim_domain(irq), irq), cookie)
         };
         kirq::generic_handle_irq(pending)
     }
@@ -650,6 +651,13 @@ fn read_nmi_iar() -> u32 {
 }
 
 pub(super) fn complete_irq(completion_cookie: usize) {
+    // Linux gic_eoimode1_eoi_irq deliberately returns for hwirq >= 8192:
+    // the LPI priority drop already happened at ack, and an LPI is not
+    // deactivated through ICC_DIR_EL1. Writing DIR here would target a
+    // non-existent active SPI and can disturb the GIC state machine.
+    if super::its::is_lpi(completion_cookie) {
+        return;
+    }
     // SAFETY: completion_cookie is the INTID returned by ack1() in
     // dispatch_irq on the same CPU; it is always a valid GICv3
     // interrupt identifier (special values already filtered out).

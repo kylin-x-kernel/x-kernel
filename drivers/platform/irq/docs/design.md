@@ -1186,6 +1186,145 @@ instead of being treated as a GIC SPI. The GIC root still owns `0..1020`; the
 ITS child owns `8192..lpi_end`; there is no global `hwirq < 1020` check for
 child domains.
 
+### B2d LPI EOI and deactivation contract
+
+B2d keeps the B2c early priority-drop timing and adds the LPI-specific
+completion branch. The path is:
+
+1. Device writes `GITS_TRANSLATER`; the ITS translates the event to an LPI
+   and sets the GICR pending state (ARM `GICR_PENDBASER`, p5539).
+2. `ICC_IAR1_EL1` returns the LPI (`>= 8192`). `ack_irq` writes
+   `ICC_EOIR1_EL1` immediately, as it already does for every claim. With
+   `ICC_CTLR_EL1.EOImode == 1`, this is priority drop only; it is not the
+   `ICC_DIR_EL1` deactivate operation
+   ([ARM IHI 0069](https://developer.arm.com/documentation/ihi0069/latest/),
+   `ICC_CTLR_EL1.EOImode`, `ICC_EOIR1_EL1`, `ICC_DIR_EL1`).
+3. `complete_irq` returns without writing `ICC_DIR_EL1` for `hwirq >= 8192`.
+   In EOImode 0, Linux `gic_eoi_irq` writes `ICC_EOIR1_EL1` and no separate
+   DIR (L672-L675); in the EOImode 1 path this kernel uses
+   (`set_eoi_mode(true)`), `gic_eoimode1_eoi_irq` returns for `hwirq >= 8192`
+   (L688-L695), whose LPI branch says "No need to deactivate an LPI". The
+   parent `its_irq_chip.irq_eoi` is `irq_chip_eoi_parent` at L2070-L2074, so
+   no LPI `DIR` is issued there either.
+4. The LPI deactivation obligation is therefore **not** an `ICC_DIR_EL1`
+   write in KIRQ. It is discharged by the GICR/LPI completion path: the
+   property/pending state and the same-eventid second delivery. The QEMU
+   acceptance test must inject the same eventid twice and require the second
+   handler entry to succeed; a register readback alone is not acceptance.
+
+Mask/unmask is separate from EOI: Linux `its_mask_irq`/`its_unmask_irq`
+(L1636-L1649) update the property byte through `lpi_write_config`
+(L1511-L1543) and enqueue `INV` via `lpi_update_config`/`its_send_inv`
+(L1589-L1600, L1298-L1305); `its_send_single_command` appends the `SYNC`
+(L1231-L1249). The property table is `LPI_PROP_ENABLED`/`LPI_PROP_GROUP1`
+(`arm-gic-v3.h` L260-L261). B2d submits the same `INV` + `SYNC` pair and
+waits on CREADR; DirectLPI (`GICR_INVLPIR`/`GICR_SYNCR`) remains out of scope.
+
+### B2d [2] devid/event ownership and teardown
+
+The allocator in `gic/its/device.rs` is the only producer of a hardware
+devid/eventid. Its contract is deliberately stricter than Linux's IDA:
+
+1. **Devid 0 is never allocated.** `DeviceAllocator::new` marks bit 0 used,
+   `alloc_devid` starts at 1 and asserts `devid != 0`; the unit test allocates
+   the full 1..255 space and proves the value is never returned. Linux sizes
+   the device namespace from `device_ids(its)` (L135) and uses
+   `its_alloc_device_table`/`its_create_device` (L3411-L3530); reserving 0 is
+   our stricter test-fixture boundary because QEMU's CPU `GITS_TRANSLATER`
+   requester ID is 0. It is not a general-purpose "start at zero" pattern.
+2. **Event claim/release is interlocked with the binding gate.** A device must
+   be `Bound`/`Active` before `alloc_event`; `release_event` refuses unless the
+   device is `Quiescing`. `release_devid` refuses while any event remains. The
+   flow gate still requires the persistent LPI binding, so event release cannot
+   open a mapping without a chip. Linux allocates the LPI/event region at
+   `its_alloc_device_irq` (L3555-L3565) and discards the event in
+   `its_irq_domain_deactivate` (L3741-L3750).
+3. **Transitions recognize completion only.** `Reserved -> Bound` after
+   MAPD+SYNC, `Bound -> Active` after MAPTI+SYNC; timeout/stall/protocol
+   follows B2c's three latched states and never advances the state. Linux
+   `its_send_mapd` (L1308-L1315) and the MAPTI builder (L748-L760) are queue
+   commands; the wait is in `its_send_single_command` (L1231-L1249).
+4. **Teardown order is fixed:**
+   property mask + clean -> `INV` + `SYNC` -> `DISCARD` + `SYNC` ->
+   `MAPD(invalid)` + `SYNC` -> release event/devid. The final SYNC is the
+   ownership release boundary. Linux builds DISCARD in
+   `its_build_discard_cmd` (L783-L799), sends it via `its_send_discard`
+   (L1352-L1360), and frees the device only after `its_send_mapd(dev, 0)` +
+   `its_free_device` (L3645-L3652). The property/INV part is
+   `lpi_write_config`/`its_send_inv` (L1511-L1543, L1298-L1305).
+5. **QEMU uses a real allocated devid.** The test reserves a nonzero devid
+   through `DeviceAllocator`; `TEST_DEVID=0` is reserved only for the future
+   CPU `GITS_TRANSLATER` injection path, never for a normal device mapping.
+
+### B2d [3] MSI backend seam
+
+The ITS MSI message contains **no devid**: every device shares the
+`GITS_TRANSLATER` doorbell and the message payload is the eventid. The devid
+appears only in `MAPD`/`MAPTI`. Therefore `MsiBackendIf` on aarch64 allocates
+and releases event IDs and `compose_msi_message(hwirq, affinity)` composes
+`GITS_TRANSLATER + eventid` without a device parameter; the generic trait is
+not extended with a RID/devid key.
+
+`MsiBatch` is a KIRQ manager list of opaque `MsiAllocation` handles. Allocation
+is all-or-nothing: a failure frees every allocation already obtained in
+reverse order. Devid binding remains in the irq driver's ITS domain
+(`devid,eventid,icid`), never in KIRQ. `alloc_msix`'s architecture cfg now
+includes aarch64; the x86 transaction is unchanged.
+
+The adapter-facing binding is `its::bind(devid, eventid, icid)`: it reserves
+the msi-map-selected devid, completes MAPD before Bound, completes MAPTI before
+Active, enables the LPI property, sends `INV`+`SYNC`, and only then publishes
+the flow-visible binding. `its::teardown` runs the fixed mask/INV/DISCARD/MAPD
+chain. A second devid targeting the same event/LPI returns
+`ItsBindingError::EventConflict`; the test binds devid 1 then requires devid 2
+with the same event to fail. `its::map_msi` resolves consumer `msi-map` with
+`msi-map-mask` (16-bit default), validates the target against `msi-parent`, and
+carries the collection ID; RID formation and devid policy remain in the
+consumer/adapter, not ITS xlate.
+
+[4] adds the release contract: `free_msix` is split into `can_free_msix`
+(query) and `free_msi` (commit); `free_msix_batch` preflights every entry under
+one registry exclusion and, only if all pass, withdraws the whole batch in that
+same exclusion before any backend vector is released. A busy member therefore
+releases zero entries, as `batch_preflight_failure_releases_nothing` proves.
+The QEMU binding fixture explicitly emits MAPC for collection 0 and asserts a
+non-Stalled CREADR after MAPC, binding and teardown; each command's SYNC
+completion point is logged as `ITS: <step> SYNC complete creadr=...`.
+
+### B2d [5] LPI retrigger, MsiBatch, telemetry
+
+**Retrigger contract.** A second arrival of the same LPI event while the Line
+is running is not a software queue entry. Linux marks the ITS LPI with
+`irqd_set_resend_when_in_progress` (irq-gic-v3-its.c L3712); its
+`its_irq_retrigger` re-issues `GITS_CMD_INT` (function L1850, send at
+L1841-L1842). Our `LPI_CHIP` uses the same `FasteoiResend::HardwareOnly`
+shape as the SPI chip: `lpi_retrigger` resolves the persistent
+`(devid,event)` binding and submits `GITS_CMD_INT` + `SYNC`. It returns false
+if the binding or command submission is unavailable, which retains KIRQ's
+pending resend rather than fabricating an interrupt. The QEMU fixture sends
+the same event twice and requires handler count two; the second send may land
+inside the running window, exercising this path.
+
+**MsiBatch contract.** `alloc_msix_batch` is all-or-nothing: a partial
+allocation is freed in reverse before returning `None`. `free_msix_batch`
+calls `can_free_msix` for every member under one registry exclusion, then
+withdraws every member in that same exclusion before any backend vector is
+released. Any busy/unknown member returns false with zero descriptors removed;
+`batch_preflight_failure_releases_nothing` is the fixture. The x86 single
+`free_msix` transaction remains the reference implementation.
+
+**Telemetry format.** Each binding/teardown command sequence logs its SYNC
+completion as exactly:
+
+```text
+ITS: <step> SYNC complete creadr=<hex>
+```
+
+with steps `MAPD`, `MAPTI`, `INV`, `teardown`, `MAPD-invalid`; the QEMU test
+also asserts the raw CREADR is nonzero and bit 0 (`Stalled`) is clear after
+MAPC and after teardown. Telemetry is diagnostic only; CREADR is the
+completion authority.
+
 B2b deliberately does not choose a DISCARD/pending-table flow. The hardware has
 no per-line LPI mask register: masking an LPI needs the GICR LPI property table
 and `INVLPIR/INVALLR/SYNCR`, none of which this ticket builds. A no-op
@@ -1197,6 +1336,10 @@ closed flow:
 - no handler registration;
 - no property table, LPI bitmap, ITT or command queue;
 - no `MsiBackendIf` path.
+
+B2d supersedes the flow/property part of this B2b list: it adds the property
+table access, the LPI Fasteoi chip, and the ack/complete EOI branch; the
+devid/event allocator and `MsiBackendIf` remain [2]/[3].
 
 ### Devid state shell
 

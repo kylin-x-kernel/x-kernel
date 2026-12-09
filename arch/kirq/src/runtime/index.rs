@@ -12,7 +12,7 @@
 use alloc::sync::Arc;
 
 use kalloc_types::AllocFlags;
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use kxarray::{PendingRetirement, PreparedRemove};
 use kxarray::{PreparedInsert, XArray};
 
@@ -204,7 +204,7 @@ impl LineIndex {
     }
 
     /// Records a withdrawal only for an index that owns its population.
-    #[cfg(any(target_arch = "x86_64", unittest))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
     fn note_withdrawn(&mut self) {
         #[cfg(unittest)]
         if let Some(count) = self.private_count_mut() {
@@ -215,7 +215,7 @@ impl LineIndex {
     /// # Safety
     /// Preflight before registry exclusion; submit every returned record after
     /// releasing exclusion and restoring that same task context.
-    #[cfg(any(target_arch = "x86_64", unittest))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
     pub(super) unsafe fn withdraw(
         &mut self,
         key: usize,
@@ -272,7 +272,7 @@ impl PreparedPublication {
 
 unittest::path_mod_test!(tests_preparation, "../../ut-tests/index_preparation.rs");
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 /// Allocation-time resources for eventual MSI removal from both indexes.
 /// Stored with the Line so a valid release does not introduce a new OOM path.
 pub(super) struct PreparedWithdrawal {
@@ -280,7 +280,7 @@ pub(super) struct PreparedWithdrawal {
     pub(super) domain: PreparedRemove<Arc<IrqLine>>,
 }
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 impl PreparedWithdrawal {
     pub(super) fn new(hwirq: usize) -> Option<Self> {
         #[cfg(not(unittest))]
@@ -299,7 +299,7 @@ impl PreparedWithdrawal {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 /// Detached index owners awaiting RCU retirement outside registry exclusion.
 /// This is storage reclamation, not device shutdown or an action drain.
 pub(super) struct WithdrawnIndexes {
@@ -307,7 +307,7 @@ pub(super) struct WithdrawnIndexes {
     pub(super) domain: Option<PendingRetirement<Arc<IrqLine>>>,
 }
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 impl WithdrawnIndexes {
     pub(super) fn retire(self) {
         for pending in [self.domain, self.logical].into_iter().flatten() {

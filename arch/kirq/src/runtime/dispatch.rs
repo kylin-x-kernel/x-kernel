@@ -291,9 +291,19 @@ unsafe fn handle_fasteoi_irq(
             // Replay owns no hardware claim: preserve arrivals even after its
             // last device read, for service after the replay owner exits.
             entry.is_pending = true;
+        } else if entry.is_running {
+            if entry.desc.controller == crate::IrqController::Msi {
+                entry.is_pending = true;
+            }
         } else if !entry.is_running {
             entry.is_pending = true;
-            (chip.mask)(entry.desc);
+            // LPI pending is retained in the GICR pending table; clearing the
+            // property bit here would require an explicit unmask before the
+            // hardware could re-present the same event. Only mask while the
+            // line is not already running.
+            if entry.desc.controller != crate::IrqController::Msi {
+                (chip.mask)(entry.desc);
+            }
         }
         // Replay owns no hardware claim; release its admission without running
         // deferred hardware phases. A rejected real claim still performs EOI.

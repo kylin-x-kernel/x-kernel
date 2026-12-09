@@ -394,8 +394,25 @@ impl ItsTables {
         self.itt.phys_addr().as_usize()
     }
 
+    /// LPI property table physical base and retained byte length.
+    pub(super) fn property_window(&self) -> (usize, usize) {
+        (
+            self.property.phys_addr().as_usize(),
+            self.property.page_count() * PAGE_SIZE_4K,
+        )
+    }
+
+    /// Number of architectural LPIs represented by the property table.
+    pub(super) fn lpi_count(&self) -> usize {
+        self.sizing.lpi_count
+    }
+
+    /// Device/vector capacity used by the hardware-key allocators.
+    pub(super) fn key_capacity(&self) -> (usize, usize) {
+        (self.sizing.max_devices, self.sizing.max_vectors)
+    }
+
     /// ITT slot physical base for one devid.
-    #[cfg(unittest)]
     pub(super) fn itt_device_phys(&self, devid: usize) -> Option<usize> {
         if devid >= self.sizing.max_devices {
             return None;

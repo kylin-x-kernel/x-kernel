@@ -23,11 +23,11 @@ use kspin::{SpinNoIrq, static_lock};
 use super::{IrqLine, IrqStateDesc};
 #[cfg(unittest)]
 use crate::IrqFlags;
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use crate::backend::msi::MsiReservation;
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use crate::runtime::index::{PreparedWithdrawal, WithdrawnIndexes};
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use crate::runtime::retirement::{RetirementAdapter, notify_retirements};
 use crate::{
     Hwirq, IrqDesc, IrqDescError, IrqDomainId, IrqSpec, Virq,
@@ -588,10 +588,28 @@ impl IrqState {
     /// WARNING: revisit this invariant whenever the publish/free ordering changes,
     /// otherwise the guard can stop holding.
     ///
+    /// Query-side half of MSI release. It takes no ownership and makes no
+    /// state change; callers must still revalidate under registry exclusion.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(in crate::runtime) fn can_free_msi(&self, virq: Virq) -> bool {
+        let Some(line) = self.descs.get(&virq) else {
+            return false;
+        };
+        let entry = line.lock();
+        entry.is_msi()
+            && entry.is_unused()
+            && !entry.runtime.is_enabled
+            && entry.msi_withdrawal.is_some()
+            && entry
+                .msi_reservation
+                .as_ref()
+                .is_some_and(|reservation| reservation.hwirq() == entry.desc.hwirq)
+    }
+
     /// # Safety
     /// The caller successfully preflighted before registry exclusion and must
     /// retire the returned records after restoring context, before other callbacks.
-    #[cfg(any(target_arch = "x86_64", unittest))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
     pub(in crate::runtime) unsafe fn withdraw_msi(
         &mut self,
         virq: Virq,
@@ -717,7 +735,7 @@ pub(in crate::runtime) fn try_resolve_and_publish_locked(
     resolve_prepared_locked(state, spec, line, entry, &mut prepared)
 }
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 #[expect(
     clippy::expect_used,
     reason = "CG-021-no-panic-on-reachable-failure: a rejected private candidate retains its \
@@ -761,7 +779,7 @@ pub(crate) fn publish_msi_reservation(
     }
 }
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 pub(crate) fn free_msi_if_unused(
     virq: Virq,
     free_backend_vector_fn: impl FnOnce(MsiReservation),
@@ -819,3 +837,44 @@ unittest::path_mod_test!(
     tests_index_transactions,
     "../../../ut-tests/index_transactions.rs"
 );
+
+/// Query-side MSI release check without taking ownership.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn can_free_msi(virq: Virq) -> bool {
+    IRQ_STATE.lock().can_free_msi(virq)
+}
+
+/// Preflights every MSI in one registry exclusion, then withdraws all of them
+/// in the same exclusion. Backend release runs only after the single commit.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn free_msi_batch_if_unused(
+    virqs: &[Virq],
+    mut free_backend_vector_fn: impl FnMut(MsiReservation),
+) -> bool {
+    if virqs.is_empty() || krcu::preflight_callback_submission().is_err() {
+        return false;
+    }
+    let mut removed = alloc::vec::Vec::with_capacity(virqs.len());
+    {
+        let mut state = IRQ_STATE.lock();
+        for &virq in virqs {
+            if !state.can_free_msi(virq) {
+                return false;
+            }
+        }
+        for &virq in virqs {
+            // SAFETY: preflight and exclusion cover every withdrawal; each
+            // returned retirement is submitted after the lock is released.
+            let Some(entry) = (unsafe { state.withdraw_msi(virq) }) else {
+                return false;
+            };
+            removed.push(entry);
+        }
+    }
+    for (line, reservation, pending, retirements) in removed {
+        pending.retire();
+        free_backend_vector_fn(reservation);
+        notify_retirements(line.logical_irq().unwrap_or(0), retirements);
+    }
+    true
+}

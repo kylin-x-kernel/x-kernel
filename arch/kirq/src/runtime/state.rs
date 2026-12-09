@@ -20,7 +20,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 use intrusive_collections::{LinkedList, intrusive_adapter};
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use crate::backend::msi::MsiReservation;
 #[path = "state_local.rs"]
 mod local;
@@ -30,7 +30,7 @@ use kcpu_id_map::{KCpuMask, KCpuMaskExt, LogicalCpuId};
 use klazy::Once;
 use kspin::{SpinNoIrq, SpinNoIrqGuard};
 
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 use super::index::PreparedWithdrawal;
 use super::{
     action_set::{ActionSet, RetiredAction},
@@ -50,13 +50,15 @@ mod registry;
 pub use registry::DYNAMIC_VIRQ_BASE;
 #[cfg(unittest)]
 pub use registry::RcuIndexProbe;
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 pub(crate) use registry::free_msi_if_unused;
-#[cfg(any(target_arch = "x86_64", unittest))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
 pub(crate) use registry::publish_msi_reservation;
 pub(super) use registry::{
     IRQ_STATE, IrqState, resolve_prepared_locked, validate_resolution_domain,
 };
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) use registry::{can_free_msi, free_msi_batch_if_unused};
 
 #[cfg(unittest)]
 pub(crate) fn validate_resolution_domain_for_tests(
@@ -399,10 +401,10 @@ pub(super) struct IrqStateDesc {
     pub(super) test_affinity_chip: Option<&'static crate::IrqAffinityChip>,
     #[cfg(unittest)]
     pub(super) test_deferred_affinity: Option<&'static crate::IrqDeferredAffinityChip>,
-    #[cfg(any(target_arch = "x86_64", unittest))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
     msi_reservation: Option<MsiReservation>,
     // Allocation-time storage, consumed only after successful release validation.
-    #[cfg(any(target_arch = "x86_64", unittest))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
     msi_withdrawal: Option<PreparedWithdrawal>,
     runtime: IrqDescRuntimeState,
     is_managed: bool,
@@ -435,9 +437,9 @@ impl IrqStateDesc {
             test_affinity_chip: None,
             #[cfg(unittest)]
             test_deferred_affinity: None,
-            #[cfg(any(target_arch = "x86_64", unittest))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
             msi_reservation: None,
-            #[cfg(any(target_arch = "x86_64", unittest))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
             msi_withdrawal: None,
             runtime: IrqDescRuntimeState::new(desc),
             is_managed: false,
@@ -1040,7 +1042,7 @@ impl IrqStateDesc {
         }
     }
 
-    #[cfg(any(target_arch = "x86_64", unittest))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", unittest))]
     pub(super) fn take_retirements(&mut self) -> LinkedList<RetirementAdapter> {
         core::mem::replace(
             &mut self.retirement_slots,

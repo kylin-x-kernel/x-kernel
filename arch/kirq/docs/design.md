@@ -1688,6 +1688,37 @@ reservation for explicit rollback. The x86 allocator's release only clears its
 owned bitmap bit and destination; a future fallible backend needs a separate
 pre-withdrawal preparation protocol before integration.
 
+### MSI-X batch lifecycle and release
+
+The provider is `kirq::backend::msi`; the consumer is a device driver that owns
+an MSI-X block and connects each vector to a device queue or handler. The
+driver calls `alloc_msix_batch(count, affinity)` before programming the device
+table, uses `iter()`/`len()` to obtain the opaque `MsiAllocation` handles, and
+calls `free_msix_batch(batch)` after stopping device message production and
+removing every action. There is no per-queue return verb in the consumer shape:
+device teardown releases the whole batch.
+
+Batch allocation is all-or-nothing. A failed member releases the already
+obtained allocations in reverse order and returns `None`; the caller receives
+no partial batch. `MsiBatch` entries are opaque and retain their individual
+reservations.
+
+`free_msix_batch` collects the batch's Virqs and calls
+`runtime::state::free_msi_batch_if_unused` under one registry exclusion. That
+helper first calls `krcu::preflight_callback_submission()` and then
+`can_free_msi` for every member; only if all pass does it withdraw the whole
+batch in that same exclusion. Control returns to `backend::msi`, which releases
+the backend vectors outside the registry lock, in reverse allocation order.
+The context constraint is the same as single-IRQ `free_msix`: the caller must
+be in task context where RCU callback submission is valid. A failed preflight
+returns false and releases zero descriptors. A partial failure after withdrawal
+is not exposed as a partial batch return; already-withdrawn entries are retired
+and the caller retains the batch identity for diagnostics.
+
+`can_free_msix` is a read-only query over the same predicate, used by a driver
+before committing to release. It does not reserve or withdraw anything, and a
+positive answer must still be revalidated by the commit path under exclusion.
+
 Private-state tests in `ut-tests/line_admission.rs` exercise the same release
 transaction as production with an injected backend: management admission,
 installed actions, admitted dispatch, unfinished teardown, non-MSI identity and

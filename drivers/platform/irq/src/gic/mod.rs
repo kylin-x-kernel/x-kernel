@@ -56,12 +56,12 @@ fn select_gic_flow(
         return Ok(IrqFlow::PerCpu);
     }
 
-    // B2b registers the ITS child domain and translates raw LPI numbers, but
-    // has no LPI property table, INV/SYNC path or per-line mask. Reject the
-    // descriptor before the GIC 1020 limit so an ITS LPI reaches this flow
-    // boundary as an explicit UnsupportedFlow, never as a GIC SPI.
+    // ITS LPIs have no GIC distributor line. B2d admits one only after its
+    // MAPTI binding exists; otherwise the child domain's number stays an
+    // explicit UnsupportedFlow rather than becoming a GIC SPI.
     if desc.controller == IrqController::Msi {
-        return Err(IrqDescError::UnsupportedFlow { hwirq: desc.hwirq });
+        return its::select_lpi_flow(desc)
+            .ok_or(IrqDescError::UnsupportedFlow { hwirq: desc.hwirq });
     }
 
     // External sources require an explicit GIC identity: either a controller
@@ -114,6 +114,11 @@ pub const GIC_ROOT_DOMAIN: kirq::IrqDomainId = kirq::GIC_ROOT_DOMAIN;
 /// `init_from_fwnode` records the identifier returned by registration. The
 /// well-known root keeps platform-static boot paths that initialize the GIC
 /// without firmware working under the same namespace.
+/// Domain for a claimed hardware number: ITS child for an LPI, GIC root else.
+fn claim_domain(hwirq: usize) -> kirq::IrqDomainId {
+    its::claim_domain(hwirq).unwrap_or_else(gic_domain)
+}
+
 fn gic_domain() -> kirq::IrqDomainId {
     GIC_DOMAIN.get().copied().unwrap_or(GIC_ROOT_DOMAIN)
 }
@@ -604,6 +609,9 @@ pub fn init_current_cpu() -> Result<(), GicInitError> {
 }
 
 pub fn set_trigger(interrupt_id: usize, edge: bool) {
+    if its::is_lpi(interrupt_id) {
+        return;
+    }
     match active_version() {
         GicVersion::V2 => gicv2::set_trigger(interrupt_id, edge),
         GicVersion::V3 => gicv3::set_trigger(interrupt_id, edge),
@@ -611,6 +619,9 @@ pub fn set_trigger(interrupt_id: usize, edge: bool) {
 }
 
 pub fn enable(irq: usize, enabled: bool) {
+    if its::is_lpi(irq) {
+        return;
+    }
     match active_version() {
         GicVersion::V2 => gicv2::enable(irq, enabled),
         GicVersion::V3 => gicv3::enable(irq, enabled),
@@ -652,7 +663,10 @@ unsafe fn gic_dispatch_nmi_from_irqsoff(_unused: usize) {
         // SAFETY: the acknowledged claim is unique and consumed on this CPU
         // before returning to the caller's IRQ-masked NMI entry.
         let pending = unsafe {
-            kirq::PendingIrq::new(kirq::IrqRef::Domain(gic_domain(), hwirq), completion_cookie)
+            kirq::PendingIrq::new(
+                kirq::IrqRef::Domain(claim_domain(hwirq), hwirq),
+                completion_cookie,
+            )
         };
         kirq::generic_handle_nmi(pending);
     }
@@ -826,6 +840,9 @@ impl kirq::IntrManagerIf {
     }
 
     fn configure(desc: kirq::IrqDesc) -> Result<(), kirq::IrqDescError> {
+        if its::is_lpi(desc.hwirq) {
+            return Ok(());
+        }
         match active_version() {
             GicVersion::V2 => gicv2::configure(desc),
             GicVersion::V3 => gicv3::configure(desc),
@@ -869,5 +886,38 @@ impl kirq::IntrManagerIf {
 
     fn set_prio(irq: usize, priority: u8) {
         crate::gic::set_prio(irq, priority);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[kiface::provide]
+impl kirq::MsiBackendIf {
+    fn alloc_msi_vector(
+        _token: kirq::MsiBackendToken,
+        kind: kirq::MsiKind,
+        _affinity: kirq::IrqAffinity,
+    ) -> Option<kirq::Hwirq> {
+        match kind {
+            kirq::MsiKind::PciMsix => its::alloc_event_id().map(|event| 8192 + event as usize),
+        }
+    }
+
+    fn free_msi_vector(reservation: kirq::MsiReservation) {
+        let event = reservation
+            .hwirq()
+            .checked_sub(8192)
+            .and_then(|event| u32::try_from(event).ok());
+        assert!(
+            event.is_some_and(its::free_event_id),
+            "owned ITS event ID must still be allocated"
+        );
+    }
+
+    fn compose_msi_message(
+        _token: kirq::MsiBackendToken,
+        hwirq: kirq::Hwirq,
+        _affinity: kirq::IrqAffinity,
+    ) -> Option<kirq::MsiMessage> {
+        its::compose_msi(u32::try_from(hwirq.checked_sub(8192)?).ok()?)
     }
 }

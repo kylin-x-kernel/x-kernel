@@ -61,3 +61,29 @@ fn allocated_msi_retains_reservation_until_action_removal_and_explicit_free() {
     assert!(!super::free_msix(virq));
     drop(cleanup);
 }
+
+#[cfg(target_arch = "x86_64")]
+#[def_test(serial)]
+fn batch_preflight_failure_releases_nothing() {
+    use alloc::sync::Arc;
+
+    use unittest::{assert, assert_eq};
+
+    let batch = super::alloc_msix_batch(3, crate::IrqAffinity::Any).unwrap();
+    let virqs: [crate::Virq; 3] =
+        core::array::from_fn(|index| batch.iter().nth(index).expect("batch allocation").virq());
+    let handler: crate::platform::Handler = Arc::new(|_| crate::IrqEvent::HANDLED);
+    assert_eq!(
+        crate::try_register_with_options(virqs[1], handler, crate::IrqRegisterOptions::disabled(),),
+        Ok(true)
+    );
+    // One member is busy: the whole batch must stay owned and unmapped.
+    assert!(!super::free_msix_batch(batch));
+    for virq in virqs {
+        assert!(crate::descriptor(virq).is_some());
+    }
+    assert!(crate::free_irq(virqs[1]).is_some());
+    for virq in virqs {
+        assert!(super::free_msix(virq));
+    }
+}

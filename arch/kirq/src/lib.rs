@@ -69,7 +69,10 @@ pub use backend::{
         IrqAffinityApplyError, IrqAffinityChip, IrqAffinityDelivery, IrqAffinityPrepare,
         IrqDeferredAffinityChip,
     },
-    msi::{MsiAllocation, MsiKind, MsiMessage, alloc_msix, free_msix},
+    msi::{
+        MsiAllocation, MsiBatch, MsiKind, MsiMessage, alloc_msix, alloc_msix_batch, can_free_msix,
+        free_msix, free_msix_batch,
+    },
     platform::{
         EdgeChip, FasteoiChip, FasteoiResend, GuestIrqInterface, Handler, IntrManagerIf, IrqFlow,
         LevelChip, PendingIrq, PerCpuForwardingChip, PerCpuForwardingState, PerCpuNmiChip,

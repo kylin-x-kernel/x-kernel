@@ -100,7 +100,7 @@ fn concurrent_sampling_charges_a_boundary_once() {
     assert_eq!(counters.1.lock().averages, [164, 34, 11]);
 }
 
-#[def_test]
+#[def_test(serial)]
 fn composite_signal_wait_excludes_only_its_own_park() {
     use core::future::pending;
 
@@ -126,7 +126,7 @@ fn composite_signal_wait_excludes_only_its_own_park() {
     assert!(!was_charged);
 }
 
-#[def_test]
+#[def_test(serial)]
 fn uninterruptible_completion_is_charged_until_wake() {
     use alloc::sync::Arc;
 

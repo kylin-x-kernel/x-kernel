@@ -131,7 +131,9 @@ producer shutdown or completed remote quiescence. Completion timing is unchanged
 This analysis covers the entire crate: `src/lib.rs` (architecture
 dispatch), `src/gic/mod.rs`, `src/gic/xlate.rs`, `src/gic/spi.rs`,
 `src/gic/gicv2.rs`, `src/gic/gicv2/affinity.rs`, `src/gic/gicv3.rs`,
-`src/gic/its.rs`, `src/gic/nmi.rs` (AArch64 GIC),
+`src/gic/its.rs`, `src/gic/its/queue.rs`, `src/gic/its/tables.rs`,
+`src/gic/its/runtime.rs`, `src/gic/its/device.rs`, `src/gic/its/event.rs`,
+`src/gic/lpi.rs`, `src/gic/nmi.rs` (AArch64 GIC),
 `src/riscv/mod.rs`, `src/riscv/firmware.rs`, `src/riscv/context.rs`,
 `src/riscv/registers.rs`, `src/riscv/affinity.rs` and `src/riscv/legacy.rs`
 (PLIC), and
@@ -139,6 +141,22 @@ dispatch), `src/gic/mod.rs`, `src/gic/xlate.rs`, `src/gic/spi.rs`,
 excluded; the backend crates (`arm_gic_driver`,
 `x86-apic`) encapsulate their own register access and are audited
 separately — values they return are treated as hardware facts here.
+
+## LPI Property Table Unsafe Boundary
+
+`src/gic/lpi.rs::LpiPropertyTable::update` performs volatile `u8` reads and
+writes through the direct-map alias of the shared GICR property table. Safety
+prerequisites: the table `PageRef` is retained exclusively by the B2d runtime
+for kernel lifetime; `byte_ptr` subtracts the LPI base, checks the byte against
+the retained length, and returns a one-byte-aligned address; only that runtime's
+single writer path enables/disables a property byte, so no concurrent writer
+forms an aliasing `&mut`; volatile access prevents compiler folding or reorder.
+`is_enabled` uses the same bounds/provenance rules for its test-only read.
+The two `unsafe` operations are the volatile read of the old byte and the
+volatile write of the new byte in `update`; both rely on the retained property
+`PageRef`, the `byte_ptr` bounds check and the direct-map `p2v` alias described
+above. The GICR itself reads this memory through the interconnect, so the
+writer performs cache clean-to-PoC and `DSB` before enqueueing `INV`/`SYNC`.
 
 ## Trust Model
 
