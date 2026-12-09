@@ -7,13 +7,15 @@ use strum::EnumCount;
 
 #[test]
 fn test_try_from() {
-    let max_code = KErrorKind::COUNT as i32;
-    // `Stale` is appended last, so it owns the highest positional code; the
-    // pre-existing variants keep their codes (new variants append only).
-    assert_eq!(max_code, 47);
+    // Pre-existing variants keep their positional codes; new kinds
+    // (Deadlock, WrongFileType, TooManyUsers) were appended after `Stale`, so
+    // `Stale` is no longer the highest code. Pin the stable codes and derive the
+    // boundary from `COUNT` rather than a hard-coded value, so appending a new
+    // kind does not silently rot this test.
     assert_eq!(KError::FileTooLarge.code(), 45);
     assert_eq!(KError::IoWaitInterrupted.code(), 46);
-    assert_eq!(max_code, KError::Stale.code());
+    assert_eq!(KError::Stale.code(), 47);
+    let max_code = KErrorKind::COUNT as i32;
 
     assert_eq!(KError::AddrInUse.code(), 1);
     assert_eq!(Ok(KError::AddrInUse), KError::try_from_i32(1));
@@ -22,7 +24,15 @@ fn test_try_from() {
         Ok(KError::ConnectionAborted),
         KError::try_from_i32(KError::ConnectionAborted.code())
     );
-    assert_eq!(Ok(KError::Stale), KError::try_from_i32(max_code));
+    assert_eq!(
+        Ok(KError::Stale),
+        KError::try_from_i32(KError::Stale.code())
+    );
+    // The highest valid code round-trips; one beyond is rejected.
+    assert_eq!(
+        Ok(max_code),
+        KError::try_from_i32(max_code).map(|e| e.code())
+    );
     assert_eq!(Err(max_code + 1), KError::try_from_i32(max_code + 1));
     assert_eq!(Err(0), KError::try_from_i32(0));
     assert_eq!(Err(i32::MAX), KError::try_from_i32(i32::MAX));

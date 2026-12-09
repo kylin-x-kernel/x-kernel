@@ -667,6 +667,16 @@ def ciRunStages() {
         ]
     }
 
+    // Host `#[test]` suites run natively on the x86_64 leg (host == the agent).
+    // Complements the in-guest `unittest_run`: it executes the workspace Cargo
+    // lib/integration tests that no prior CI stage ever ran.
+    stages << [
+        name: 'Host Tests: x86_64',
+        failure: '宿主单元测试失败',
+        type: 'host_tests',
+        arch: 'x86_64',
+    ]
+
     teeTestArchitectures().each { arch ->
         stages << [
             name: "TEE Tests: ${arch}",
@@ -1060,6 +1070,9 @@ def runCiWorkload(Map spec) {
         case 'tee_run':
             teeResults[spec.arch] = runTeeStorageTest(spec.arch)
             break
+        case 'host_tests':
+            runHostTests(spec.arch)
+            break
         default:
             error("Unsupported CI stage type: ${spec.type}")
     }
@@ -1192,6 +1205,35 @@ stdbuf -oL -eL make build
         }
     }
 }
+
+/**
+ * Run the workspace host `#[test]` suites on the x86_64 native leg via
+ * `make host-tests`. Report-only during rollout (see hostTestsBlocking):
+ * failures are logged but do not break the pipeline until the green baseline
+ * is trusted across PRs; flipping the gate makes it blocking.
+ */
+def runHostTests(String arch) {
+    def stageName = "Host Tests: ${arch}"
+    initStageLog(stageName)
+    withCleanSourceWorkspace("host-tests-${arch}") {
+        withEnv(["TARGET_DIR=${targetDirForArch(arch)}"]) {
+            try {
+                ciSh(stageName, "Run host tests ${arch}", """
+cp platforms/kplat-${arch}/qemu_defconfig .config
+make defconfig
+make host-tests
+""")
+            } catch (e) {
+                if (hostTestsBlocking()) {
+                    throw e
+                }
+                echo "WARN: host tests reported failures on ${arch} (report-only): ${e.message}"
+            }
+        }
+    }
+}
+
+def hostTestsBlocking() { return false }
 
 /** Code facts of the normal-graph Dylint scan, per platform, relative to the leg root. */
 def factsArtifactRoot() { return 'artifacts/facts' }

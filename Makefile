@@ -449,6 +449,14 @@ check_test_layout:
 check_host_tests:
 	@$(XKMAKE) hygiene host-tests
 
+# Execute the workspace host `#[test]` suites. Unlike check_host_tests (which
+# only compiles them), this runs Cargo lib/integration tests for every member
+# that carries a host test plus nested test sub-crates. Needs a generated
+# kconfig; the script bootstraps `make gen-const` when absent.
+.PHONY: host-tests
+host-tests:
+	@bash scripts/ci/run_host_tests.sh
+
 # x86-only dependency regression; CI runs this on its native x86_64 leg.
 .PHONY: check_x2apic
 check_x2apic:
