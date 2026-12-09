@@ -92,6 +92,17 @@ impl BusBackend for PlatformBackend {
         BusTypeId::PLATFORM
     }
 
+    /// Re-scan is an explicit no-op: the firmware device table cannot change
+    /// at runtime, so replaying enumeration only re-publishes descriptors
+    /// for hardware that is already registered (the default trait rescan
+    /// would mint exactly the duplicate books M4-R4 was convened to fix).
+    /// Retry of deferred probes does not ride this path — it runs through
+    /// the descriptor's own deferred machinery (`kdevice::DeferredExecutor`
+    /// installed by `deferred.rs`), so nothing is lost by not re-enumerating.
+    fn rescan(&mut self, _context: &mut EnumerationContext, _bus_id: BusId) -> DriverResult {
+        Ok(())
+    }
+
     fn enumerate(&mut self, context: &mut EnumerationContext, bus_id: BusId) -> DriverResult {
         self.enumerate_firmware(context, bus_id)?;
         self.enumerate_static(context, bus_id)?;

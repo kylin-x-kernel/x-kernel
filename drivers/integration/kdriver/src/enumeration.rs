@@ -15,15 +15,41 @@ use kdevice::{DeviceDesc, DeviceDescId, DeviceDescSpec, ProbeOutcome};
 
 use crate::bus::{backend::SlotOutcome, slot_evidence::LedgerKey};
 
+/// A booked slot occupant: the object to unbind and the descriptor to
+/// unregister. Managed removal alone only requeues the descriptor to
+/// `Pending` — it stays in the registry snapshot and would occupy the slot
+/// forever, so true detachment is unbind-then-unregister.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BookedObject {
+    /// Object identity (unbind target).
+    pub(crate) device: kdevice::DeviceId,
+    /// Descriptor identity (unregister target).
+    pub(crate) desc: DeviceDescId,
+}
+
+/// Publication work deferred off the bus lock by the endpoint publication
+/// gate: detaching the slot's booked objects, then — and only if every
+/// detach succeeded — publishing the fresh descriptor. The deferral exists
+/// because device removal must not run while the bus manager lock is held;
+/// the decision itself is made inline at the birthplace.
+pub(crate) struct PublicationDeferral {
+    /// Objects to detach first (duplicates or the previous generation).
+    pub(crate) remove: Vec<BookedObject>,
+    /// Descriptor to publish once the slot is clear; `None` means the
+    /// existing generation is reused and only duplicates go away.
+    pub(crate) spawn: Option<DeviceDescSpec>,
+}
+
 /// Context used while bus backends enumerate device descriptors.
 ///
-/// The backend-facing API records descriptors only. Probing remains a separate
-/// step so bus/firmware discovery does not directly manufacture runtime device
-/// objects.
+/// Bus backends use [`EnumerationContext`] while emitting discovery-stage
+/// descriptors. Matching/probing is run after enumeration through the current
+/// `kdevice` compatibility bridge.
 pub struct EnumerationContext {
     pending: Vec<DeviceDesc>,
     unclaimed: Vec<DeviceDesc>,
     registered_count: usize,
+    publication_deferrals: Vec<PublicationDeferral>,
     // Observation-only channels: the rescan reporting path records slot
     // views here; no consumer reads them until the teardown executor lands.
     slots: Vec<(LedgerKey, SlotOutcome)>,
@@ -78,6 +104,7 @@ impl EnumerationContext {
             registered_count: 0,
             slots: Vec::new(),
             transient_slots: Vec::new(),
+            publication_deferrals: Vec::new(),
         }
     }
 
@@ -144,6 +171,18 @@ impl EnumerationContext {
     /// Number of descriptors emitted in this enumeration pass.
     pub fn registered_count(&self) -> usize {
         self.registered_count
+    }
+
+    /// Defer publication work (detach, then optionally publish) until the
+    /// bus lock is released. The removal machinery may sleep and must never
+    /// run under the bus manager lock, so the birthplace only queues here.
+    pub(crate) fn defer_publication(&mut self, deferral: PublicationDeferral) {
+        self.publication_deferrals.push(deferral);
+    }
+
+    /// Take the queued publication work for execution outside the bus lock.
+    pub(crate) fn take_publication_deferrals(&mut self) -> Vec<PublicationDeferral> {
+        core::mem::take(&mut self.publication_deferrals)
     }
 
     /// Number of enumerated descriptors that were not immediately terminal.

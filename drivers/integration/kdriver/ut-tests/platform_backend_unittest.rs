@@ -306,3 +306,25 @@ fn firmware_device_helper_registers_absent_mmio_and_reports_failure() {
     assert_eq!(context.registered_count(), 1);
     assert_eq!(kdevice::device_descs_snapshot().len(), 1);
 }
+
+/// The (a) cell for the bus-rescan audit: a platform rescan registers
+/// nothing. The firmware table is immutable at runtime, so the backend
+/// overrides the replaying default rescan with a no-op — two consecutive
+/// scans must add zero descriptors.
+#[def_test(serial)]
+fn rescan_registers_nothing_new() {
+    let (mut backend, mut context, bus_id) = setup();
+    let dev = device("test,platform-rescan-cell", Ok(None));
+    backend
+        .register_firmware_device(&mut context, bus_id, &dev)
+        .unwrap();
+    let before = kdevice::device_descs_snapshot().len();
+    backend
+        .rescan(&mut EnumerationContext::new(), bus_id)
+        .expect("platform rescan is a documented no-op");
+    assert_eq!(
+        kdevice::device_descs_snapshot().len(),
+        before,
+        "platform rescan must leave the descriptor book untouched"
+    );
+}

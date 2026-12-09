@@ -38,8 +38,87 @@ use super::{
 };
 use crate::{
     driver_registry::virtio_ids::{VIRTIO_PCI_VENDOR_ID, pci_device_id_to_virtio_type},
-    enumeration::EnumerationContext,
+    enumeration::{BookedObject, EnumerationContext, PublicationDeferral},
 };
+
+/// What the birthplace should do about a slot re-publishing an endpoint.
+/// The slot address (bus instance + location) is the key; the descriptor's
+/// identity tuple only marks the generation. Two cards of the same model
+/// in two slots are therefore two independent `Mint`s (the A4d guard
+/// against ever keying bookkeeping on the identity tuple).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PublicationDecision {
+    /// Nothing booked here: publish.
+    Mint,
+    /// The generation being published is already alive here: reuse the
+    /// lowest same-identity object and mint nothing — never disturb it,
+    /// even when foreign leftovers share the slot. Objects outside that
+    /// living generation (`victims`, sorted) are queued for detachment:
+    /// extra copies of the same generation (E1 duplicates) and old-
+    /// generation leftovers from a swap whose teardown partially failed.
+    /// This mirrors the ledger-side generation floor: a teardown set may
+    /// never include the generation currently answering.
+    Reuse {
+        keep: DeviceId,
+        victims: Vec<BookedObject>,
+    },
+    /// No object of this generation is alive here while older ones are:
+    /// detach them all and publish the fresh descriptor — but only once
+    /// the slot is clear (design §4-3: no dual-live window).
+    Replace { remove: Vec<BookedObject> },
+}
+
+/// Decide publication from the registry snapshot; pure reads, no mutation,
+/// safe under the bus lock. Removal work is deferred by the caller.
+fn publication_decision(spec: &kdevice::DeviceDescSpec) -> PublicationDecision {
+    let mut same: Vec<BookedObject> = Vec::new();
+    let mut other: Vec<BookedObject> = Vec::new();
+    for desc in kdevice::device_descs_snapshot() {
+        if desc.bus_id() != spec.bus_id || desc.location() != spec.location {
+            continue;
+        }
+        let booked = BookedObject {
+            device: desc.device_id(),
+            desc: desc.id(),
+        };
+        if desc.identity() == spec.identity {
+            same.push(booked);
+        } else {
+            other.push(booked);
+        }
+    }
+    if same.is_empty() {
+        if other.is_empty() {
+            return PublicationDecision::Mint;
+        }
+        // Only a slot without a living current generation is replaced.
+        let mut remove = other;
+        remove.sort_by_key(|booked| booked.device);
+        return PublicationDecision::Replace { remove };
+    }
+    // The living generation is never torn down here (same rule as the
+    // ledger's generation floor): keep the lowest same-identity object,
+    // queue everything else in the slot — foreign leftovers included.
+    same.sort_by_key(|booked| booked.device);
+    let keep = same.remove(0).device;
+    let mut victims = same;
+    victims.extend(other);
+    victims.sort_by_key(|booked| booked.device);
+    PublicationDecision::Reuse { keep, victims }
+}
+
+/// Compact `segment:bus:device.function` rendering for gate logs.
+fn format_slot(location: &DeviceLocation) -> alloc::string::String {
+    match location {
+        DeviceLocation::Pci {
+            segment,
+            bus,
+            device,
+            function,
+        } => alloc::format!("{segment}:{bus:02x}:{device:02x}.{function:x}"),
+        other => alloc::format!("{other:?}"),
+    }
+}
 
 /// A config dword where every bit reads one: the shape of "nothing
 /// answered" on an ECAM/CAM reachable bus.
@@ -227,6 +306,12 @@ pub(crate) struct PciBackend {
     cam: Cam,
     host_driver: Arc<DriverObject>,
     bridge_driver: Arc<DriverObject>,
+    /// Stable child-bus instances keyed by secondary bus number. A bridge's
+    /// secondary bus must map to the SAME `BusId` on every enumeration pass:
+    /// slot keys (bus instance + BDF) are the identity of ledger books and
+    /// publication-gate lookups, and a fresh instance per pass would orphan
+    /// every descriptor booked behind a bridge on the previous pass.
+    child_buses: BTreeMap<u8, BusId>,
 }
 
 impl PciBackend {
@@ -243,6 +328,7 @@ impl PciBackend {
             cam,
             host_driver: pci_host_driver(),
             bridge_driver: pci_bridge_driver(),
+            child_buses: BTreeMap::new(),
         }
     }
 
@@ -458,19 +544,31 @@ impl BusBackend for PciBackend {
                     );
                     bridge_parent.insert(bridge.secondary_bus, bridge_dev.id());
 
-                    // Create a dedicated BusInstance for the secondary bus
-                    // so that downstream devices live on their own bus.
+                    // The secondary bus gets a dedicated BusInstance so
+                    // downstream devices live on their own bus — created
+                    // ONCE and reused on every later pass: re-registering
+                    // would hand the same physical bus a new id each round,
+                    // orphaning the descriptors booked under the old one
+                    // (both the publication gate and the slot ledger key on
+                    // the bus instance).
                     if bridge.secondary_bus != 0 {
-                        let secondary_bus = kdevice::register_bus_instance(
-                            BusTypeId::PCI,
-                            // Leak a small string; bus names are static in
-                            // the current model.  Using a numeric suffix is
-                            // acceptable for a kernel diagnostic name.
-                            "pci-bridge-child",
-                        );
-                        secondary_bus.set_controller(Some(bridge_dev.clone()));
-                        bridge_dev.set_child_bus(Some(secondary_bus.id()));
-                        bus_id_map.insert(bridge.secondary_bus, secondary_bus.id());
+                        let child_id = match self.child_buses.get(&bridge.secondary_bus) {
+                            Some(id) => *id,
+                            None => {
+                                let secondary_bus = kdevice::register_bus_instance(
+                                    BusTypeId::PCI,
+                                    // Leak a small string; bus names are
+                                    // static in the current model.
+                                    "pci-bridge-child",
+                                );
+                                secondary_bus.set_controller(Some(bridge_dev.clone()));
+                                let id = secondary_bus.id();
+                                self.child_buses.insert(bridge.secondary_bus, id);
+                                id
+                            }
+                        };
+                        bridge_dev.set_child_bus(Some(child_id));
+                        bus_id_map.insert(bridge.secondary_bus, child_id);
                     }
                 }
                 Err(err) => {
@@ -695,7 +793,7 @@ impl BusBackend for PciBackend {
             // device-scoped backend is the only path. `None` here means the
             // firmware read failed (the resolver never guesses); the glue
             // then refuses the load by name — no fallback backend is built.
-            context.register_device(kdevice::DeviceDescSpec {
+            let spec = kdevice::DeviceDescSpec {
                 bus_id: ep_bus,
                 parent,
                 location,
@@ -706,7 +804,50 @@ impl BusBackend for PciBackend {
                 dma: crate::firmware_dma::pci_endpoint_dma_view(),
                 intx,
                 firmware_node: None,
-            })?;
+            };
+            // The publication gate keys on the slot address with the
+            // identity tuple as the generation marker: a re-enumeration of
+            // an unchanged slot reuses what is already published instead
+            // of minting a second object for the same hardware (the E1
+            // duplicate pathologies), and a generation change replaces.
+            // Removals never run here — they are deferred off the bus lock.
+            match publication_decision(&spec) {
+                PublicationDecision::Mint => {
+                    context.register_device(spec)?;
+                }
+                PublicationDecision::Reuse { keep, victims } => {
+                    log::debug!(
+                        "pci: slot {} generation already published, reusing {:?}",
+                        format_slot(&spec.location),
+                        keep
+                    );
+                    if !victims.is_empty() {
+                        log::warn!(
+                            "pci: slot {} detaches {} duplicate/leftover objects {:?} off-lock; \
+                             the live one is untouched",
+                            format_slot(&spec.location),
+                            victims.len(),
+                            victims
+                        );
+                        context.defer_publication(PublicationDeferral {
+                            remove: victims,
+                            spawn: None,
+                        });
+                    }
+                }
+                PublicationDecision::Replace { remove } => {
+                    log::warn!(
+                        "pci: slot {} changes generation, detaching {:?} before publishing the \
+                         new descriptor off-lock",
+                        format_slot(&spec.location),
+                        remove
+                    );
+                    context.defer_publication(PublicationDeferral {
+                        remove,
+                        spawn: Some(spec),
+                    });
+                }
+            }
         }
 
         Ok(())
@@ -716,4 +857,9 @@ impl BusBackend for PciBackend {
 unittest::path_mod_test!(
     pci_slot_evidence_unittest,
     "../../ut-tests/pci_slot_evidence_unittest.rs"
+);
+
+unittest::path_mod_test!(
+    pci_publication_gate_unittest,
+    "../../ut-tests/pci_publication_gate_unittest.rs"
 );

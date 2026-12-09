@@ -7,7 +7,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use driver_base::DriverResult;
+use driver_base::{DriverError, DriverResult};
 use kdevice::{DeviceId, DeviceLocation};
 use ksync::Mutex;
 use lazyinit::LazyInit;
@@ -20,8 +20,48 @@ use crate::{
         slot_evidence::{LedgerKey, MissingLedger, PciSlot, RoundInput, ledger_update},
     },
     driver_registry,
-    enumeration::EnumerationContext,
+    enumeration::{BookedObject, EnumerationContext},
 };
+
+/// Detach one booked slot occupant for good: unbind the object (running the
+/// driver's removal path while the hardware is still reachable), then
+/// unregister the descriptor. Managed removal alone only requeues the
+/// descriptor to `Pending` — it would keep occupying the slot in every
+/// later registry snapshot, so the unregister half is what actually frees
+/// the slot. `BadState`/`NotFound` on either half mean "already detached",
+/// not failure.
+fn detach_booked(booked: BookedObject) -> bool {
+    match kdevice::remove_device_managed(booked.device) {
+        // BadState/InvalidInput cover "never bound", "already requeued" and
+        // "already gone" — for all of them the unbind half is satisfied (the
+        // executor runs in manager task context after the bus lock dropped,
+        // never re-entering a probe on this task). Anything else (a busy
+        // object, an in-flight failure) keeps the slot unclean for retry.
+        Ok(()) | Err(DriverError::InvalidInput | DriverError::BadState) => {}
+        Err(error) => {
+            log::error!(
+                "publication gate: unbind of {:?} failed: {:?} (slot stays under observation, \
+                 retried next round)",
+                booked.device,
+                error
+            );
+            return false;
+        }
+    }
+    match kdevice::unregister_device_desc(booked.desc) {
+        // InvalidInput = the descriptor is already off the books.
+        Ok(()) | Err(DriverError::InvalidInput) => true,
+        Err(error) => {
+            log::error!(
+                "publication gate: unregister of {:?} failed: {:?} (slot stays under observation, \
+                 retried next round)",
+                booked.desc,
+                error
+            );
+            false
+        }
+    }
+}
 
 static DEVICE_MANAGER: LazyInit<DeviceManager> = LazyInit::new();
 
@@ -73,6 +113,7 @@ impl DeviceManager {
             bus_mgr.early_init_all();
             bus_mgr.enumerate_all(&mut context);
         }
+        self.run_publication_deferrals(&mut context);
         self.run_slot_ledger_round(&context);
 
         let activated_from_desc = context.probe_pending();
@@ -110,6 +151,7 @@ impl DeviceManager {
             let mut bus_mgr = self.bus_mgr.lock();
             bus_mgr.rescan_all(&mut context);
         }
+        self.run_publication_deferrals(&mut context);
         self.run_slot_ledger_round(&context);
         let activated_from_desc = context.probe_pending();
         let activated = active_device_count().saturating_sub(active_before);
@@ -120,6 +162,41 @@ impl DeviceManager {
             context.unclaimed_count()
         );
         context
+    }
+
+    /// Execute the publication-gate work the enumeration deferred (the
+    /// mechanism is bus-neutral; the PCI backend is the producer at the
+    /// slot birthplace): detach
+    /// the slot's stale objects, then — and only after every detach
+    /// succeeded — publish the replacement descriptor. Removal may sleep
+    /// and may close driver resources, so it must not run under the bus
+    /// manager lock; a partially cleared slot defers its publication to the
+    /// next round (design §4-3: the old tears down before the new is born,
+    /// never a dual-live window).
+    fn run_publication_deferrals(&self, context: &mut EnumerationContext) {
+        for deferral in context.take_publication_deferrals() {
+            let mut cleared = true;
+            for booked in deferral.remove {
+                if !detach_booked(booked) {
+                    cleared = false;
+                }
+            }
+            if let Some(spec) = deferral.spawn {
+                if cleared {
+                    if let Err(error) = context.register_device(spec) {
+                        log::error!(
+                            "publication gate: publishing after slot clear failed: {:?}",
+                            error
+                        );
+                    }
+                } else {
+                    log::warn!(
+                        "publication gate: slot not fully cleared, publication deferred to the \
+                         next round"
+                    );
+                }
+            }
+        }
     }
 
     /// Run one disappearance-ledger round against the slot reports this
@@ -278,3 +355,5 @@ fn active_device_count() -> usize {
         .filter(|record| record.state == kdevice::DeviceState::Active)
         .count()
 }
+
+unittest::path_mod_test!(manager_unittest, "../ut-tests/manager_unittest.rs");
