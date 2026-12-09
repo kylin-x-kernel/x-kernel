@@ -158,7 +158,7 @@ fn test_task_status_includes_process_name_and_snapshot_fields() {
     assert!(status.contains("Pid:\t34\n"));
     assert!(status.contains("PPid:\t9\n"));
     assert!(status.contains("Uid:\t0\t0\t0\t0\n"));
-    assert!(status.contains("Gid:\t0\t0\t0\t0\n"));
+    assert!(status.contains("Gid:\t0\t0\t0\t0\nGroups:\t \n"));
     assert!(status.contains("VmSize:\t    8192 kB\n"));
     assert!(status.contains("Threads:\t3\n"));
     assert!(status.contains("SigPnd:\t0000000000000100\n"));
@@ -196,6 +196,38 @@ fn test_task_status_includes_process_name_and_snapshot_fields() {
     };
     assert!(status.contains(&alloc::format!("Cpus_allowed:\t{mask}\n")));
     assert!(status.contains(&alloc::format!("Cpus_allowed_list:\t{list}\n")));
+}
+
+#[def_test]
+fn test_task_status_projects_supplementary_groups_to_the_reader_namespace() {
+    let parent = kcred::initial_user_namespace();
+    let reader_namespace = kcred::UserNamespace::new_child(&parent, 1000, 1000, false).unwrap();
+    let writer = kcred::Cred::new(1000, 1000).with_user_namespace(reader_namespace.clone());
+    reader_namespace.set_setgroups_allowed(false).unwrap();
+    reader_namespace
+        .write_gid_map(
+            &writer,
+            &writer,
+            alloc::vec![kcred::IdMapExtent::new(0, 1000, 1).unwrap()],
+        )
+        .unwrap();
+    let mut cred = kcred::Cred::new(1000, 1000);
+    cred.set_supplementary_groups(alloc::vec![1001, 1000]);
+
+    let status = format_task_status(&TaskStatus {
+        stat: TaskStat::default(),
+        tgid: 12,
+        reader_user_ns: reader_namespace,
+        cred: Arc::new(cred),
+        seccomp_mode: 0,
+        seccomp_filters: 0,
+        no_new_privs: false,
+        shared_pending: 0,
+        cpumask: KCpuMask::new(),
+    })
+    .unwrap();
+
+    assert!(status.contains("Gid:\t0\t0\t0\t0\nGroups:\t0 65534 \n"));
 }
 
 #[def_test]
@@ -281,6 +313,7 @@ fn test_task_status_uses_linux_subset_field_order() {
             "PPid",
             "Uid",
             "Gid",
+            "Groups",
             "VmSize",
             "Threads",
             "SigPnd",
@@ -529,7 +562,11 @@ fn test_status_reader_credential_change_does_not_retarget_snapshot() {
 #[def_test(user, serial)]
 fn test_status_vfs_process_and_thread_paths_render_selected_credentials() {
     let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(71, 81));
-    let target = status_credential_target(status_distinct_ids(), false).unwrap();
+    let mut cred = status_distinct_ids();
+    // Exceeds one seq record so both paths must preserve the field boundary.
+    let groups = (2000..2100).collect::<Vec<u32>>();
+    cred.set_supplementary_groups(groups.clone());
+    let target = status_credential_target(cred, false).unwrap();
     let root = status_test_root();
     let thread = target.task().as_thread();
     for name in [
@@ -540,14 +577,28 @@ fn test_status_vfs_process_and_thread_paths_render_selected_credentials() {
         let text = read_status(&file).unwrap();
         assert_eq!(status_id_columns(&text, "Uid:"), Some([101, 0, 103, 104]));
         assert_eq!(status_id_columns(&text, "Gid:"), Some([201, 202, 203, 204]));
+        let group_field = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Groups:\t"))
+            .unwrap();
+        assert!(group_field.ends_with(' '));
+        assert_eq!(
+            group_field
+                .split_ascii_whitespace()
+                .map(|group| group.parse::<u32>().unwrap())
+                .collect::<Vec<_>>(),
+            groups
+        );
         assert!(text.contains(&alloc::format!("Pid:\t{}\n", thread.tid())));
     }
     assert_eq!(kprocess::current_real_cred().ruid(), 71);
 }
 
 #[def_test(user, serial)]
-fn test_status_partial_reads_keep_one_record_and_rewind_refreshes_credentials() {
-    let _reader = ScopedStatusReaderCred::install(kcred::Cred::new(7, 8));
+fn test_status_partial_reads_keep_one_snapshot_and_rewind_refreshes_credentials() {
+    let mut cred = kcred::Cred::new(7, 8);
+    cred.set_supplementary_groups(alloc::vec![3, 9]);
+    let _reader = ScopedStatusReaderCred::install(cred);
     let target = ktask::current();
     let root = status_test_root();
     let pid = target.as_thread().process().pid();
@@ -560,21 +611,26 @@ fn test_status_partial_reads_keep_one_record_and_rewind_refreshes_credentials() 
     assert_eq!(first.read(&mut prefix).unwrap(), split);
 
     // Change both contents and width after the first record has started.
-    let _changed = ScopedStatusReaderCred::install(kcred::Cred::new(1234567890, 987654321));
+    let mut new_cred = kcred::Cred::new(1234567890, 987654321);
+    new_cred.set_supplementary_groups(alloc::vec![11, 19]);
+    let _changed = ScopedStatusReaderCred::install(new_cred);
     let mut observed = alloc::string::String::from_utf8(prefix).unwrap();
     observed.push_str(&read_status(&first).unwrap());
     assert_eq!(status_id_columns(&observed, "Uid:"), Some([7; 4]));
     assert_eq!(status_id_columns(&observed, "Gid:"), Some([8; 4]));
+    assert!(observed.contains("\nGroups:\t3 9 \n"));
 
     // Each open has its own read state; contents are not frozen at open.
     let newer = read_status(&not_yet_read).unwrap();
     assert_eq!(status_id_columns(&newer, "Uid:"), Some([1234567890; 4]));
     assert_eq!(status_id_columns(&newer, "Gid:"), Some([987654321; 4]));
+    assert!(newer.contains("\nGroups:\t11 19 \n"));
 
     assert_eq!(first.llseek(0, 0).unwrap(), 0);
     let rewound = read_status(&first).unwrap();
     assert_eq!(status_id_columns(&rewound, "Uid:"), Some([1234567890; 4]));
     assert_eq!(status_id_columns(&rewound, "Gid:"), Some([987654321; 4]));
+    assert!(rewound.contains("\nGroups:\t11 19 \n"));
 }
 
 #[def_test(user, serial)]

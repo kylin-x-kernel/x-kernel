@@ -364,17 +364,19 @@ the live limit only after validation succeeds.
 
 ## Calling Constraints and Execution Context
 
-Task `status` renders UID/GID columns from one immutable objective credential
-snapshot of the selected thread (`Thread::real_cred`), in real, effective,
-saved-set, and filesystem order. The process leader and per-thread paths share
-this iterator; neither substitutes the reader's credentials. Cloning the
-credential `Arc` releases its read lock before formatting. The existing
-`SeqFile` buffer generates one status record on first read, then serves its
-remaining bytes across short reads. A zero-offset read regenerates the record;
-opening alone does not capture credentials. No procfs credential cache is added,
-and unrelated fields are not a globally atomic task snapshot. Stored credential IDs are in initial-user-namespace coordinates; the `status`
-formatter projects `Uid:`/`Gid:` through `Kuid::to_inside`/`Kgid::to_inside`
-into the reader's user namespace and renders unmapped IDs as 65534.
+Task `status` renders UID/GID columns and supplementary groups from one immutable
+objective credential snapshot of the selected thread (`Thread::real_cred`).
+The UID/GID column order is real, effective, saved-set, and filesystem. The
+process leader and per-thread paths share this iterator. Cloning the credential
+`Arc` releases its read lock before formatting. The iterator samples the task
+on the first read and formats `Groups:` in bounded records, preserving one
+line with Linux's trailing space. Short reads continue with the same sample.
+A zero-offset read regenerates it. Opening alone does not capture credentials,
+and unrelated fields are not a globally atomic task snapshot. Stored
+credential IDs are in initial-user-namespace coordinates. The `status`
+formatter projects `Uid:`, `Gid:`, and `Groups:` through
+`Kuid::to_inside`/`Kgid::to_inside` into the reader's user namespace and
+renders unmapped IDs as 65534.
 The same record renders `CapInh`/`CapPrm`/`CapEff` from that credential,
 `CapBnd`/`CapAmb` from its bounding and ambient sets, and the thread's
 `NoNewPrivs` flag plus `Seccomp` mode (`SECCOMP_MODE_*` number) and the

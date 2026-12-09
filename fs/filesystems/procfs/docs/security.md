@@ -265,17 +265,15 @@ Existing visibility, credential, and maps-lifetime rules remain independent.
 ## Thread Safety
 
 Status credential columns describe the retained target thread, using one
-objective `Cred` snapshot for both UID and GID. No reader-credential fallback is
-used when a target disappears: existing weak-upgrade failure remains `ESRCH`.
-An intentionally retained task can still expose its last credential snapshot.
-The status iterator keeps only a weak task reference. A record already generated
-by `SeqFile` is retained until consumed; short reads cannot mix old UID columns
-with new GID columns. Rewind regenerates the record, and a reclaimed target then
-returns `ESRCH` through `SeqIterator::try_show`. Opening does not pin the task or
-freeze credentials for the lifetime of the descriptor.
-The snapshot is diagnostic information, not authorization for a later action;
-existing VFS permissions and the absence of local ptrace-style filtering remain
-unchanged. Only initial-user-namespace numeric IDs are currently supported.
+objective `Cred` snapshot for UID, GID, and supplementary groups. The target
+is held by a weak task reference. The iterator retains the captured credential
+while emitting bounded records for the status text, so short reads see one
+sample. Rewind discards the sample. If the target has been reclaimed,
+`SeqIterator::try_start` returns `ESRCH` on the next attempt to sample it.
+Opening does not pin the task or capture its credentials.
+The snapshot is diagnostic information, not authorization for a later action.
+Stored IDs use initial-user-namespace coordinates. The formatter projects IDs
+into the reader's namespace, including the unmapped-ID fallback for groups.
 
 `fs/kvfs/src/seq_file.rs` (repository-relative) requires `SeqIterator: Send` and
 serializes each open iterator with a mutex. Procfs provides no extra unsafe

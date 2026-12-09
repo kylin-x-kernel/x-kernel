@@ -130,33 +130,74 @@ impl SimpleDirOps for ProcessTaskDir {
     }
 }
 
-// One status rendering is one sequential record. SeqFile owns unread bytes;
-// the inode and iterator retain only a weak target, never a credential cache.
+// A task may have tens of thousands of groups. Bound each seq_file buffer
+// expansion while keeping one credential snapshot across short reads.
+const STATUS_GROUPS_PER_RECORD: usize = 64;
+
+enum StatusRecord {
+    Identity,
+    Groups(usize),
+    Details,
+}
+
 struct StatusIter {
     task: WeakKtaskRef,
     observer_ns: Option<Arc<PidNamespace>>,
+    status: Option<TaskStatus>,
+    next_record: Option<StatusRecord>,
 }
 
 impl SeqIterator for StatusIter {
-    type Item = ();
+    type Item = StatusRecord;
 
-    fn rewind(&mut self) {}
+    fn rewind(&mut self) {
+        self.status = None;
+        self.next_record = None;
+    }
 
     fn start(&mut self) -> Option<Self::Item> {
-        Some(())
+        self.try_start().ok().flatten()
+    }
+
+    fn try_start(&mut self) -> VfsResult<Option<Self::Item>> {
+        let task = upgrade_task(&self.task)?;
+        self.status = Some(TaskStatus::capture(&task, self.observer_ns.as_ref()));
+        self.next_record = Some(StatusRecord::Groups(0));
+        Ok(Some(StatusRecord::Identity))
     }
 
     fn next(&mut self) -> Option<Self::Item> {
-        None
+        let Some(record) = self.next_record.take() else {
+            self.status = None;
+            return None;
+        };
+        if let StatusRecord::Groups(start) = record {
+            let count = self.status.as_ref()?.cred.supplementary_groups().len();
+            let next = start + STATUS_GROUPS_PER_RECORD;
+            self.next_record = Some(if next < count {
+                StatusRecord::Groups(next)
+            } else {
+                StatusRecord::Details
+            });
+        }
+        Some(record)
     }
 
     fn show(&self, item: &Self::Item, buf: &mut String) -> fmt::Result {
         self.try_show(item, buf).map_err(|_| fmt::Error)
     }
 
-    fn try_show(&self, _item: &Self::Item, buf: &mut String) -> VfsResult<()> {
-        let task = upgrade_task(&self.task)?;
-        buf.push_str(&task_status(&task, self.observer_ns.as_ref())?);
+    fn try_show(&self, item: &Self::Item, buf: &mut String) -> VfsResult<()> {
+        let status = self.status.as_ref().ok_or(VfsError::BadState)?;
+        match *item {
+            StatusRecord::Identity => push_status_identity(buf, status),
+            StatusRecord::Groups(start) => {
+                let end = (start + STATUS_GROUPS_PER_RECORD)
+                    .min(status.cred.supplementary_groups().len());
+                push_status_groups(buf, status, start, end);
+            }
+            StatusRecord::Details => push_status_details(buf, status)?,
+        }
         Ok(())
     }
 }
@@ -216,6 +257,7 @@ impl TaskStatus {
     }
 }
 
+#[cfg(unittest)]
 fn task_status(task: &KtaskRef, observer_ns: Option<&Arc<PidNamespace>>) -> VfsResult<String> {
     format_task_status(&TaskStatus::capture(task, observer_ns))
 }
@@ -228,8 +270,21 @@ fn local_gid(status: &TaskStatus, gid: u32) -> u32 {
     kvfs::Kgid::from_raw(gid).to_inside(&status.reader_user_ns)
 }
 
+#[cfg(unittest)]
 fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
-    let domain = CpuTextDomain::runtime().map_err(crate::cpu_text_error::map_cpu_text)?;
+    let mut out = String::new();
+    push_status_identity(&mut out, status);
+    push_status_groups(
+        &mut out,
+        status,
+        0,
+        status.cred.supplementary_groups().len(),
+    );
+    push_status_details(&mut out, status)?;
+    Ok(out)
+}
+
+fn push_status_identity(out: &mut String, status: &TaskStatus) {
     let stat = &status.stat;
     // Linux prints "S (sleeping)": parsers key on the letter and the wording is
     // for whoever reads the file, so both are emitted as in fs/proc/array.c.
@@ -240,20 +295,16 @@ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
         _ => "unknown",
     };
 
-    let mut out = String::new();
     push_status_line(
-        &mut out,
+        out,
         format_args!("Name:\t{}", escape_status_name(&stat.comm)),
     );
+    push_status_line(out, format_args!("State:\t{} ({})", stat.state, state_name));
+    push_status_line(out, format_args!("Tgid:\t{}", status.tgid));
+    push_status_line(out, format_args!("Pid:\t{}", stat.pid));
+    push_status_line(out, format_args!("PPid:\t{}", stat.ppid));
     push_status_line(
-        &mut out,
-        format_args!("State:\t{} ({})", stat.state, state_name),
-    );
-    push_status_line(&mut out, format_args!("Tgid:\t{}", status.tgid));
-    push_status_line(&mut out, format_args!("Pid:\t{}", stat.pid));
-    push_status_line(&mut out, format_args!("PPid:\t{}", stat.ppid));
-    push_status_line(
-        &mut out,
+        out,
         format_args!(
             "Uid:\t{}\t{}\t{}\t{}",
             local_uid(status, status.cred.ruid()),
@@ -263,7 +314,7 @@ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
         ),
     );
     push_status_line(
-        &mut out,
+        out,
         format_args!(
             "Gid:\t{}\t{}\t{}\t{}",
             local_gid(status, status.cred.rgid()),
@@ -272,72 +323,85 @@ fn format_task_status(status: &TaskStatus) -> VfsResult<String> {
             local_gid(status, status.cred.fsgid())
         ),
     );
+}
+
+fn push_status_groups(out: &mut String, status: &TaskStatus, start: usize, end: usize) {
+    let groups = status.cred.supplementary_groups();
+    if start == 0 {
+        out.push_str("Groups:\t");
+    }
+    for &gid in &groups[start..end] {
+        let _ = write!(out, "{} ", local_gid(status, gid));
+    }
+    if end == groups.len() {
+        // Linux preserves one trailing space even with an empty group list.
+        if groups.is_empty() {
+            out.push(' ');
+        }
+        out.push('\n');
+    }
+}
+
+fn push_status_details(out: &mut String, status: &TaskStatus) -> VfsResult<()> {
+    let domain = CpuTextDomain::runtime().map_err(crate::cpu_text_error::map_cpu_text)?;
+    let stat = &status.stat;
     // Linux's `proc_pid_status()` emits `VmSize` only when the task has an
     // address space; do not turn an absent MM into a misleading `0 kB` line.
     if let Some(vsize) = stat.vsize {
         // Linux `task_mem()` uses `seq_put_decimal_ull_width(..., 8)`, i.e.
         // a right-aligned decimal field followed by a literal " kB".
-        push_status_line(&mut out, format_args!("VmSize:\t{:>8} kB", vsize / 1024));
+        push_status_line(out, format_args!("VmSize:\t{:>8} kB", vsize / 1024));
     }
-    push_status_line(&mut out, format_args!("Threads:\t{}", stat.num_threads));
-    push_status_line(&mut out, format_args!("SigPnd:\t{:016x}", stat.signal));
-    push_status_line(
-        &mut out,
-        format_args!("ShdPnd:\t{:016x}", status.shared_pending),
-    );
-    push_status_line(&mut out, format_args!("SigBlk:\t{:016x}", stat.blocked));
-    push_status_line(&mut out, format_args!("SigIgn:\t{:016x}", stat.sigignore));
-    push_status_line(&mut out, format_args!("SigCgt:\t{:016x}", stat.sigcatch));
+    push_status_line(out, format_args!("Threads:\t{}", stat.num_threads));
+    push_status_line(out, format_args!("SigPnd:\t{:016x}", stat.signal));
+    push_status_line(out, format_args!("ShdPnd:\t{:016x}", status.shared_pending));
+    push_status_line(out, format_args!("SigBlk:\t{:016x}", stat.blocked));
+    push_status_line(out, format_args!("SigIgn:\t{:016x}", stat.sigignore));
+    push_status_line(out, format_args!("SigCgt:\t{:016x}", stat.sigcatch));
     // Linux `task_cap()` / `task_seccomp()`: capability sets and the sandbox
     // state of the target task, using the kernel's `%016llx` layout. The
     // capability sets are read from the same immutable `cred` the `Uid:`/`Gid:`
     // lines use, so they need no separate snapshot fields.
     let capabilities = status.cred.capabilities();
     push_status_line(
-        &mut out,
+        out,
         format_args!("CapInh:\t{:016x}", capabilities.inheritable().bits()),
     );
     push_status_line(
-        &mut out,
+        out,
         format_args!("CapPrm:\t{:016x}", capabilities.permitted().bits()),
     );
     push_status_line(
-        &mut out,
+        out,
         format_args!("CapEff:\t{:016x}", capabilities.effective().bits()),
     );
     push_status_line(
-        &mut out,
+        out,
         format_args!("CapBnd:\t{:016x}", status.cred.cap_bounding().bits()),
     );
     push_status_line(
-        &mut out,
+        out,
         format_args!("CapAmb:\t{:016x}", status.cred.cap_ambient().bits()),
     );
     push_status_line(
-        &mut out,
+        out,
         format_args!("NoNewPrivs:\t{}", u8::from(status.no_new_privs)),
     );
-    push_status_line(&mut out, format_args!("Seccomp:\t{}", status.seccomp_mode));
+    push_status_line(out, format_args!("Seccomp:\t{}", status.seccomp_mode));
     push_status_line(
-        &mut out,
+        out,
         format_args!("Seccomp_filters:\t{}", status.seccomp_filters),
     );
     // Linux renders these with `%*pb` / `cpumask_pr_args` over the runtime
     // `nr_cpu_ids`, not over the compile-time `NR_CPUS` capacity.
-    push_cpu_line(&mut out, "Cpus_allowed:\t", status.cpumask, &domain, false)?;
-    push_cpu_line(
-        &mut out,
-        "Cpus_allowed_list:\t",
-        status.cpumask,
-        &domain,
-        true,
-    )?;
+    push_cpu_line(out, "Cpus_allowed:\t", status.cpumask, &domain, false)?;
+    push_cpu_line(out, "Cpus_allowed_list:\t", status.cpumask, &domain, true)?;
     // X-Kernel currently models a single memory node and has no mempolicy.
     // Linux parsers expect the mask/list pair, so report that sole node rather
     // than inventing per-task NUMA state.
-    push_status_line(&mut out, format_args!("Mems_allowed:\t1"));
-    push_status_line(&mut out, format_args!("Mems_allowed_list:\t0"));
-    Ok(out)
+    push_status_line(out, format_args!("Mems_allowed:\t1"));
+    push_status_line(out, format_args!("Mems_allowed_list:\t0"));
+    Ok(())
 }
 
 fn push_cpu_line(
@@ -1617,6 +1681,8 @@ impl SimpleDirOps for ThreadDir {
                         Ok(StatusIter {
                             task: task_weak.clone(),
                             observer_ns: observer_ns.clone(),
+                            status: None,
+                            next_record: None,
                         })
                     }
                 }),
