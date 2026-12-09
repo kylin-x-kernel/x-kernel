@@ -100,7 +100,7 @@ fn relations_slot() -> &'static SpinNoPreempt<Option<RelationsLockedCallback>> {
 ///
 /// The callback runs with **preemption disabled** and with the relation spin
 /// locks held. It must never sleep, block, allocate a blocking gate, or call
-/// back into kdevice. Use it only for a bounded atomic handshake; tests that
+/// back into drvcore. Use it only for a bounded atomic handshake; tests that
 /// need to pause a task must use [`install_pause_hook`] instead.
 pub fn install_relations_lock_hook(callback: RelationsLockedCallback) {
     *relations_slot().lock() = Some(callback);

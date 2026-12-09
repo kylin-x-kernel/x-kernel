@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, format, sync::Arc};
 
 use driver_base::{Device, DeviceKind, DriverError};
-use kdevice::{BusTypeId, DeviceDriver, DeviceMatcher, DeviceObject};
+use drvcore::{BusTypeId, DeviceDriver, DeviceMatcher, DeviceObject};
 
 use crate::driver_registry::{BoxedDriver, firmware_specs::BCM2835_SDHCI};
 
@@ -30,7 +30,7 @@ impl DeviceDriver for BcmSdhciDriver {
         &BCM2835_SDHCI
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> driver_base::DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> driver_base::DriverResult<()> {
         match block::bcm2835sdhci::SDHCIDriver::new(crate::resource::resource_provider()) {
             Ok(dev) => {
                 let (index, first_minor) = super::allocate_mmc_disk()?;

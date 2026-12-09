@@ -21,7 +21,7 @@ arrayvec.workspace = true
 unittest = { workspace = true }
 kclass = { workspace = true, features = ["net"] }
 net.workspace = true
-kdevice = { workspace = true }
+drvcore = { workspace = true }
 kirq = { workspace = true }
 khal = { workspace = true }
 ktime_types = { workspace = true }

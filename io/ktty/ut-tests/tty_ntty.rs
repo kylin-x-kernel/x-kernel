@@ -129,7 +129,7 @@ impl CharDevice for RuntimeIo {
     reason = "CG-049-no-std-box-in-kernel-tests: CharDeviceImpl is still a standard Box in the driver runtime API"
 )]
 fn connection(
-    parent: Arc<kdevice::DeviceObject>,
+    parent: Arc<drvcore::DeviceObject>,
     fails: bool,
     boot_port: Option<Arc<SerialPort>>,
 ) -> (Arc<ConsoleConnection>, Arc<AtomicUsize>) {
@@ -200,7 +200,7 @@ fn runtime_errors_return_both_directions_to_the_boot_port() {
 
 #[def_test]
 fn unavailable_runtime_clears_handle_and_uses_boot_port() {
-    use kdevice::{DeviceId, DeviceObject};
+    use drvcore::{DeviceId, DeviceObject};
 
     // This bound device is never published or activated, so the test
     // exercises availability without changing any global device lifecycle.

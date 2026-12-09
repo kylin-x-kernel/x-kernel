@@ -5,7 +5,7 @@
 use alloc::boxed::Box;
 
 use driver_base::{Device, DeviceKind};
-use kdevice::{BusTypeId, CompatibleAliasMatcher, DeviceDriver, DeviceMatcher};
+use drvcore::{BusTypeId, CompatibleAliasMatcher, DeviceDriver, DeviceMatcher};
 
 use crate::driver_registry::BoxedDriver;
 
@@ -32,7 +32,7 @@ impl DeviceDriver for RamdiskDriver {
         &RAMDISK_MATCH
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> driver_base::DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> driver_base::DriverResult<()> {
         // `ramdisk-static` backs the device with a build-time filesystem image
         // (embedded, zero-copy) so it can be mounted as a real root filesystem.
         // Otherwise the device is an empty zero-filled region, useful only for

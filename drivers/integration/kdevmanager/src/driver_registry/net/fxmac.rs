@@ -6,7 +6,7 @@ use alloc::{boxed::Box, sync::Arc};
 
 use axalloc::{UsageKind, global_allocator};
 use driver_base::{DeviceKind, DriverError};
-use kdevice::{BusTypeId, DeviceDriver, DeviceMatcher};
+use drvcore::{BusTypeId, DeviceDriver, DeviceMatcher};
 use khal::mem::PAGE_SIZE_4K;
 
 use crate::driver_registry::{BoxedDriver, firmware_specs::FXMAC};
@@ -63,7 +63,7 @@ impl DeviceDriver for FxmacDriver {
         &FXMAC
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> driver_base::DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> driver_base::DriverResult<()> {
         let device = ctx.device();
         let mmio = crate::first_mmio_resource(device.as_ref()).map_err(|err| {
             log::error!(

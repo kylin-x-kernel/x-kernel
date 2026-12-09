@@ -601,7 +601,7 @@ impl Router {
     #[cfg(unittest)]
     pub(crate) fn remove_device_by_model_id(
         &mut self,
-        id: kdevice::DeviceId,
+        id: drvcore::DeviceId,
     ) -> Option<Vec<NetworkEvent>> {
         let publication = self
             .devices
@@ -616,7 +616,7 @@ impl Router {
     /// so a subscriber can still resolve the interface while processing them.
     pub(crate) fn remove_device_by_publication(
         &mut self,
-        publication: kdevice::PublicationId,
+        publication: drvcore::PublicationId,
     ) -> Option<Vec<NetworkEvent>> {
         let pos = self
             .devices

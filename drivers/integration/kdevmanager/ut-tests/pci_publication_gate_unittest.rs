@@ -16,7 +16,7 @@ use alloc::vec;
 use unittest::{assert_eq, def_test};
 
 use super::*;
-use kdevice::{BusTypeId, DeviceDescSpec, DiscoveryOrigin, ResourceSet};
+use drvcore::{BusTypeId, DeviceDescSpec, DiscoveryOrigin, ResourceSet};
 
 /// Each test resets the shared registry and registers a fresh bus instance:
 /// deterministic isolation without depending on boot-time global state (a
@@ -24,7 +24,7 @@ use kdevice::{BusTypeId, DeviceDescSpec, DiscoveryOrigin, ResourceSet};
 /// brings its own bus up every time).
 fn fixture_bus() -> BusId {
     let (_bus_type, bus) =
-        kdevice::reset_and_setup_platform_bus_for_tests("publication-gate-bus");
+        drvcore::reset_and_setup_platform_bus_for_tests("publication-gate-bus");
     bus.id()
 }
 
@@ -58,7 +58,7 @@ fn pci_spec(bus: BusId, device: u8, vendor: u16, devid: u16) -> DeviceDescSpec {
 /// Register one fixture descriptor; returns its booked pair (object id +
 /// descriptor id) — the shape the gate queues for detachment.
 fn register(spec: DeviceDescSpec) -> BookedObject {
-    let desc = kdevice::device_desc_add(spec).expect("fixture descriptor");
+    let desc = drvcore::device_desc_add(spec).expect("fixture descriptor");
     BookedObject {
         device: desc.device_id(),
         desc: desc.id(),
@@ -198,7 +198,7 @@ fn gate_separates_bus_instances() {
     let bus_other = fixture_bus();
     // Second instance on the SAME (already reset) registry: a fresh fixture
     // reset would wipe the first bus's booking and weaken the assertion.
-    let bus_here = kdevice::register_bus_instance(BusTypeId::PLATFORM, "publication-gate-2").id();
+    let bus_here = drvcore::register_bus_instance(BusTypeId::PLATFORM, "publication-gate-2").id();
     let _on_other_bus = register(pci_spec(bus_other, 1, 0x1AF4, 0x1001));
     let mut here = pci_spec(bus_here, 1, 0x1AF4, 0x1001);
     // same slot address, different bus instance

@@ -6,13 +6,13 @@
 //! arming, and the shared INTx mask helper).
 
 use driver_base::{DeviceKind, DriverError, DriverResult};
-use kdevice::{BusTypeId, DeviceLocation, DeviceObject};
+use drvcore::{BusTypeId, DeviceLocation, DeviceObject};
 
 #[cfg(feature = "virtio-input")]
 use super::input;
 use super::{VirtioBindingData, activate_mmio::activate_virtio_mmio, dispatch_virtio_try_new};
 pub(super) fn activate_virtio_device(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     bus_type: BusTypeId,
     device_kind: DeviceKind,
     vtype: u32,
@@ -32,7 +32,7 @@ pub(super) fn activate_virtio_device(
 }
 
 fn activate_virtio_pci(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     device_kind: DeviceKind,
 ) -> DriverResult<VirtioBindingData> {
     use pci::{DeviceFunction, PciBus};
@@ -55,8 +55,8 @@ fn activate_virtio_pci(
     // the bridge is removed.
     if let Some(bridge) = ctx.parent_supplier() {
         match ctx.add_dependency(bridge)? {
-            kdevice::DependencyResult::Ready => {}
-            kdevice::DependencyResult::Waiting => return Err(DriverError::Deferred),
+            drvcore::DependencyResult::Ready => {}
+            drvcore::DependencyResult::Waiting => return Err(DriverError::Deferred),
         }
     }
 
@@ -171,7 +171,7 @@ fn activate_virtio_pci(
     feature = "virtio-socket"
 ))]
 pub(super) fn arm_pci_intx(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     config: &mut pci::PciConfigAccess,
     bdf: pci::DeviceFunction,
 ) -> DriverResult<()> {
@@ -190,7 +190,7 @@ fn no_interrupt_error(device: &DeviceObject, device_kind: DeviceKind) -> DriverE
     #[cfg(target_arch = "x86_64")]
     {
         match device.intx_route() {
-            Some(kdevice::IntxRouteStatus::NotConnected) => {
+            Some(drvcore::IntxRouteStatus::NotConnected) => {
                 log::warn!(
                     "virtio {device_kind:?} at {:?}: no interrupt and firmware reports no INTx \
                      connection",
@@ -198,14 +198,14 @@ fn no_interrupt_error(device: &DeviceObject, device_kind: DeviceKind) -> DriverE
                 );
                 DriverError::Unsupported
             }
-            Some(kdevice::IntxRouteStatus::Failed) => {
+            Some(drvcore::IntxRouteStatus::Failed) => {
                 log::error!(
                     "virtio {device_kind:?} at {:?}: no interrupt and INTx route resolution failed",
                     device.location()
                 );
                 DriverError::Io
             }
-            Some(kdevice::IntxRouteStatus::Routed) => {
+            Some(drvcore::IntxRouteStatus::Routed) => {
                 log::error!(
                     "virtio {device_kind:?} at {:?}: no interrupt despite a routed INTx resource",
                     device.location()

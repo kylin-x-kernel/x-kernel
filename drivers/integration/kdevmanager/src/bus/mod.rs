@@ -6,11 +6,11 @@
 //!
 //! This module contains concrete discovery implementations and probing glue.
 //! Persistent metadata types (`BusId`, `BusTypeId`, `BusInfo`) stay in
-//! `kdevice` as part of the shared model layer.
+//! `drvcore` as part of the shared model layer.
 
 use driver_base::DriverError;
 use driver_os_api::{IrqResource, IrqRouteDesc, ResResult};
-use kdevice::IrqTrigger;
+use drvcore::IrqTrigger;
 use khal::firmware::devices::FwError;
 #[cfg(any(not(target_arch = "x86_64"), unittest))]
 use pci_base::PciHostBridge;

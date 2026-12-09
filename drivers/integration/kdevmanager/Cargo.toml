@@ -111,7 +111,7 @@ driver_os_api_xkernel = { workspace = true }
 driver_base = { workspace = true }
 karch = { workspace = true }
 kclass = { workspace = true }
-kdevice = { workspace = true }
+drvcore = { workspace = true }
 kdevice_uevent = { workspace = true, optional = true }
 kworkng.workspace = true
 block = { workspace = true, optional = true }

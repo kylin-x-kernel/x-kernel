@@ -22,7 +22,7 @@ use alloc::{
 use driver_base::DriverResult;
 #[cfg(not(target_arch = "x86_64"))]
 use driver_os_api::IrqOp;
-use kdevice::{
+use drvcore::{
     ActiveDeviceAdoption, BusId, BusTypeId, DeviceDriver, DeviceId, DeviceIdentity, DeviceKind,
     DeviceLocation, DeviceMatcher, DiscoveryOrigin, DriverObject, IoPortRange, MmioRegion,
     NeverMatcher, PciIdentity, PlatformIdentity, ResourceDesc, ResourceSet,
@@ -70,10 +70,10 @@ enum PublicationDecision {
 
 /// Decide publication from the registry snapshot; pure reads, no mutation,
 /// safe under the bus lock. Removal work is deferred by the caller.
-fn publication_decision(spec: &kdevice::DeviceDescSpec) -> PublicationDecision {
+fn publication_decision(spec: &drvcore::DeviceDescSpec) -> PublicationDecision {
     let mut same: Vec<BookedObject> = Vec::new();
     let mut other: Vec<BookedObject> = Vec::new();
-    for desc in kdevice::device_descs_snapshot() {
+    for desc in drvcore::device_descs_snapshot() {
         if desc.bus_id() != spec.bus_id || desc.location() != spec.location {
             continue;
         }
@@ -195,9 +195,9 @@ fn report_slot(
 /// through firmware-described ECAM, not through itself), so the driver is
 /// declared on [`BusTypeId::PLATFORM`]. It is never matched against
 /// descriptors ([`NeverMatcher`]); the PCI backend adopts it directly via
-/// [`kdevice::adopt_active_device`] so the host bridge appears in the device
+/// [`drvcore::adopt_active_device`] so the host bridge appears in the device
 /// tree as the parent of every endpoint the backend enumerates, while the
-/// PCI [`kdevice::BusInstance`] records it as its `controller`.
+/// PCI [`drvcore::BusInstance`] records it as its `controller`.
 struct PciHostDriver;
 
 impl DeviceDriver for PciHostDriver {
@@ -225,7 +225,7 @@ impl DeviceDriver for PciHostDriver {
         &NeverMatcher
     }
 
-    fn probe_device(&self, _ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, _ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         Ok(())
     }
 }
@@ -235,7 +235,7 @@ static PCI_HOST_DRIVER: LazyInit<Arc<DriverObject>> = LazyInit::new();
 
 fn pci_host_driver() -> Arc<DriverObject> {
     PCI_HOST_DRIVER.call_once(|| {
-        kdevice::register_driver_object(kdevice::BoxedDriver::new_adoptable(PciHostDriver))
+        drvcore::register_driver_object(drvcore::BoxedDriver::new_adoptable(PciHostDriver))
     });
     PCI_HOST_DRIVER.clone()
 }
@@ -243,7 +243,7 @@ fn pci_host_driver() -> Arc<DriverObject> {
 /// Synthetic driver representing a PCI-to-PCI bridge.
 ///
 /// Like the host bridge, a PCI-to-PCI bridge is adopted directly by the
-/// backend (via [`kdevice::adopt_active_device`]) rather than matched
+/// backend (via [`drvcore::adopt_active_device`]) rather than matched
 /// through the normal probe pipeline. It uses [`NeverMatcher`] so no
 /// endpoint driver will accidentally bind to it.
 ///
@@ -270,7 +270,7 @@ impl DeviceDriver for PciBridgeDriver {
         &NeverMatcher
     }
 
-    fn probe_device(&self, _ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, _ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         Ok(())
     }
 }
@@ -280,7 +280,7 @@ static PCI_BRIDGE_DRIVER: LazyInit<Arc<DriverObject>> = LazyInit::new();
 
 fn pci_bridge_driver() -> Arc<DriverObject> {
     PCI_BRIDGE_DRIVER.call_once(|| {
-        kdevice::register_driver_object(kdevice::BoxedDriver::new_adoptable(PciBridgeDriver))
+        drvcore::register_driver_object(drvcore::BoxedDriver::new_adoptable(PciBridgeDriver))
     });
     PCI_BRIDGE_DRIVER.clone()
 }
@@ -409,9 +409,9 @@ impl BusBackend for PciBackend {
         // back to a parentless endpoint layout rather than abort enumeration
         // — endpoints still need to be discovered for the system to boot.
         let host_platform_bus_name = "platform";
-        let host_parent: Option<DeviceId> = match kdevice::find_bus_by_name(host_platform_bus_name)
+        let host_parent: Option<DeviceId> = match drvcore::find_bus_by_name(host_platform_bus_name)
         {
-            Some(platform_bus) => match kdevice::adopt_active_device(ActiveDeviceAdoption {
+            Some(platform_bus) => match drvcore::adopt_active_device(ActiveDeviceAdoption {
                 bus_id: platform_bus.id(),
                 parent: None,
                 location: DeviceLocation::Bridge { domain: 0 },
@@ -431,7 +431,7 @@ impl BusBackend for PciBackend {
             }) {
                 Ok(host) => {
                     host.set_child_bus(Some(bus_id));
-                    if let Some(pci_bus) = kdevice::find_bus(bus_id) {
+                    if let Some(pci_bus) = drvcore::find_bus(bus_id) {
                         pci_bus.set_controller(Some(host.clone()));
                     }
                     Some(host.id())
@@ -510,7 +510,7 @@ impl BusBackend for PciBackend {
         // bus_nr 0 belongs to the root PCI bus.
         bus_id_map.insert(0, bus_id);
         for bridge in &bridges {
-            match kdevice::adopt_active_device(ActiveDeviceAdoption {
+            match drvcore::adopt_active_device(ActiveDeviceAdoption {
                 bus_id,
                 parent: host_parent,
                 location: DeviceLocation::Pci {
@@ -555,7 +555,7 @@ impl BusBackend for PciBackend {
                         let child_id = match self.child_buses.get(&bridge.secondary_bus) {
                             Some(id) => *id,
                             None => {
-                                let secondary_bus = kdevice::register_bus_instance(
+                                let secondary_bus = drvcore::register_bus_instance(
                                     BusTypeId::PCI,
                                     // Leak a small string; bus names are
                                     // static in the current model.
@@ -618,7 +618,7 @@ impl BusBackend for PciBackend {
                     report_slot(context, key_bus, bridge.bdf, config);
                 }
             }
-            for desc in kdevice::device_descs_snapshot() {
+            for desc in drvcore::device_descs_snapshot() {
                 let DeviceLocation::Pci {
                     bus,
                     device,
@@ -728,7 +728,7 @@ impl BusBackend for PciBackend {
             let intx = match super::intx::resolve(config, bdf, origin) {
                 Ok(mapped) => {
                     resources.push(ResourceDesc::Irq(mapped));
-                    Some(kdevice::IntxRouteStatus::Routed)
+                    Some(drvcore::IntxRouteStatus::Routed)
                 }
                 Err(status) => Some(status),
             };
@@ -776,7 +776,7 @@ impl BusBackend for PciBackend {
                 pci_device_id_to_virtio_type(dev_info.device_id),
             ) {
                 (VIRTIO_PCI_VENDOR_ID, Some(device_type)) => {
-                    Some(kdevice::TransportInfo::Virtio { device_type })
+                    Some(drvcore::TransportInfo::Virtio { device_type })
                 }
                 _ => None,
             };
@@ -793,7 +793,7 @@ impl BusBackend for PciBackend {
             // device-scoped backend is the only path. `None` here means the
             // firmware read failed (the resolver never guesses); the glue
             // then refuses the load by name — no fallback backend is built.
-            let spec = kdevice::DeviceDescSpec {
+            let spec = drvcore::DeviceDescSpec {
                 bus_id: ep_bus,
                 parent,
                 location,

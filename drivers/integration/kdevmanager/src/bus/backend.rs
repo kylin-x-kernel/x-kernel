@@ -9,7 +9,7 @@
 //! can coexist at runtime, replacing the previous compile-time bus selection.
 
 use driver_base::DriverResult;
-use kdevice::{BusId, BusTypeId};
+use drvcore::{BusId, BusTypeId};
 
 use crate::enumeration::EnumerationContext;
 
@@ -90,8 +90,8 @@ pub trait BusBackend: Send {
     fn pci_driver_handles(
         &self,
     ) -> Option<(
-        alloc::sync::Arc<kdevice::DriverObject>,
-        alloc::sync::Arc<kdevice::DriverObject>,
+        alloc::sync::Arc<drvcore::DriverObject>,
+        alloc::sync::Arc<drvcore::DriverObject>,
     )> {
         None
     }

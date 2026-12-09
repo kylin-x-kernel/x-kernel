@@ -28,7 +28,7 @@ documented publish/query/subscribe API.
 │  │   trait delegation       │
 │  ├─ Event bridge dispatch   │
 │  └─ DeviceNode metadata     │
-│      handoff to kdevice     │
+│      handoff to drvcore     │
 │                             │
 │ (no unsafe boundary in      │
 │  kclass — see below)        │
@@ -41,13 +41,13 @@ documented publish/query/subscribe API.
 
 - `kclass` trusts `kdevmanager` to have finished the driver probe before
   calling `publish_<class>()`, with a live descriptor binding and the driver
-  match validated by `kdevice`. Publication captures that exact
+  match validated by `drvcore`. Publication captures that exact
   `BindingRef` through the `ProbeContext`; the capture alone
   is not a publication permission, and the caller must already hold the
   descriptor binding lock because it is in the probe write context.
 - `kclass` trusts the runtime trait object to be `Send + Sync` and
   internally concurrency-safe.
-- `kclass` trusts `kdevice` to dispatch `Activated` / `Removed` /
+- `kclass` trusts `drvcore` to dispatch `Activated` / `Removed` /
   `BindingRetired` events in the correct order, and to report node ownership
   truthfully through `NodeRemoval`. `BindingRetired` names only the device ID;
   `kclass` matches the exact captured binding itself and never retires an
@@ -94,15 +94,15 @@ from:
 
 - **kdevmanager publish input**: the driver-supplied
   `parent: Arc<DeviceObject>` and `runtime: T`. kclass assumes `parent`
-  went through the full `kdevice` probe pipeline — driver matching
-  validated, `parent.state` transitions protected by `kdevice` internal
+  went through the full `drvcore` probe pipeline — driver matching
+  validated, `parent.state` transitions protected by `drvcore` internal
   locks.
 - **Event bridge**: the arrival order of `Activated` / `Removed` /
-  `BindingRetired` events dispatched by `kdevice`. kclass trusts kdevice to
+  `BindingRetired` events dispatched by `drvcore`. kclass trusts drvcore to
   dispatch only after state transitions complete; it does not trust the ID
   alone and re-checks the captured binding.
 - **Device-node metadata**: active input and display runtimes supply immutable
-  class metadata to `kdevice`. The node registry validates class capacity and
+  class metadata to `drvcore`. The node registry validates class capacity and
   owns index, major/minor, and `devname` assignment. Binding-owned nodes are
   registered and revoked by exact `BindingRef`, so a replacement binding
   cannot revoke the previous instance's node.
@@ -221,7 +221,7 @@ by a `PageRef` RAII allocation that lives for the kernel lifetime).
 
 | ID | Threat | Impact | Trigger | Existing control |
 |------|----------|----------|----------|----------|
-| T-02 | Event bridge fires before `kdevice` is initialized | High | `ensure_event_bridge` called before `kdevice::init_device_registry` | kdevmanager runs `init_device_registry` before any `publish_*`; the `ACTIVATION_BRIDGE` lazy init fires at first publish |
+| T-02 | Event bridge fires before `drvcore` is initialized | High | `ensure_event_bridge` called before `drvcore::init_device_registry` | kdevmanager runs `init_device_registry` before any `publish_*`; the `ACTIVATION_BRIDGE` lazy init fires at first publish |
 | T-03 | Publish race loses or duplicates a device | Medium | Concurrent publish of the same device/binding | `SpinNoPreempt` serializes by `PublicationId`; same device siblings are allowed and independently revocable |
 | T-04 | A subscriber callback panics, skipping later subscribers | Medium | One callback panics inside the notification `for` loop | Callbacks run outside `catch_unwind`; currently no unwind protection — subscriber quality is relied upon |
 | T-05 | `with()` on a removed `ClassDevice` reaches freed runtime | Medium | Runtime trait object dropped before `ClassDeviceInner` | All `ClassDeviceInner` fields (including runtime) drop together; `Arc` counting delays drop until all references are gone |
@@ -253,7 +253,7 @@ Impact levels:
 | F-06 | `devices()` returns a very large `Vec` | Many devices active at once | Allocation may fail | Allocation failure reaches the global allocation error handler instead of returning (no OOM handling) | 4 | `collect()` is infallible; kclass has no recovery path |
 | F-07 | Duplicate publish | Driver bypasses the normal remove/add lifecycle | publish returns `AlreadyExists` | New runtime not visible | 4 | Class-specific publish is rolled back; the resident object is kept |
 | F-08 | Missing input metadata | Non-input class does not override `class_metadata` | `physical_location()` / `unique_id()` return empty strings | Input device identity incomplete | 4 | `ClassRuntimeMetadata` default returns `empty()`; the input class overrides explicitly |
-| F-09 | Device-node allocation fails | The fixed class index range is exhausted | No `/dev` or `/sys` projection is created for the runtime | Linux-compatible discovery is unavailable for that device | 3 | kdevice returns an error; kclass logs it and still notifies typed class consumers |
+| F-09 | Device-node allocation fails | The fixed class index range is exhausted | No `/dev` or `/sys` projection is created for the runtime | Linux-compatible discovery is unavailable for that device | 3 | drvcore returns an error; kclass logs it and still notifies typed class consumers |
 | F-10 | Deferred node removal never completes | Node implementation loses/drops callback | Publication stays `Revoking` | No wrong publication is published; second revoke returns Deferred | 2 | Callback is registered before `Deferred`; failure is logged |
 | F-11 | Revocation executor fails on foreign node | `NodeRemoval::NotOwner` | `RevokeFailed` | Publication hidden; retry possible | 3 | No unpublish/remove on failure; state transitions to retryable `RevokeFailed` |
 | F-12 | Foreign node owner during removal | A stale binding tries to revoke a node owned by the new binding | `NotOwner` | The new binding keeps its projection; the stale entry is not retired by this call | 3 | kclass logs `NotOwner` and returns `BadState`; it never falls back to ID-only revocation |

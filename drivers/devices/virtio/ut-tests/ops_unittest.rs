@@ -578,7 +578,7 @@ fn short_device_report_retires_chain_exactly_once() {
 fn ring_leak_sentinel_lives_in_del_vqs() {
     // Existence pin (c4 review: a grep-blind reviewer and a misfired
     // sensor are the same failure; the sentinel must be CHECKED, not
-    // assumed). Static-shape family (precedent: the kdevice ledger
+    // assumed). Static-shape family (precedent: the drvcore ledger
     // critical-section pin): read the real source, assert the warning
     // string is present AS A CONTIGUOUS, GREPPABLE LITERAL (multi-line
     // string continuations defeat grep — that exact mistake motivated

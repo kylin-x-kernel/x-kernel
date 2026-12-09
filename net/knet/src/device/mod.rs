@@ -194,12 +194,12 @@ pub(crate) trait NetDevice: Send + Sync {
 
     /// Device-model ID for driver-backed devices.
     #[cfg(unittest)]
-    fn device_id(&self) -> Option<kdevice::DeviceId> {
+    fn device_id(&self) -> Option<drvcore::DeviceId> {
         None
     }
 
     /// Exact class publication identity for driver-backed devices.
-    fn publication_id(&self) -> Option<kdevice::PublicationId> {
+    fn publication_id(&self) -> Option<drvcore::PublicationId> {
         None
     }
 

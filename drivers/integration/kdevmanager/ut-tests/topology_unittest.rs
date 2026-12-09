@@ -5,7 +5,7 @@
 //! Cross-task topology and registration interleavings.
 //!
 //! These tests need real kernel tasks (`ktask`) and therefore live in
-//! `kdevmanager`; `kdevice` itself has no task-layer dependency. Every pause uses
+//! `kdevmanager`; `drvcore` itself has no task-layer dependency. Every pause uses
 //! either a blocking yield gate in a task context (pause hooks) or a bounded
 //! atomic handshake while relation spinlocks are held (relations-lock hook).
 
@@ -13,8 +13,8 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use driver_base::DriverError;
-use kdevice::test_hooks::{self, BindingPause};
-use kdevice::{
+use drvcore::test_hooks::{self, BindingPause};
+use drvcore::{
     self, BusInstance, DeviceDescId, DeviceDescSpec, DeviceId, DeviceIdentity,
     DeviceLocation, DiscoveryOrigin, PlatformIdentity, ProbeOutcome, ResourceSet, device_desc_add,
     find_device, probe_device_desc, unregister_device_desc,
@@ -25,7 +25,7 @@ use unittest::{assert, assert_eq, def_test};
 fn setup() -> Arc<BusInstance> {
     test_hooks::clear_pause_hook();
     test_hooks::clear_relations_lock_hook();
-    kdevice::reset_and_setup_platform_bus_for_tests("topology-thread-bus").1
+    drvcore::reset_and_setup_platform_bus_for_tests("topology-thread-bus").1
 }
 
 fn desc(bus: &BusInstance, location: u16, parent: Option<DeviceId>) -> DeviceDescSpec {
@@ -105,7 +105,7 @@ impl Gate {
 }
 
 fn desc_id_for_device(device_id: DeviceId) -> Option<DeviceDescId> {
-    kdevice::device_descs_snapshot()
+    drvcore::device_descs_snapshot()
         .into_iter()
         .find(|desc| desc.device_id() == device_id)
         .map(|desc| desc.id())
@@ -180,7 +180,7 @@ fn test_probe_waits_for_registration_binding_lock() -> unittest::TestResult {
 }
 
 fn desc_spec_for(
-    bus_id: kdevice::BusId,
+    bus_id: drvcore::BusId,
     location: u16,
     parent: Option<DeviceId>,
 ) -> DeviceDescSpec {
@@ -314,7 +314,7 @@ fn test_parent_unregister_before_initial_link_is_rolled_back() -> unittest::Test
 
 /// Locate the child registered under `parent` via the public descriptor view.
 fn find_device_by_parent(parent: DeviceId) -> Option<DeviceId> {
-    kdevice::device_descs_snapshot()
+    drvcore::device_descs_snapshot()
         .into_iter()
         .find(|desc| desc.parent() == Some(parent))
         .map(|desc| desc.device_id())
@@ -466,7 +466,7 @@ fn test_stale_parent_cleanup_preserves_new_parent() -> unittest::TestResult {
     let paused = wait_for(&gate.reached);
 
     // Re-parent while the old parent's cleanup snapshot is still pending.
-    let reparent = kdevice::attach_device_parent(new_parent.device_id(), child.device_id());
+    let reparent = drvcore::attach_device_parent(new_parent.device_id(), child.device_id());
 
     gate.release.store(true, Ordering::SeqCst);
     let joined = unregister.join();
@@ -523,7 +523,7 @@ fn test_failed_reparent_restores_previous_parent() -> unittest::TestResult {
 
     let new_desc_id = new_parent.id();
     let attach = spawn("reparent-child", move || {
-        let _ = kdevice::attach_device_parent(new_parent_id, child_id);
+        let _ = drvcore::attach_device_parent(new_parent_id, child_id);
     });
     let paused = wait_for(&gate.reached);
 
@@ -586,7 +586,7 @@ fn test_failed_reparent_restores_previous_parent_after_link() -> unittest::TestR
 
     let new_desc_id = new_parent.id();
     let attach = spawn("reparent-child-after-link", move || {
-        let _ = kdevice::attach_device_parent(new_parent_id, child_id);
+        let _ = drvcore::attach_device_parent(new_parent_id, child_id);
     });
     let paused = wait_for(&gate.reached);
 
@@ -643,7 +643,7 @@ fn test_explicit_attach_detach_serialized_by_child_lock() -> unittest::TestResul
     let parent_id = parent.device_id();
     let child_id = child.device_id();
     let attach = spawn("attach-child", move || {
-        kdevice::attach_device_parent(parent_id, child_id).unwrap();
+        drvcore::attach_device_parent(parent_id, child_id).unwrap();
     });
     let paused = wait_for(&gate.reached);
     if !paused {
@@ -655,7 +655,7 @@ fn test_explicit_attach_detach_serialized_by_child_lock() -> unittest::TestResul
     }
 
     let detach = spawn("detach-child", move || {
-        kdevice::detach_device_parent(child_id).unwrap();
+        drvcore::detach_device_parent(child_id).unwrap();
     });
     let detach_blocked = wait_until_blocked(&detach);
 
@@ -740,14 +740,14 @@ fn test_opposite_direction_attach_is_serialized_by_id_order() -> unittest::TestR
     let first_results = results.clone();
     let task_one = spawn("attach-b-under-a", move || {
         first.fetch_or(1, Ordering::SeqCst);
-        let result = kdevice::attach_device_parent(b_id, a_id);
+        let result = drvcore::attach_device_parent(b_id, a_id);
         first_results.lock().push(result);
     });
     let second = started.clone();
     let second_results = results.clone();
     let task_two = spawn("attach-a-under-b", move || {
         second.fetch_or(2, Ordering::SeqCst);
-        let result = kdevice::attach_device_parent(a_id, b_id);
+        let result = drvcore::attach_device_parent(a_id, b_id);
         second_results.lock().push(result);
     });
     let task_one_joined = task_one.join();

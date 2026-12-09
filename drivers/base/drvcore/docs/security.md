@@ -1,8 +1,8 @@
-# kdevice — Security And Reliability
+# drvcore — Security And Reliability
 
 ## Scope
 
-This analysis covers the entire `kdevice` crate: `src/lib.rs`,
+This analysis covers the entire `drvcore` crate: `src/lib.rs`,
 `src/bus/`, `src/device/`, `src/device_node.rs`, `src/driver/`,
 `src/lifecycle/`, `src/registry/`, `src/topology/`, and `ut-tests/`. No modules are excluded; all
 state machines and locks are reachable from the lifecycle API audited
@@ -18,7 +18,7 @@ below.
          │ lifecycle APIs            │ query / snapshot
          ▼                           ▼
 ┌─────────────────────────────────────────────┐
-│ kdevice                                     │
+│ drvcore                                     │
 │                                             │
 │ safe Rust except the audited deferred bridge │
 │                                             │
@@ -40,33 +40,33 @@ below.
     kclass (event subscriber)
 ```
 
-- `kdevice` trusts callers (`kdevmanager`) to implement the `DeviceDriver`
+- `drvcore` trusts callers (`kdevmanager`) to implement the `DeviceDriver`
   trait correctly — in particular that `probe_device` finishes device
   initialization on success and leaks nothing on failure.
-- `kdevice` trusts callers to follow the lock-ordering rules (no registry
+- `drvcore` trusts callers to follow the lock-ordering rules (no registry
   callbacks while holding a per-object lock).
-- `kdevice` trusts subscriber callbacks not to call driver-core mutators
+- `drvcore` trusts subscriber callbacks not to call driver-core mutators
   (subscriber contract).
-- `kdevice` trusts `kclass` to register device nodes only for active runtime
+- `drvcore` trusts `kclass` to register device nodes only for active runtime
   capabilities and to provide bounded, driver-derived class metadata.
 - `PublicationId` is only an identity, never a capability or revocation
   permission. Device-node cleanup is authorized by the exact
   `DeviceNodeKey(DeviceId, PublicationId)` plus the captured `BindingRef`; a
   stale cleanup cannot match a newer owner. The `PublicationId` allocator is
   monotonic and fails closed at `u64::MAX`.
-- `kdevice` trusts the firmware backends behind `FwNodeOps<'static>` to keep
+- `drvcore` trusts the firmware backends behind `FwNodeOps<'static>` to keep
   their storage alive for the kernel lifetime and to answer only for handles
   they issued. In fallible queries an unknown handle must surface as
   `FwError::InvalidNode`, not as memory unsafety; infallible accessors such as
   `name` and `parent` return `None`. The handle itself is opaque to
-  `kdevice`.
-- `kdevice` is called only from process/task context (it uses no
+  `drvcore`.
+- `drvcore` is called only from process/task context (it uses no
   IRQ-safe locks). Firmware-node queries are also normal-context operations;
   the contract does not make backends interrupt-safe.
 
 ## External Boundaries / Attack Surface
 
-`kdevice` is a pure in-memory data-structure layer that never touches
+`drvcore` is a pure in-memory data-structure layer that never touches
 hardware, firmware, or network input. Its safety boundaries are:
 
 - **Concurrency correctness**: multiple CPUs reach DeviceRegistry /
@@ -76,7 +76,7 @@ hardware, firmware, or network input. Its safety boundaries are:
 - **State machine integrity**: `DeviceState` transition correctness
   underpins the whole device model. An illegal transition (Removing →
   Active) could produce use-after-free.
-- **Subscriber callback safety**: subscribers run outside kdevice locks,
+- **Subscriber callback safety**: subscribers run outside drvcore locks,
   but a callback violating the contract (calling a driver-core mutator)
   could deadlock or corrupt state.
 - **Device-node projection integrity**: devfs and sysfs trust one
@@ -208,7 +208,7 @@ The unsafe surface is limited to:
     callbacks cannot observe remove before add.
 14. **Firmware-node handles are borrowed, not owned**: `FwNode<'static>` is a
     `Copy` handle containing the backend `FwNodeOps` reference and a
-    backend-local id. `kdevice` copies it descriptor → object and never
+    backend-local id. `drvcore` copies it descriptor → object and never
     dereferences backend storage. The `'static` bound prevents storing a
     short-lived backend borrow, but it does not detect a deliberately leaked
     runtime backend; publication policy must restrict nodes to boot-static
@@ -297,7 +297,7 @@ The unsafe surface is limited to:
 | T-10 | `DeviceRecord` groups disagree with each other or the live object | Low | Binding metadata and relations are sampled at different instants; lifecycle is another atomic read | `record_snapshot()` samples binding metadata as one group and relations as another; immutable facts are copied verbatim. The contract is a grouped, non-transactional snapshot, and audited consumers use individual fields only for diagnostics/filtering |
 | T-11 | Device/bus objects leak after unregister | Medium | A registry entry, topology edge, or handle keeps the object reachable | Relations store ids only, so there are no parent↔child `Arc` cycles. Unregister removes the registry entry and conditionally clears topology; external `Arc` handles delay object drop but never make it current. Controller↔bus `set_child_bus`/`set_controller` remain backend-managed |
 | T-12 | A class index or core ID is reused before projections remove the old node | Medium — stale files or operations could collide with a replacement node | Hot-unplug races a new device in the same class | Removing nodes remain in the registry and unavailable; same-ID registration returns `ResourceBusy`, and the index is released only after `Removed` callbacks return |
-| T-13 | Filesystem projections disagree about device identity | Medium — `/dev` and `/sys` could describe different devices | A consumer independently derives names or numbers | `DeviceNode` is the single immutable source consumed by both devfs and sysfs; allocation templates are private to kdevice |
+| T-13 | Filesystem projections disagree about device identity | Medium — `/dev` and `/sys` could describe different devices | A consumer independently derives names or numbers | `DeviceNode` is the single immutable source consumed by both devfs and sysfs; allocation templates are private to drvcore |
 | T-14 | Concurrent registration and removal invert add/remove events | Medium — listeners retain a ghost node after observing remove followed by add | Removal begins after registry insertion but before add callbacks finish | Publishing transitions to `RemovePending`; the add-publishing thread emits add first, then performs the complete ordered removal sequence |
 | T-15 | A stale or invalid firmware-node handle reaches a probe | Medium — probe reads another node or fails late | Backend-local ids are reused or a descriptor outlives its backend | `FwNode` equality includes the backend pointer; fallible backend queries must return `FwError::InvalidNode` for unknown ids (infallible name/parent accessors return `None`); the `'static` type bound keeps boot backends alive for the kernel lifetime |
 | T-16 | Remove races a probe/adoption and tears down the new identity | High — new device loses its bus/driver relations or a half-removed object is rebound | Remove waits for the binding lock, then a binder acquires it before teardown completes | Remove holds the descriptor binding lock from the commit point through `Removed`; a binder waits, rechecks, and only then sees `Pending` |
@@ -325,7 +325,7 @@ Impact levels:
 | F-02 | Probe cannot create a DeviceObject | `Arc::new` / `Vec` allocation fails (OOM) | Probe fails; descriptor requeued | Device may activate on a later reprobe | 3 | OOM is not handled today (`#![no_std]`); an OOM hook may come later |
 | F-03 | `begin_removing` CAS loop starves | Other threads keep mutating lifecycle; CAS keeps failing | That remove is delayed | Device removal delayed | 4 | `compare_exchange_weak` + retry loop; the race window is tiny |
 | F-04 | `driver.remove()` panics in the remove path | Driver remove implementation bug | Removal aborted mid-way | Device stuck in Removing, never fully cleaned | 2 | No `catch_unwind` today; driver remove quality relied upon |
-| F-05 | Allocation fails inside a subscriber callback | `Arc::new` OOM in callback | Depends on the callback | Possible panic or silently lost event | 3 | kdevice allocates nothing in callbacks; OOM handling belongs to the subscriber |
+| F-05 | Allocation fails inside a subscriber callback | `Arc::new` OOM in callback | Depends on the callback | Possible panic or silently lost event | 3 | drvcore allocates nothing in callbacks; OOM handling belongs to the subscriber |
 | F-06 | `device_records_snapshot` memory pressure with many devices | Thousands of active devices require a large `Vec` | Slower snapshot; possible OOM | Affects snapshot consumers (e.g. /proc reads) | 4 | The BTreeMap iterator yields records in id order; callers can paginate |
 | F-07 | Same DeviceId added twice | Two adoptions reusing an id | The second `add_device` replaces the first entry | The old DeviceObject may drop while external `Arc` holders persist | 4 | The id allocator is monotonic; adoption allocates a fresh id every time |
 | F-08 | `desc.parent` points at a removed parent | Parent device removed before the child is published | `attach_device_parent` runs after publish; parent may be gone | Child has no parent; device tree incomplete | 4 | `attach_device_parent` failure logs a warning and does not block child activation |
@@ -390,7 +390,7 @@ Severity levels:
 
 ## Privacy Analysis
 
-`kdevice` handles device identity data (`DeviceIdentity`: PCI
+`drvcore` handles device identity data (`DeviceIdentity`: PCI
 vendor/device ID/class, platform alias/firmware_id), bus topology
 (`DeviceLocation`, `BusInfo`), device metadata (`DeviceRecord`), and
 Linux-facing device-node identity and input capability metadata, visible
@@ -456,7 +456,7 @@ When modifying this module, verify:
 - Discovery fields are carried by `DeviceDescSpec` and copied descriptor →
   object → probe explicitly; do not reintroduce a second registration entry or
   a re-lookup of firmware data inside probe.
-- Device-node names and numbers remain private allocation policy in kdevice;
+- Device-node names and numbers remain private allocation policy in drvcore;
   projection crates consume `DeviceNode` without reassigning identity.
 - Node removal keeps the class index reserved until every projection callback
   returns.

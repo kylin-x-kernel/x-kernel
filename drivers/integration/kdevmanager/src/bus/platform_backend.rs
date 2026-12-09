@@ -14,7 +14,7 @@
 
 use driver_base::DriverResult;
 use driver_os_api::{DmaInfo, IrqOp, IrqResource};
-use kdevice::{
+use drvcore::{
     BusId, BusTypeId, DeviceIdentity, DeviceLocation, DiscoveryOrigin, MmioRegion,
     PlatformIdentity, ResourceDesc, ResourceSet,
 };
@@ -67,7 +67,7 @@ impl PlatformBackend {
         resources: ResourceSet,
     ) -> DriverResult<()> {
         context
-            .register_device(kdevice::DeviceDescSpec {
+            .register_device(drvcore::DeviceDescSpec {
                 bus_id,
                 parent: None,
                 location,
@@ -97,7 +97,7 @@ impl BusBackend for PlatformBackend {
     /// for hardware that is already registered (the default trait rescan
     /// would mint exactly the duplicate books M4-R4 was convened to fix).
     /// Retry of deferred probes does not ride this path — it runs through
-    /// the descriptor's own deferred machinery (`kdevice::DeferredExecutor`
+    /// the descriptor's own deferred machinery (`drvcore::DeferredExecutor`
     /// installed by `deferred.rs`), so nothing is lost by not re-enumerating.
     fn rescan(&mut self, _context: &mut EnumerationContext, _bus_id: BusId) -> DriverResult {
         Ok(())
@@ -193,7 +193,7 @@ impl PlatformBackend {
             let function_location = DeviceLocation::FirmwareNode {
                 id: self.id_alloc.alloc()?,
             };
-            let transport_spec = kdevice::DeviceDescSpec {
+            let transport_spec = drvcore::DeviceDescSpec {
                 bus_id,
                 parent: None,
                 location: DeviceLocation::Mmio {
@@ -213,15 +213,15 @@ impl PlatformBackend {
             };
             let transport = context.register_device(transport_spec)?;
             let Some(transport_device) =
-                kdevice::find_device_desc(transport).map(|desc| desc.device_id())
+                drvcore::find_device_desc(transport).map(|desc| desc.device_id())
             else {
                 // Unreachable in practice: descriptor registration publishes
                 // the descriptor before returning its id. Roll back anyway so
                 // no error path can leave a half pair behind.
-                let _ = kdevice::unregister_device_desc(transport);
+                let _ = drvcore::unregister_device_desc(transport);
                 return Err(driver_base::DriverError::BadState);
             };
-            let function_spec = kdevice::DeviceDescSpec {
+            let function_spec = drvcore::DeviceDescSpec {
                 bus_id,
                 parent: Some(transport_device),
                 location: function_location,
@@ -237,13 +237,13 @@ impl PlatformBackend {
                 firmware_node: Some(dev.node),
             };
             if let Err(error) = context.register_device(function_spec) {
-                let _ = kdevice::unregister_device_desc(transport);
+                let _ = drvcore::unregister_device_desc(transport);
                 return Err(error);
             }
             return Ok(());
         }
 
-        let spec = kdevice::DeviceDescSpec {
+        let spec = drvcore::DeviceDescSpec {
             bus_id,
             parent: None,
             location,
@@ -275,7 +275,7 @@ impl PlatformBackend {
     ) -> DriverResult {
         let mut first_error = None;
 
-        let firmware_specs = kdevice::firmware_match_specs_for_bus_type(BusTypeId::PLATFORM);
+        let firmware_specs = drvcore::firmware_match_specs_for_bus_type(BusTypeId::PLATFORM);
         #[cfg(feature = "any_firmware_driver")]
         debug_assert!(
             !firmware_specs.is_empty(),
@@ -398,7 +398,7 @@ impl PlatformBackend {
         // this alias and reuses the port printk already drives.
         #[cfg(feature = "serial-ns16550-ioport")]
         {
-            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
+            use drvcore::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
             Self::register_static_device(
                 context,
                 bus_id,
@@ -416,7 +416,7 @@ impl PlatformBackend {
         // --- ramdisk ---
         #[cfg(feature = "ramdisk")]
         {
-            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
+            use drvcore::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
             Self::register_static_device(
                 context,
                 bus_id,
@@ -437,7 +437,7 @@ impl PlatformBackend {
         // to own its node; this static device is that binding.
         #[cfg(feature = "rknpu")]
         {
-            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
+            use drvcore::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
             Self::register_static_device(
                 context,
                 bus_id,
@@ -458,7 +458,7 @@ impl PlatformBackend {
         // --- AHCI ---
         #[cfg(feature = "ahci")]
         if !firmware_present {
-            use kdevice::{
+            use drvcore::{
                 DeviceIdentity, DeviceLocation, MmioRegion, PlatformIdentity, ResourceDesc,
             };
             use smallvec::smallvec;
@@ -485,7 +485,7 @@ impl PlatformBackend {
         // --- bcm2835-sdhci ---
         #[cfg(feature = "bcm2835-sdhci")]
         if !firmware_present {
-            use kdevice::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
+            use drvcore::{DeviceIdentity, DeviceLocation, PlatformIdentity, ResourceSet};
 
             use crate::driver_registry::firmware_specs::BCM2835_SDHCI;
             Self::register_static_device(
@@ -505,7 +505,7 @@ impl PlatformBackend {
         // --- sdmmc ---
         #[cfg(feature = "sdmmc")]
         if !firmware_present {
-            use kdevice::{
+            use drvcore::{
                 DeviceIdentity, DeviceLocation, MmioRegion, PlatformIdentity, ResourceDesc,
             };
             use smallvec::smallvec;

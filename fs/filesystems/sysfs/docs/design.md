@@ -36,7 +36,7 @@ attributes are read-only; hardware DeviceNode uevent behavior is unchanged.
 `src/block_nodes.rs` projects the block core's registered whole disks at
 `/sys/block/<name>/{stat,dev,size,ro}`. `/sys/class/block/<name>` and
 `/sys/dev/block/<major>:<minor>` are relative links to that directory. Block
-identity comes from the existing block registry rather than kdevice's character
+identity comes from the existing block registry rather than drvcore's character
 DeviceNode classes. Physical-bus canonical block paths and partition entries
 are outside this change's scope.
 
@@ -63,7 +63,7 @@ operations and do not promise that all 17 Linux capabilities are implemented.
 ## Purpose
 
 `sysfs` provides a Linux-compatible, read-mostly device discovery filesystem.
-It projects `kdevice::DeviceNode` facts into `/sys/devices`, `/sys/class`,
+It projects `drvcore::DeviceNode` facts into `/sys/devices`, `/sys/class`,
 `/sys/dev/char`, and `/sys/bus`, and exposes `uevent` attributes for standard
 device-management clients. It also projects block registry identity and live
 disk I/O statistics.
@@ -86,7 +86,7 @@ disk I/O statistics.
 
 `sysfs` does not discover hardware, bind drivers, assign class indices,
 allocate device numbers, create `/dev` nodes, or publish automatic lifecycle
-events. `kdevice` owns node identity and lifecycle ordering,
+events. `drvcore` owns node identity and lifecycle ordering,
 `kdevice-uevent` publishes automatic events, `kclass` publishes runtime
 capabilities, and devfs independently projects the same facts into `/dev`.
 KVFS owns generic pathname, inode, mount, and permission enforcement. This
@@ -105,7 +105,7 @@ construction, input attributes, and user-triggered uevent files.
 kclass input/display activation
               │
               ▼
-    kdevice DeviceNode registry
+    drvcore DeviceNode registry
               │ Added / Removing / Removed + snapshot
               ▼
  DEVICE_PROJECTION: Mutex<nodes + cached tree>
@@ -121,7 +121,7 @@ kclass input/display activation
 kdevice-uevent -> NETLINK_KOBJECT_UEVENT group 1
 ```
 
-The physical path is derived from `kdevice::DeviceLocation`. PCI devices use
+The physical path is derived from `drvcore::DeviceLocation`. PCI devices use
 `pciSSSS:BB/SSSS:BB:DD.F`; MMIO and other platform devices use stable platform
 paths. The allocated class index, `DeviceNumber`, `devname`, driver identity,
 and input metadata all come from the same `DeviceNode` snapshot.
@@ -170,7 +170,7 @@ by boot filesystem setup.
 ## Initialization and state
 
 Boot initializes the projection before driver discovery, independently of the
-first sysfs mount. Initialization subscribes to `kdevice::DeviceNodeEvent` and
+first sysfs mount. Initialization subscribes to `drvcore::DeviceNodeEvent` and
 receives the current node snapshot atomically. It never turns that snapshot
 into synthetic add events. Mount-time initialization is only an idempotent
 fallback for nonstandard callers.
@@ -180,7 +180,7 @@ publishes its add event. Removal first changes the shared node state to
 unavailable. The `Removing` callback takes the projected device's access gate
 exclusively, which waits for in-flight attribute reads or uevent writes. The
 coordinator then publishes remove while the path still exists, and `Removed`
-finally deletes the projection. A removing node remains reserved in `kdevice`,
+finally deletes the projection. A removing node remains reserved in `drvcore`,
 so a replacement with the same `DeviceNodeKey` cannot interleave with this sequence; distinct publications of one DeviceId are separate projections.
 
 Each add or remove rebuilds the generated path tree once. A structural diff
@@ -222,7 +222,7 @@ tree update and its cache invalidation ordered against other device callbacks.
 
 ## Design decisions
 
-- sysfs consumes `kdevice` facts directly and is a peer of devfs. Boot installs
+- sysfs consumes `drvcore` facts directly and is a peer of devfs. Boot installs
   the sysfs projection before discovery, so device events do not depend on
   filesystem mount order.
 - One device-core allocation authority keeps `/dev` and `/sys` indices,
@@ -230,7 +230,7 @@ tree update and its cache invalidation ordered against other device callbacks.
 - A generated tree keeps the implementation small while preserving dynamic
   semantics. It is rebuilt only for lifecycle changes, so repeated path lookup
   does not reformat every device attribute. Device counts are bounded by the
-  kdevice node-class pools.
+  drvcore node-class pools.
 - Relative links are computed rather than encoded with fixed `../` counts.
 - Capability files use Linux's high-word-first hexadecimal format.
 - Uevent files use a command-file operation so one node supports readable
@@ -250,7 +250,7 @@ connector metadata gets no connector entry.
 
 ## System device projection
 
-`/sys/devices/system/{cpu,memory}` is synthesized from `kdevice`'s system
+`/sys/devices/system/{cpu,memory}` is synthesized from `drvcore`'s system
 device registry. Directories exist only for present devices. All attributes are
 read-only: `cpuN/{online,present,possible}`, `memoryN/{phys_index,state,online}`,
 global `cpu/{online,possible}`, `memory/{online,possible}`, and

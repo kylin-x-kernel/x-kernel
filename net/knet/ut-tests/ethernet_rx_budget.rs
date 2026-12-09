@@ -5,7 +5,7 @@
 use alloc::boxed::Box;
 
 use driver_net::{NetBuf, NetBufPool};
-use kdevice::{DeviceId, DeviceObject};
+use drvcore::{DeviceId, DeviceObject};
 use ksync::Mutex;
 use unittest::{assert, assert_eq, def_test};
 

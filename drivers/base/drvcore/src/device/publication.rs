@@ -10,7 +10,7 @@ use driver_base::{DriverError, DriverResult};
 
 /// Identity of one class publication.
 ///
-/// kdevice owns only the global identity space because device-node ownership
+/// drvcore owns only the global identity space because device-node ownership
 /// must be keyed without depending on the kclass crate. The publication state,
 /// runtime and revocation credential remain kclass-owned. A publication id is
 /// never a revocation permission by itself.

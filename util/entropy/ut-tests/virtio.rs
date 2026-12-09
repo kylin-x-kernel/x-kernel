@@ -20,7 +20,7 @@ fn test_is_virtio_rng_name_matching() {
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use hwrng::{Device, DeviceKind, DriverError, DriverResult};
-use kdevice::{BusTypeId, DeviceDesc, DeviceDriver, MatchResult};
+use drvcore::{BusTypeId, DeviceDesc, DeviceDriver, MatchResult};
 
 #[derive(Default)]
 struct HardwareState {
@@ -82,17 +82,17 @@ impl HwrngDevice for Hardware {
 }
 const BUS: BusTypeId = BusTypeId::new("entropy-collector-test");
 struct Bus;
-impl kdevice::BusType for Bus {
+impl drvcore::BusType for Bus {
     fn id(&self) -> BusTypeId {
         BUS
     }
 
-    fn match_desc(&self, _: &dyn kdevice::DriverMatchInfo, _: &DeviceDesc) -> MatchResult {
+    fn match_desc(&self, _: &dyn drvcore::DriverMatchInfo, _: &DeviceDesc) -> MatchResult {
         MatchResult::NoMatch
     }
 }
 struct Driver;
-impl kdevice::DeviceMatcher for Driver {
+impl drvcore::DeviceMatcher for Driver {
     fn matches(&self, _: &DeviceDesc) -> MatchResult {
         MatchResult::NoMatch
     }
@@ -111,32 +111,32 @@ impl DeviceDriver for Driver {
         &[BUS]
     }
 
-    fn matcher(&self) -> &dyn kdevice::DeviceMatcher {
+    fn matcher(&self) -> &dyn drvcore::DeviceMatcher {
         self
     }
 
-    fn probe_device(&self, _: &kdevice::ProbeContext<'_>) -> Result<(), DriverError> {
+    fn probe_device(&self, _: &drvcore::ProbeContext<'_>) -> Result<(), DriverError> {
         Err(DriverError::Unsupported)
     }
 }
 
 #[def_test(serial)]
 fn collector_retries_without_new_demand_and_stops_only_on_device_failure() {
-    kdevice::register_bus_type(Arc::new(kdevice::BusTypeObject::new(Arc::new(Bus))));
-    let bus = kdevice::register_bus_instance(BUS, "entropy-collector-test");
-    let driver = kdevice::register_driver_object(kdevice::BoxedDriver::new_adoptable(Driver));
+    drvcore::register_bus_type(Arc::new(drvcore::BusTypeObject::new(Arc::new(Bus))));
+    let bus = drvcore::register_bus_instance(BUS, "entropy-collector-test");
+    let driver = drvcore::register_driver_object(drvcore::BoxedDriver::new_adoptable(Driver));
     for index in 0..3 {
-        let parent = kdevice::adopt_active_device(kdevice::ActiveDeviceAdoption {
+        let parent = drvcore::adopt_active_device(drvcore::ActiveDeviceAdoption {
             bus_id: bus.id(),
             parent: None,
-            location: kdevice::DeviceLocation::PlatformStatic { id: index },
-            origin: kdevice::DiscoveryOrigin::PlatformStatic,
-            identity: kdevice::DeviceIdentity::Platform(kdevice::PlatformIdentity {
+            location: drvcore::DeviceLocation::PlatformStatic { id: index },
+            origin: drvcore::DiscoveryOrigin::PlatformStatic,
+            identity: drvcore::DeviceIdentity::Platform(drvcore::PlatformIdentity {
                 alias: Some("collector-test"),
                 firmware_id: None,
             }),
             transport: None,
-            resources: kdevice::ResourceSet::new(),
+            resources: drvcore::ResourceSet::new(),
             dma: None,
             driver: driver.clone(),
         })
@@ -147,8 +147,8 @@ fn collector_retries_without_new_demand_and_stops_only_on_device_failure() {
             ready: WaitQueue::new(),
             entered: WaitQueue::new(),
         });
-        let class = kdevice::test_hooks::with_binding_lock(parent.id(), || {
-            kdevice::ProbeContext::with_test_context(parent.clone(), |ctx| {
+        let class = drvcore::test_hooks::with_binding_lock(parent.id(), || {
+            drvcore::ProbeContext::with_test_context(parent.clone(), |ctx| {
                 kclass::publish_hwrng(ctx, hardware.clone())
             })
             .expect("the adopted device has a probe context")
@@ -198,26 +198,26 @@ fn collector_retries_without_new_demand_and_stops_only_on_device_failure() {
         source.work.flush().unwrap();
         assert_eq!(hardware.reads.load(Ordering::Acquire), reads);
         source.work.shutdown().unwrap();
-        kdevice::remove_device_managed(parent.id()).unwrap();
+        drvcore::remove_device_managed(parent.id()).unwrap();
     }
 }
 
 #[def_test(serial)]
 fn selected_source_is_publication_scoped_and_survives_stale_removal() {
-    kdevice::register_bus_type(Arc::new(kdevice::BusTypeObject::new(Arc::new(Bus))));
-    let bus = kdevice::register_bus_instance(BUS, "entropy-collector-test");
-    let driver = kdevice::register_driver_object(kdevice::BoxedDriver::new_adoptable(Driver));
-    let parent = kdevice::adopt_active_device(kdevice::ActiveDeviceAdoption {
+    drvcore::register_bus_type(Arc::new(drvcore::BusTypeObject::new(Arc::new(Bus))));
+    let bus = drvcore::register_bus_instance(BUS, "entropy-collector-test");
+    let driver = drvcore::register_driver_object(drvcore::BoxedDriver::new_adoptable(Driver));
+    let parent = drvcore::adopt_active_device(drvcore::ActiveDeviceAdoption {
         bus_id: bus.id(),
         parent: None,
-        location: kdevice::DeviceLocation::PlatformStatic { id: 0xE1 },
-        origin: kdevice::DiscoveryOrigin::PlatformStatic,
-        identity: kdevice::DeviceIdentity::Platform(kdevice::PlatformIdentity {
+        location: drvcore::DeviceLocation::PlatformStatic { id: 0xE1 },
+        origin: drvcore::DiscoveryOrigin::PlatformStatic,
+        identity: drvcore::DeviceIdentity::Platform(drvcore::PlatformIdentity {
             alias: Some("collector-test"),
             firmware_id: None,
         }),
         transport: None,
-        resources: kdevice::ResourceSet::new(),
+        resources: drvcore::ResourceSet::new(),
         dma: None,
         driver: driver.clone(),
     })
@@ -228,16 +228,16 @@ fn selected_source_is_publication_scoped_and_survives_stale_removal() {
         ready: WaitQueue::new(),
         entered: WaitQueue::new(),
     });
-    let first = kdevice::test_hooks::with_binding_lock(parent.id(), || {
-        kdevice::ProbeContext::with_test_context(parent.clone(), |ctx| {
+    let first = drvcore::test_hooks::with_binding_lock(parent.id(), || {
+        drvcore::ProbeContext::with_test_context(parent.clone(), |ctx| {
             kclass::publish_hwrng(ctx, hardware.clone())
         })
         .expect("probe context")
     })
     .expect("binding")
     .unwrap();
-    let second = kdevice::test_hooks::with_binding_lock(parent.id(), || {
-        kdevice::ProbeContext::with_test_context(parent.clone(), |ctx| {
+    let second = drvcore::test_hooks::with_binding_lock(parent.id(), || {
+        drvcore::ProbeContext::with_test_context(parent.clone(), |ctx| {
             kclass::publish_hwrng(ctx, hardware.clone())
         })
         .expect("probe context")
@@ -286,27 +286,27 @@ fn selected_source_is_publication_scoped_and_survives_stale_removal() {
     );
     assert!(!second_source.collector.device.is_available());
 
-    kdevice::remove_device_managed(parent.id()).unwrap();
+    drvcore::remove_device_managed(parent.id()).unwrap();
 }
 
 /// A failed read pauses at the retry boundary; revoking there prevents the
 /// next read deterministically.
 #[def_test(serial)]
 fn retry_wait_rechecks_revocation_before_next_read() {
-    kdevice::register_bus_type(Arc::new(kdevice::BusTypeObject::new(Arc::new(Bus))));
-    let bus = kdevice::register_bus_instance(BUS, "entropy-collector-test");
-    let driver = kdevice::register_driver_object(kdevice::BoxedDriver::new_adoptable(Driver));
-    let parent = kdevice::adopt_active_device(kdevice::ActiveDeviceAdoption {
+    drvcore::register_bus_type(Arc::new(drvcore::BusTypeObject::new(Arc::new(Bus))));
+    let bus = drvcore::register_bus_instance(BUS, "entropy-collector-test");
+    let driver = drvcore::register_driver_object(drvcore::BoxedDriver::new_adoptable(Driver));
+    let parent = drvcore::adopt_active_device(drvcore::ActiveDeviceAdoption {
         bus_id: bus.id(),
         parent: None,
-        location: kdevice::DeviceLocation::PlatformStatic { id: 0xE2 },
-        origin: kdevice::DiscoveryOrigin::PlatformStatic,
-        identity: kdevice::DeviceIdentity::Platform(kdevice::PlatformIdentity {
+        location: drvcore::DeviceLocation::PlatformStatic { id: 0xE2 },
+        origin: drvcore::DiscoveryOrigin::PlatformStatic,
+        identity: drvcore::DeviceIdentity::Platform(drvcore::PlatformIdentity {
             alias: Some("collector-test"),
             firmware_id: None,
         }),
         transport: None,
-        resources: kdevice::ResourceSet::new(),
+        resources: drvcore::ResourceSet::new(),
         dma: None,
         driver: driver.clone(),
     })
@@ -318,8 +318,8 @@ fn retry_wait_rechecks_revocation_before_next_read() {
         entered: WaitQueue::new(),
     });
     let publication = Arc::new(
-        kdevice::test_hooks::with_binding_lock(parent.id(), || {
-            kdevice::ProbeContext::with_test_context(parent.clone(), |ctx| {
+        drvcore::test_hooks::with_binding_lock(parent.id(), || {
+            drvcore::ProbeContext::with_test_context(parent.clone(), |ctx| {
                 kclass::publish_hwrng(ctx, hardware.clone())
             })
             .expect("probe context")
@@ -364,5 +364,5 @@ fn retry_wait_rechecks_revocation_before_next_read() {
     flush_result.unwrap();
     assert_eq!(hardware.reads.load(Ordering::Acquire), 1);
     assert!(!publication.is_available());
-    kdevice::remove_device_managed(parent.id()).unwrap();
+    drvcore::remove_device_managed(parent.id()).unwrap();
 }

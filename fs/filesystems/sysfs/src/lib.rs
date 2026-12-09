@@ -4,7 +4,7 @@
 
 //! Linux-compatible, read-mostly device discovery filesystem.
 //!
-//! This crate projects [`kdevice::DeviceNode`] registrations into dynamic
+//! This crate projects [`drvcore::DeviceNode`] registrations into dynamic
 //! `/sys/devices`, `/sys/class`, `/sys/dev/char`, and `/sys/bus` trees. It also
 //! exposes registered whole disks at `/sys/block` with live I/O statistics.
 //! It exposes device attributes and accepts validated user-triggered kobject
@@ -40,12 +40,12 @@ use alloc::{
     vec::Vec,
 };
 
-use kalloc_types::KBox;
-use kdevice::{
+use drvcore::{
     DeviceLocation, DeviceNode, DeviceNodeEvent, DeviceNodeKind, SystemClass, SystemDeviceControl,
     SystemDeviceDescriptor, SystemDeviceId, SystemDeviceState, install_system_device,
     subscribe_device_nodes, system_device_snapshot, system_device_state,
 };
+use kalloc_types::KBox;
 use kdevice_uevent::{self, UeventAction, UeventScope};
 use kerrno::{KErrorKind, KResult};
 use klazy::Once;
@@ -112,7 +112,7 @@ impl DirectoryEntry {
     }
 }
 
-/// Attribute projected from a system device rather than a `kdevice::DeviceNode`.
+/// Attribute projected from a system device rather than a `drvcore::DeviceNode`.
 ///
 /// System devices have no major/minor number, so their attributes are
 /// synthesized from [`SystemDeviceState`] and written through the hotplug
@@ -213,7 +213,7 @@ impl TreeEntry {
 }
 
 struct DeviceProjection {
-    nodes: BTreeMap<kdevice::DeviceNodeKey, Arc<ProjectedDevice>>,
+    nodes: BTreeMap<drvcore::DeviceNodeKey, Arc<ProjectedDevice>>,
     characters: Vec<kvfs::CharacterDeviceRegistration>,
     systems: Vec<SystemDeviceState>,
     blocks: Vec<Arc<block::BlockDevice>>,
@@ -409,7 +409,7 @@ pub fn init_device_projection() {
         DEVICE_PROJECTION_EVENTS.init_once(Mutex::new(()));
 
         let mut projection = device_projection().lock();
-        // kdevice installs the subscriber and captures the snapshot under its
+        // drvcore installs the subscriber and captures the snapshot under its
         // registry lock, but invokes callbacks only after releasing that lock.
         // Holding this mutex therefore serializes callbacks without creating a
         // lock cycle and prevents a stale snapshot from overtaking removal.
@@ -472,7 +472,7 @@ fn handle_device_event(event: DeviceNodeEvent) {
                 .filter(|projected| projected.node == node)
                 .cloned();
             if let Some(projected) = projected {
-                // `kdevice` marks the node unavailable before this callback.
+                // `drvcore` marks the node unavailable before this callback.
                 // The exclusive guard waits for reads or uevent writes that
                 // already passed their availability check.
                 let _access = projected.access.write();
@@ -926,7 +926,7 @@ fn add_drm_render_entries(
     tree: &mut BTreeMap<String, TreeEntry>,
     projected: &Arc<ProjectedDevice>,
     leaf: &str,
-    number: kdevice::DeviceNumber,
+    number: drvcore::DeviceNumber,
 ) {
     let node = &projected.node;
     add_directory(tree, leaf);
@@ -1147,7 +1147,7 @@ fn add_system_entries(tree: &mut BTreeMap<String, TreeEntry>, systems: &[SystemD
 
 #[cfg(unittest)]
 fn build_tree(
-    nodes: &BTreeMap<kdevice::DeviceNodeKey, Arc<ProjectedDevice>>,
+    nodes: &BTreeMap<drvcore::DeviceNodeKey, Arc<ProjectedDevice>>,
     characters: &[kvfs::CharacterDeviceRegistration],
     blocks: &[Arc<block::BlockDevice>],
 ) -> BTreeMap<String, TreeEntry> {
@@ -1160,7 +1160,7 @@ fn build_tree(
               attributes in one ordered pass so directory ownership stays single-pass"
 )]
 fn build_tree_with_systems(
-    nodes: &BTreeMap<kdevice::DeviceNodeKey, Arc<ProjectedDevice>>,
+    nodes: &BTreeMap<drvcore::DeviceNodeKey, Arc<ProjectedDevice>>,
     characters: &[kvfs::CharacterDeviceRegistration],
     systems: &[SystemDeviceState],
     blocks: &[Arc<block::BlockDevice>],

@@ -5,7 +5,7 @@
 use alloc::{format, sync::Arc};
 
 use driver_base::{Device, DeviceKind};
-use kdevice::{BusTypeId, DeviceDriver, DeviceMatcher, DeviceObject};
+use drvcore::{BusTypeId, DeviceDriver, DeviceMatcher, DeviceObject};
 
 use crate::driver_registry::{BoxedDriver, firmware_specs::SDMMC};
 
@@ -30,7 +30,7 @@ impl DeviceDriver for SdmmcDriver {
         &SDMMC
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> driver_base::DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> driver_base::DriverResult<()> {
         let (vaddr, _) = crate::iomap_first_mmio(ctx, "sdmmc")?;
         let vaddr = vaddr.as_ptr() as usize;
 

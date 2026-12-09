@@ -15,7 +15,7 @@ use alloc::boxed::Box;
 
 use driver_base::DriverResult;
 use driver_os_api::IrqResource;
-use kdevice::ProbeContext;
+use drvcore::ProbeContext;
 use virtio::Transport;
 
 use super::activate_pci::arm_pci_intx;

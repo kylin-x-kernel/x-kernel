@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use driver_base::{Device, DeviceKind, DriverError, DriverResult};
 use kclass::{CharDevice, CharDeviceImpl, ClassDevice, ClassPublication};
-use kdevice::{
+use drvcore::{
     BusTypeId, CompatibleAliasMatcher, DeviceDesc, DeviceDescSpec, DeviceDriver, DeviceId,
     DeviceIdentity, DeviceLocation, DeviceMatcher, DeviceObject, DeviceState, DiscoveryOrigin,
     PlatformIdentity, ProbeOutcome, ResourceSet, device_desc_add, find_device, probe_device_desc,
@@ -127,7 +127,7 @@ impl DeviceDriver for ClassDriver {
         &self.matcher
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         (self.probe)(device)
     }
@@ -137,15 +137,15 @@ fn class_driver(
     name: &'static str,
     alias: &'static str,
     probe: impl Fn(Arc<DeviceObject>) -> DriverResult<()> + Send + Sync + 'static,
-) -> kdevice::BoxedDriver {
-    kdevice::BoxedDriver::new(ClassDriver {
+) -> drvcore::BoxedDriver {
+    drvcore::BoxedDriver::new(ClassDriver {
         name,
         matcher: CompatibleAliasMatcher(alias),
         probe: Arc::new(probe),
     })
 }
 
-fn char_desc(bus_id: kdevice::BusId, alias: &'static str, location: u16) -> DeviceDesc {
+fn char_desc(bus_id: drvcore::BusId, alias: &'static str, location: u16) -> DeviceDesc {
     device_desc_add(DeviceDescSpec {
         bus_id,
         parent: None,
@@ -257,7 +257,7 @@ fn class_handle_keeps_historical_identity_after_unbind() -> unittest::TestResult
     );
     let mut cleanup = Cleanup::new();
     let outcome = probe_device_desc(desc.id()).unwrap();
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     let id = records.first().expect("probe must publish a device").id;
     cleanup.track_device(id);
     cleanup.track_class(id);
@@ -283,7 +283,7 @@ fn class_handle_keeps_historical_identity_after_unbind() -> unittest::TestResult
     assert_eq!(class.driver_id(), driver.id());
     assert!(kclass::char_publications_for_device(id).is_empty());
     // Unbind keeps the stable registration object, now with no binding.
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].id, id);
     assert_eq!(records[0].state, DeviceState::Discovered);
@@ -331,7 +331,7 @@ fn class_handle_does_not_block_device_removal() -> unittest::TestResult {
     );
     let mut cleanup = Cleanup::new();
     let outcome = probe_device_desc(desc.id()).unwrap();
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     let id = records.first().expect("probe must publish a device").id;
     cleanup.track_device(id);
     cleanup.track_class(id);
@@ -357,7 +357,7 @@ fn class_handle_does_not_block_device_removal() -> unittest::TestResult {
     assert_eq!(cleanups.load(Ordering::SeqCst), 0);
     assert_eq!(device.state(), DeviceState::Active);
     assert_eq!(
-        kdevice::find_device(id).unwrap().state(),
+        drvcore::find_device(id).unwrap().state(),
         DeviceState::Active
     );
     assert!(class.is_available());
@@ -412,7 +412,7 @@ fn class_built_at_bound_becomes_available_on_activation() -> unittest::TestResul
     );
     let mut cleanup = Cleanup::new();
     let outcome = probe_device_desc(desc.id()).unwrap();
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     let id = records.first().expect("probe must publish a device").id;
     cleanup.track_device(id);
     cleanup.track_class(id);
@@ -466,7 +466,7 @@ fn failed_probe_leaves_its_class_handle_unavailable() -> unittest::TestResult {
     // Register whatever the probe produced before asserting anything. A
     // regression that unexpectedly activates the device would otherwise leave
     // a published device and class entry behind when the assertion fails.
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     if let Some(record) = records.first() {
         cleanup.track_device(record.id);
     }
@@ -521,7 +521,7 @@ fn test_failed_binding_class_retired_before_same_id_rebind() -> unittest::TestRe
     );
     let mut cleanup = Cleanup::new();
     let outcome = probe_device_desc(desc.id()).unwrap();
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     let id = records.first().expect("a stable object exists").id;
     cleanup.track_device(id);
     cleanup.track_class(id);
@@ -573,7 +573,7 @@ fn test_failed_binding_class_retired_before_same_id_rebind() -> unittest::TestRe
         .into_iter()
         .find(|class| class.is_available())
         .map(|class| class.driver_id()), Some(second.id()));
-    assert!(kdevice::device_records_snapshot().iter().all(|record| record.id == id));
+    assert!(drvcore::device_records_snapshot().iter().all(|record| record.id == id));
     unittest::TestResult::Ok
 }
 
@@ -614,7 +614,7 @@ fn test_failed_candidate_retires_before_next_candidate_in_same_round() -> unitte
     );
     let mut cleanup = Cleanup::new();
     let outcome = probe_device_desc(desc.id()).unwrap();
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     let id = records.first().expect("a stable object exists").id;
     cleanup.track_device(id);
     cleanup.track_class(id);
@@ -633,7 +633,7 @@ fn test_failed_candidate_retires_before_next_candidate_in_same_round() -> unitte
         .into_iter()
         .find(|class| class.is_available())
         .map(|class| class.driver_id()), Some(second.id()));
-    assert!(kdevice::device_records_snapshot().iter().all(|record| record.id == id));
+    assert!(drvcore::device_records_snapshot().iter().all(|record| record.id == id));
     unittest::TestResult::Ok
 }
 
@@ -666,7 +666,7 @@ fn test_duplicate_and_stale_events_do_not_revoke_rebind() -> unittest::TestResul
     );
     let mut cleanup = Cleanup::new();
     assert_eq!(probe_device_desc(desc.id()).unwrap(), ProbeOutcome::Activated);
-    let id = kdevice::device_records_snapshot()[0].id;
+    let id = drvcore::device_records_snapshot()[0].id;
     cleanup.track_device(id);
     cleanup.track_class(id);
 
@@ -682,8 +682,8 @@ fn test_duplicate_and_stale_events_do_not_revoke_rebind() -> unittest::TestResul
     assert!(current.is_available());
 
     // Stale notifications for the old instance must not evict B.
-    kdevice::dispatch_device_event_for_tests(kdevice::DeviceEvent::Removed { id });
-    kdevice::dispatch_device_event_for_tests(kdevice::DeviceEvent::BindingRetired { id });
+    drvcore::dispatch_device_event_for_tests(drvcore::DeviceEvent::Removed { id });
+    drvcore::dispatch_device_event_for_tests(drvcore::DeviceEvent::BindingRetired { id });
     assert!(current.is_available());
     let live = kclass::char_publications_for_device(id)
         .into_iter()
@@ -700,11 +700,11 @@ fn test_removed_event_after_pending_unregister_absent() -> unittest::TestResult 
     kclass::reinstall_event_bridge_for_tests();
     let events = Arc::new(AtomicUsize::new(0));
     for kind in [
-        kdevice::DeviceEventKind::Removed,
-        kdevice::DeviceEventKind::BindingRetired,
+        drvcore::DeviceEventKind::Removed,
+        drvcore::DeviceEventKind::BindingRetired,
     ] {
         let events = events.clone();
-        kdevice::subscribe_device_event_kind(
+        drvcore::subscribe_device_event_kind(
             kind,
             Arc::new(move |_event| {
                 events.fetch_add(1, Ordering::SeqCst);
@@ -821,8 +821,8 @@ fn test_deferred_class_unpublish_waits_for_node_publication() -> unittest::TestR
     {
         let reached = reached.clone();
         let release = release.clone();
-        kdevice::test_hooks::install_pause_hook(Arc::new(move |point| {
-            if let kdevice::test_hooks::BindingPause::NodePublishing { device_id } = point
+        drvcore::test_hooks::install_pause_hook(Arc::new(move |point| {
+            if let drvcore::test_hooks::BindingPause::NodePublishing { device_id } = point
                 && device_id == id
             {
                 reached.store(true, Ordering::SeqCst);
@@ -857,7 +857,7 @@ fn test_deferred_class_unpublish_waits_for_node_publication() -> unittest::TestR
     if !paused {
         release.store(true, Ordering::SeqCst);
         let _ = activated.join();
-        kdevice::test_hooks::clear_pause_hook();
+        drvcore::test_hooks::clear_pause_hook();
         kclass::test_hooks::clear_pause_hook();
         assert!(paused, "input activation never reached node publishing");
         return unittest::TestResult::Failed;
@@ -867,7 +867,7 @@ fn test_deferred_class_unpublish_waits_for_node_publication() -> unittest::TestR
     let unpublished_before_release = unpublished.load(Ordering::SeqCst);
     release.store(true, Ordering::SeqCst);
     let activated_result = activated.join();
-    kdevice::test_hooks::clear_pause_hook();
+    drvcore::test_hooks::clear_pause_hook();
     kclass::test_hooks::clear_pause_hook();
     assert_eq!(activated_result, 0);
 
@@ -882,7 +882,7 @@ fn test_deferred_class_unpublish_waits_for_node_publication() -> unittest::TestR
         "the deferred completion unpublishes the class exactly once"
     );
     assert!(
-        kdevice::device_nodes_snapshot()
+        drvcore::device_nodes_snapshot()
             .iter()
             .all(|node| node.core_id() != id),
         "the deferred input node is gone after completion"
@@ -943,15 +943,15 @@ fn node_removal_deferred_callback_finishes_publication() -> unittest::TestResult
     fixture.force_active_for_test();
     kclass::activate_input_for_test(id);
     assert!(publication.is_available());
-    assert!(kdevice::device_nodes_snapshot().iter().any(|node| node.publication_id() == publication_id));
+    assert!(drvcore::device_nodes_snapshot().iter().any(|node| node.publication_id() == publication_id));
 
     let reached = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
     {
         let reached = reached.clone();
         let release = release.clone();
-        kdevice::test_hooks::install_pause_hook(Arc::new(move |point| {
-            if let kdevice::test_hooks::BindingPause::NodeRemoving { device_id } = point
+        drvcore::test_hooks::install_pause_hook(Arc::new(move |point| {
+            if let drvcore::test_hooks::BindingPause::NodeRemoving { device_id } = point
                 && device_id == id
             {
                 reached.store(true, Ordering::SeqCst);
@@ -965,7 +965,7 @@ fn node_removal_deferred_callback_finishes_publication() -> unittest::TestResult
     let node_task = ktask::spawn_task(
         ktask::TaskInner::new_kthread(
             move || {
-                let _ = kdevice::unregister_device_node_for_publication(
+                let _ = drvcore::unregister_device_node_for_publication(
                     id,
                     publication_id,
                     &binding,
@@ -990,9 +990,9 @@ fn node_removal_deferred_callback_finishes_publication() -> unittest::TestResult
     assert!(kclass::find_input_publication(publication_id).is_none());
     release.store(true, Ordering::SeqCst);
     assert_eq!(node_task.join(), 0);
-    kdevice::test_hooks::clear_pause_hook();
+    drvcore::test_hooks::clear_pause_hook();
     assert!(kclass::find_input_publication(publication_id).is_none());
     assert!(kclass::input_publications_for_device(id).is_empty());
-    let _ = kdevice::remove_device_managed(id);
+    let _ = drvcore::remove_device_managed(id);
     unittest::TestResult::Ok
 }

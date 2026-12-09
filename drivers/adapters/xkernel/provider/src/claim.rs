@@ -34,7 +34,7 @@ static_lock! {
     /// therefore the correct exclusion primitive (CG-014), and the fallible
     /// `Vec::try_reserve` below runs under a sleepable lock (CG-013).
     ///
-    /// This is a leaf lock: no kdevice/kclass call may run while it is held.
+    /// This is a leaf lock: no drvcore/kclass call may run while it is held.
     static CLAIMS: Mutex<Vec<ClaimEntry>> = Mutex::new(Vec::new());
 }
 

@@ -1238,7 +1238,7 @@ impl Service {
     #[cfg(unittest)]
     pub(crate) fn remove_device_by_model_id_for_test(
         &self,
-        id: kdevice::DeviceId,
+        id: drvcore::DeviceId,
     ) -> Option<Vec<NetworkEvent>> {
         let mut router = self.router.lock();
         let effective_mtu = router.devices.effective_mtu();
@@ -1255,7 +1255,7 @@ impl Service {
 
     pub(crate) fn remove_device_by_publication(
         &self,
-        publication: kdevice::PublicationId,
+        publication: drvcore::PublicationId,
     ) -> Option<Vec<NetworkEvent>> {
         let mut router = self.router.lock();
         let effective_mtu = router.devices.effective_mtu();

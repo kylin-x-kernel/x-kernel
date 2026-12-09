@@ -8,7 +8,7 @@ Extract selected responsibilities, not the entire development branch:
   device-res-xkernel, migrating every in-tree consumer and dependency.
 - Preserve MMIO/port, DMA/typed coherent buffers, fallible CPU allocation,
   ordinary IRQ/MSI and monotonic time capabilities.
-- Keep resource inventories and managed cleanup in kdevice.
+- Keep resource inventories and managed cleanup in drvcore.
 - Share only IRQ value definitions with kirq, never driver lifecycle.
 - Preserve current mainline discovery, binding and block claim/sector-I/O.
 - Exclude new model/class/RNG routing, NativeIrq, transport drivers, per-device
@@ -37,7 +37,7 @@ is closed. Final independent Spec re-review: no blockers or missing requirements
 
 Validation on the final simplified code:
 - AArch64 SMP4 guest UT: 381 passed, zero failures, zero ignored; coverage exported.
-- Selected crates: driver_os_api, driver_os_api_xkernel, kdevice, kdevmanager,
+- Selected crates: driver_os_api, driver_os_api_xkernel, drvcore, kdevmanager,
   virtio, block and kirq. Mainline exclusive claim, failed-open rollback,
   same-holder reopen and 4-KiB logical-sector tests passed.
 - AArch64 and x86_64 UNITTEST clippy passed, including dependency and layout checks.

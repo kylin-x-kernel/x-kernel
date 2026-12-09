@@ -21,8 +21,8 @@ use console_driver::{
     serial::{SerialPort, take_early_port},
 };
 use driver_base::{Device, DeviceKind, DriverError, DriverResult};
+use drvcore::{BusTypeId, DeviceDriver, DeviceMatcher, FirmwareMatchSpec};
 use kclass::publish_char;
-use kdevice::{BusTypeId, DeviceDriver, DeviceMatcher, FirmwareMatchSpec};
 #[cfg(any(feature = "serial-pl011", feature = "serial-ns16550-mmio"))]
 use khal::mem::{PhysAddr, VirtAddr};
 
@@ -75,7 +75,7 @@ enum SerialKind {
 /// [`SerialRole`] encodes which case applied, so callers can dispatch on it.
 #[cfg(any(feature = "serial-pl011", feature = "serial-ns16550-mmio"))]
 fn resolve_port(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     kind: SerialKind,
 ) -> DriverResult<Arc<SerialPort>> {
     let device = ctx.device();
@@ -130,7 +130,7 @@ fn resolve_port(
 /// (so the TTY handoff adopts it); any other UART becomes a standalone char
 /// device. `register_stdout_console` adds only that one device to the console
 /// subsystem, so an auxiliary UART can never displace the real stdout UART.
-fn publish(ctx: &kdevice::ProbeContext<'_>, port: Arc<SerialPort>) -> DriverResult<()> {
+fn publish(ctx: &drvcore::ProbeContext<'_>, port: Arc<SerialPort>) -> DriverResult<()> {
     let role = port.role();
     let dev = Box::new(SerialCharDev(port));
     match role {
@@ -171,7 +171,7 @@ impl DeviceDriver for Pl011SerialDriver {
         &PL011
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let port = resolve_port(ctx, SerialKind::Pl011)?;
         publish(ctx, port)
     }
@@ -214,7 +214,7 @@ impl DeviceDriver for Ns16550MmioSerialDriver {
         &NS16550_MMIO
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let port = resolve_port(ctx, SerialKind::Ns16550Mmio)?;
         publish(ctx, port)
     }
@@ -249,7 +249,7 @@ impl DeviceDriver for Ns16550IoPortSerialDriver {
 
     fn suspend(
         &self,
-        _ctx: &kdevice::PmContext<'_>,
+        _ctx: &drvcore::PmContext<'_>,
         _data: Option<&mut Self::Data>,
     ) -> DriverResult<()> {
         console_driver::serial::stdout_port()
@@ -259,7 +259,7 @@ impl DeviceDriver for Ns16550IoPortSerialDriver {
 
     fn resume(
         &self,
-        _ctx: &kdevice::PmContext<'_>,
+        _ctx: &drvcore::PmContext<'_>,
         _data: Option<&mut Self::Data>,
     ) -> DriverResult<()> {
         console_driver::serial::stdout_port()
@@ -283,7 +283,7 @@ impl DeviceDriver for Ns16550IoPortSerialDriver {
         &NS16550_IOPORT
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         // The x86 ISA COM port is a single fixed port with no per-device
         // resource and no device-tree node, so always adopt the early stdout
         // instance (no remap, no fresh port).

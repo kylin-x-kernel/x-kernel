@@ -5,7 +5,7 @@
 //! Typed runtime device classes built on top of the device core.
 //!
 //! This crate owns the per-class runtime registries, publication/lookup,
-//! availability notifications and the activation bridge from `kdevice` events.
+//! availability notifications and the activation bridge from `drvcore` events.
 //! It is framework core rather than a set of pure class contracts.
 //!
 //! The generic class-device handle and registry mechanics live in the internal
@@ -15,10 +15,10 @@
 //! can enumerate existing devices and subscribe to later availability without
 //! depending on probe order.
 //! Input and display classes also translate their runtime metadata into
-//! [`kdevice::DeviceNode`] registrations when the parent device becomes active.
+//! [`drvcore::DeviceNode`] registrations when the parent device becomes active.
 
 //! ```compile_fail
-//! fn cannot_publish_from_remove(ctx: &kdevice::RemoveContext<'_>) {
+//! fn cannot_publish_from_remove(ctx: &drvcore::RemoveContext<'_>) {
 //!     let _ = kclass::publish_char(ctx, unreachable!());
 //! }
 //! ```
@@ -32,7 +32,7 @@ use alloc::collections::BTreeMap;
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 
 use driver_base::{Device, DeviceKind, DriverError, DriverResult};
-use kdevice::{DeviceEvent, DeviceEventKind, DeviceId, ProbeContext, PublicationId};
+use drvcore::{DeviceEvent, DeviceEventKind, DeviceId, ProbeContext, PublicationId};
 use kspin::SpinNoPreempt;
 use lazyinit::LazyInit;
 
@@ -52,7 +52,7 @@ use self::generic::{ClassDeviceMetadata, ClassRegistry, RevocationStart};
 static ACTIVATION_BRIDGE: LazyInit<()> = LazyInit::new();
 
 fn subscribe_bridge() {
-    kdevice::subscribe_device_event_kind(
+    drvcore::subscribe_device_event_kind(
         DeviceEventKind::Activated,
         Arc::new(|event| {
             let DeviceEvent::Activated { id, kind } = event else {
@@ -61,7 +61,7 @@ fn subscribe_bridge() {
             notify_class_available(kind, id);
         }),
     );
-    kdevice::subscribe_device_event_kind(
+    drvcore::subscribe_device_event_kind(
         DeviceEventKind::Removed,
         Arc::new(|event| {
             let DeviceEvent::Removed { id } = event else {
@@ -73,7 +73,7 @@ fn subscribe_bridge() {
     // A candidate binding that failed before activation may already have
     // published a class runtime. Its terminal entry is revoked through the same
     // exact-binding path as a published removal.
-    kdevice::subscribe_device_event_kind(
+    drvcore::subscribe_device_event_kind(
         DeviceEventKind::BindingRetired,
         Arc::new(|event| {
             let DeviceEvent::BindingRetired { id } = event else {
@@ -239,29 +239,29 @@ macro_rules! class_registry {
                         );
                     }
                 });
-                kdevice::unregister_device_node_for_publication(
+                drvcore::unregister_device_node_for_publication(
                     id,
                     publication,
                     device.binding_ref(),
                     on_deferred,
                 )
             } else {
-                kdevice::NodeRemoval::NotFound
+                drvcore::NodeRemoval::NotFound
             };
             #[cfg(unittest)]
             let removal = if crate::test_hooks::take_forced_node_not_owner() {
-                kdevice::NodeRemoval::NotOwner
+                drvcore::NodeRemoval::NotOwner
             } else {
                 removal
             };
             match removal {
-                kdevice::NodeRemoval::Removed | kdevice::NodeRemoval::NotFound => {
+                drvcore::NodeRemoval::Removed | drvcore::NodeRemoval::NotFound => {
                     $finish_fn(device)
                 }
-                kdevice::NodeRemoval::Deferred | kdevice::NodeRemoval::DeferredExisting => {
+                drvcore::NodeRemoval::Deferred | drvcore::NodeRemoval::DeferredExisting => {
                     Ok(RevocationOutcome::Deferred)
                 }
-                kdevice::NodeRemoval::NotOwner => {
+                drvcore::NodeRemoval::NotOwner => {
                     $registry_fn().lock().mark_revoke_failed(publication);
                     Err(DriverError::BadState)
                 }
@@ -368,7 +368,7 @@ macro_rules! class_registry {
                 return;
             }
             if let Some(node_class) = device.with(ClassRuntimeMetadata::device_node_class)
-                && let Err(error) = kdevice::register_device_node_for_publication(
+                && let Err(error) = drvcore::register_device_node_for_publication(
                     device.id(),
                     device.publication_id(),
                     device.binding_ref(),
@@ -377,8 +377,8 @@ macro_rules! class_registry {
                     String::from(device.driver_name()),
                     device.location(),
                     match device.parent().identity() {
-                        kdevice::DeviceIdentity::Pci(pci) => Some(pci),
-                        kdevice::DeviceIdentity::Platform(_) => None,
+                        drvcore::DeviceIdentity::Pci(pci) => Some(pci),
+                        drvcore::DeviceIdentity::Platform(_) => None,
                     },
                 )
             {
@@ -674,7 +674,7 @@ trait ClassRuntimeMetadata {
 
     fn unpublish_class(&self) {}
 
-    fn device_node_class(&self) -> Option<kdevice::DeviceNodeClass> {
+    fn device_node_class(&self) -> Option<drvcore::DeviceNodeClass> {
         None
     }
 }
@@ -698,7 +698,7 @@ impl ClassRuntimeMetadata for HwrngDeviceImpl {}
 
 #[cfg(feature = "display")]
 impl ClassRuntimeMetadata for DisplayDeviceImpl {
-    fn device_node_class(&self) -> Option<kdevice::DeviceNodeClass> {
+    fn device_node_class(&self) -> Option<drvcore::DeviceNodeClass> {
         // The connector snapshot is the same information `GETCONNECTOR`
         // reports: one virtual connector, named after its type.
         let info = self.info();
@@ -713,8 +713,8 @@ impl ClassRuntimeMetadata for DisplayDeviceImpl {
         } else {
             String::new()
         };
-        Some(kdevice::DeviceNodeClass::Drm(
-            kdevice::DrmDeviceNodeMetadata::new(
+        Some(drvcore::DeviceNodeClass::Drm(
+            drvcore::DrmDeviceNodeMetadata::new(
                 display::connector_name(
                     display::VIRTUAL_CONNECTOR_NAME,
                     display::VIRTUAL_CONNECTOR_TYPE_ID,
@@ -734,7 +734,7 @@ impl ClassRuntimeMetadata for InputDeviceImpl {
         ClassDeviceMetadata::input(self.physical_location().into(), self.unique_id().into())
     }
 
-    fn device_node_class(&self) -> Option<kdevice::DeviceNodeClass> {
+    fn device_node_class(&self) -> Option<drvcore::DeviceNodeClass> {
         let mut event_types = alloc::vec![0; (EventType::COUNT as usize).div_ceil(8)];
         let mut event_codes = BTreeMap::new();
         for raw in 0..EventType::COUNT {
@@ -751,12 +751,12 @@ impl ClassRuntimeMetadata for InputDeviceImpl {
             }
         }
         let id = self.device_id();
-        Some(kdevice::DeviceNodeClass::Input(
-            kdevice::InputDeviceNodeMetadata::new(
+        Some(drvcore::DeviceNodeClass::Input(
+            drvcore::InputDeviceNodeMetadata::new(
                 String::from(self.name()),
                 String::from(self.physical_location()),
                 String::from(self.unique_id()),
-                kdevice::InputDeviceNodeId::new(id.bus_type, id.vendor, id.product, id.version),
+                drvcore::InputDeviceNodeId::new(id.bus_type, id.vendor, id.product, id.version),
                 event_types,
                 event_codes,
             ),
@@ -1251,7 +1251,7 @@ pub fn activate_hwrng_for_test(id: DeviceId) {
               object"
 )]
 pub fn publish_input_for_test(
-    parent: Arc<kdevice::DeviceObject>,
+    parent: Arc<drvcore::DeviceObject>,
     runtime: InputDeviceImpl,
 ) -> DriverResult<ClassPublication<InputDeviceImpl>> {
     ProbeContext::with_test_context(parent, |ctx| publish_input(ctx, runtime))
@@ -1278,7 +1278,7 @@ pub fn activate_input_for_test(id: DeviceId) {
               CharDeviceImpl required by kclass publication"
 )]
 pub fn publish_char_for_test(
-    parent: Arc<kdevice::DeviceObject>,
+    parent: Arc<drvcore::DeviceObject>,
     runtime: CharDeviceImpl,
 ) -> DriverResult<ClassPublication<CharDeviceImpl>> {
     ProbeContext::with_test_context(parent, |ctx| publish_char(ctx, runtime))

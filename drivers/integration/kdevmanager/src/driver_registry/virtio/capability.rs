@@ -69,8 +69,8 @@ pub(super) const MAX_MMIO_TRANSPORTS: usize = 64;
 
 #[cfg(feature = "virtio")]
 struct CapabilitySlot {
-    device: kdevice::DeviceId,
-    binding: kdevice::BindingRef,
+    device: drvcore::DeviceId,
+    binding: drvcore::BindingRef,
     capability: Arc<MmioCapability<MmioTransportCore>>,
 }
 
@@ -82,8 +82,8 @@ kspin::static_lock! {
 
 #[cfg(feature = "virtio")]
 pub(super) fn insert_capability(
-    device: kdevice::DeviceId,
-    binding: kdevice::BindingRef,
+    device: drvcore::DeviceId,
+    binding: drvcore::BindingRef,
     capability: Arc<MmioCapability<MmioTransportCore>>,
 ) -> DriverResult<()> {
     let mut table = MMIO_CAPABILITIES.lock();
@@ -106,7 +106,7 @@ pub(super) fn insert_capability(
 }
 
 #[cfg(feature = "virtio")]
-pub(super) fn remove_capability(device: kdevice::DeviceId, binding: &kdevice::BindingRef) {
+pub(super) fn remove_capability(device: drvcore::DeviceId, binding: &drvcore::BindingRef) {
     let removed = {
         let mut table = MMIO_CAPABILITIES.lock();
         let mut removed = None;
@@ -125,7 +125,7 @@ pub(super) fn remove_capability(device: kdevice::DeviceId, binding: &kdevice::Bi
 
 #[cfg(feature = "virtio")]
 pub(super) fn capability_for_supplier(
-    supplier: &kdevice::SupplierRef,
+    supplier: &drvcore::SupplierRef,
 ) -> Option<Arc<MmioCapability<MmioTransportCore>>> {
     let binding = supplier.binding_ref()?;
     let table = MMIO_CAPABILITIES.lock();

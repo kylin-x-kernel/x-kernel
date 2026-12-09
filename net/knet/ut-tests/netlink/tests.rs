@@ -84,8 +84,8 @@ fn assert_socket_unbound(socket: &NetlinkSocket) {
 
 struct TestDevice {
     link: LinkSnapshot,
-    device_id: Option<kdevice::DeviceId>,
-    publication_id: Option<kdevice::PublicationId>,
+    device_id: Option<drvcore::DeviceId>,
+    publication_id: Option<drvcore::PublicationId>,
     neighbors: Vec<(crate::ip::IpAddress, NeighborState)>,
 }
 
@@ -99,10 +99,10 @@ impl TestDevice {
         }
     }
 
-    fn with_device_id(mut self, device_id: kdevice::DeviceId) -> Self {
+    fn with_device_id(mut self, device_id: drvcore::DeviceId) -> Self {
         self.device_id = Some(device_id);
         self.publication_id =
-            Some(kdevice::PublicationId::allocate().expect("test publication id"));
+            Some(drvcore::PublicationId::allocate().expect("test publication id"));
         self
     }
 }
@@ -139,11 +139,11 @@ impl NetDevice for TestDevice {
         }
     }
 
-    fn device_id(&self) -> Option<kdevice::DeviceId> {
+    fn device_id(&self) -> Option<drvcore::DeviceId> {
         self.device_id
     }
 
-    fn publication_id(&self) -> Option<kdevice::PublicationId> {
+    fn publication_id(&self) -> Option<drvcore::PublicationId> {
         self.publication_id
     }
 
@@ -289,7 +289,7 @@ fn init_test_state() {
                 hardware_addr: [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
                 broadcast_addr: [0xff; 6],
             })
-            .with_device_id(kdevice::DeviceId::new(2)),
+            .with_device_id(drvcore::DeviceId::new(2)),
         ).unwrap())
         .unwrap();
     router
@@ -841,7 +841,7 @@ fn test_device_removal_refreshes_views() {
     )
     .unwrap();
 
-    assert!(crate::unregister_netdev_for_test(kdevice::DeviceId::new(2)));
+    assert!(crate::unregister_netdev_for_test(drvcore::DeviceId::new(2)));
     assert_eq!(service.rebuild_count_for_tests(), rebuild_count + 1);
     assert_eq!(service.link_snapshots().len(), 1);
     assert_eq!(
@@ -5455,7 +5455,7 @@ fn test_interface_ipv4_addr_survives_middle_device_removal() {
             hardware_addr: [0x02, 0, 0, 0, 0, ifindex as u8],
             broadcast_addr: [0xff; 6],
         })
-        .with_device_id(kdevice::DeviceId::new(id))
+        .with_device_id(drvcore::DeviceId::new(id))
     };
     let mut router = Router::new();
     router
@@ -5509,7 +5509,7 @@ fn test_interface_ipv4_addr_survives_middle_device_removal() {
     }
 
     // Removing eth0 preserves eth1's interface ID and address.
-    assert!(crate::unregister_netdev_for_test(kdevice::DeviceId::new(2)));
+    assert!(crate::unregister_netdev_for_test(drvcore::DeviceId::new(2)));
     assert_eq!(
         crate::interface_ipv4_addr("eth1"),
         Ok(core::net::Ipv4Addr::new(10, 0, 0, 2))
@@ -5535,7 +5535,7 @@ fn test_device_removal_releases_address_capacity_and_preserves_surviving_ids() {
             hardware_addr: [0; 6],
             broadcast_addr: [0xff; 6],
         })
-        .with_device_id(kdevice::DeviceId::new(model_id))
+        .with_device_id(drvcore::DeviceId::new(model_id))
     };
     let mut router = Router::new();
     let eth0 = router.add_device(kalloc_types::KBox::new(ethernet("eth0", 2)).unwrap()).unwrap();
@@ -5570,7 +5570,7 @@ fn test_device_removal_releases_address_capacity_and_preserves_surviving_ids() {
     assert_eq!(router.ipv4_addr_entries(eth1), &[entry]);
 
     router
-        .remove_device_by_model_id(kdevice::DeviceId::new(2))
+        .remove_device_by_model_id(drvcore::DeviceId::new(2))
         .unwrap();
     assert_eq!(router.local_ipv4_addrs(), vec![entry.addr]);
     assert!(router.devices.ipv4(eth0).is_none());
@@ -5592,12 +5592,12 @@ fn test_device_removal_releases_address_capacity_and_preserves_surviving_ids() {
     assert_eq!(router.add_ipv4_addr(eth2, entry), Ok(()));
     assert_eq!(router.ipv4_addr_entries(eth1), &[entry]);
     router
-        .remove_device_by_model_id(kdevice::DeviceId::new(3))
+        .remove_device_by_model_id(drvcore::DeviceId::new(3))
         .unwrap();
     assert!(router.has_ipv4_address(address));
     assert_eq!(router.ipv4_addr_entries(eth2), &[entry]);
     router
-        .remove_device_by_model_id(kdevice::DeviceId::new(4))
+        .remove_device_by_model_id(drvcore::DeviceId::new(4))
         .unwrap();
     assert!(!router.has_ipv4_address(address));
     assert!(router.local_ipv4_addrs().is_empty());
@@ -8927,7 +8927,7 @@ fn test_device_unregister_publishes_teardown_events() {
         }))
         .unwrap();
 
-    assert!(crate::unregister_netdev_for_test(kdevice::DeviceId::new(2)));
+    assert!(crate::unregister_netdev_for_test(drvcore::DeviceId::new(2)));
 
     let mut saw_down_link = false;
     let mut saw_address = false;

@@ -53,7 +53,7 @@ host kernel adapter
 - New driver needs must be represented as capability contracts first. Do not
   make a concrete driver call a host API as a shortcut.
 
-Device inventories and managed cleanup registration belong to kdevice,
+Device inventories and managed cleanup registration belong to drvcore,
 not to OS providers. The old device-res crate is retired.
 
 ## Crate Layers
@@ -61,7 +61,7 @@ not to OS providers. The old device-res crate is retired.
 Driver crates are grouped by role. See `drivers/README.md` for the local crate
 inventory.
 
-- **Framework core**: `kdevice` (device core: registry, binding/removal
+- **Framework core**: `drvcore` (device core: registry, binding/removal
   orchestration, lifecycle and topology) and `kclass` (typed runtime class
   publication and availability), both under `drivers/base/`. `driver-os-api`
   also lives there because it supplies host capability contracts and ownership
@@ -80,7 +80,7 @@ inventory.
 Directory placement does not by itself prove clean separation. The
 `kclass` `virtio-9p` feature still depends on and re-exports the concrete
 `virtio::Virtio9pDevice`; that coupling remains known debt after the move to
-`drivers/base/`. `kdevice` also still carries bus matchers. Both need separate
+`drivers/base/`. `drvcore` also still carries bus matchers. Both need separate
 consumer and ownership analysis. See `drivers/base/README.md` for the current
 dependency facts and exceptions.
 

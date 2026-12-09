@@ -19,7 +19,7 @@ use alloc::{
     vec::Vec,
 };
 
-use kdevice::{
+use drvcore::{
     DRM_RENDER_MINOR_BASE, DeviceLocation, DeviceNode, DeviceNodeKind, DeviceNodeLifecycleEvent,
     install_device_node_lifecycle_publisher,
 };

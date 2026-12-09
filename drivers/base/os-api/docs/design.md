@@ -1,7 +1,7 @@
 # Driver OS capability contracts
 
 This no_std crate replaces device-res, not the device model. Hosts implement
-MMIO, IRQ, raw DMA, CPU allocation and monotonic time operations. kdevice owns
+MMIO, IRQ, raw DMA, CPU allocation and monotonic time operations. drvcore owns
 resource inventories and LIFO cleanup; kdevmanager selects providers and maps errors.
 One driver-os-api-xkernel adapter implements production capabilities.
 
@@ -101,7 +101,7 @@ the kernel to test terminal rejection.
 No driver-model, class/RNG routing, transport driver, clock control, per-device
 DeviceDma policy or NativeIrq entry is introduced. Mainline device lifecycle and
 block claim/open/sector-I/O behavior are preserved. UT cover provider pairing,
-failure paths, typed coherent views, CPU memory, MMIO and IRQ guards; kdevice UT
+failure paths, typed coherent views, CPU memory, MMIO and IRQ guards; drvcore UT
 exercise the real managed-cleanup implementation.
 
 ## Monotonic clock context

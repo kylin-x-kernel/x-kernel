@@ -16,7 +16,7 @@ use alloc::{collections::BTreeMap, sync::Arc, sync::Weak, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use driver_os_api::{DevIrq, IrqEvent, IrqHandler, IrqHandlerToken, IrqOp, IrqResource, IrqTrigger, ResError, ResResult};
-use kdevice::{
+use drvcore::{
     BusId, DeviceId, DeviceIdentity, DeviceKind, DeviceLocation, DeviceObject, DiscoveryOrigin,
     DriverId, PlatformIdentity, ResourceSet,
 };
@@ -125,7 +125,7 @@ fn dispatch() {
 fn failed_irq_and_unbound_parent_close_transport_without_disk() {
     let early_parent = bound_parent();
     assert_eq!(
-        kdevice::ProbeContext::with_test_context(early_parent, |ctx| {
+        drvcore::ProbeContext::with_test_context(early_parent, |ctx| {
             activate(ctx, MockTransport::new(), None, None).err()
         })
         .unwrap(),
@@ -170,7 +170,7 @@ fn failed_irq_and_unbound_parent_close_transport_without_disk() {
     }
 
     // An unbound parent has no probe context; activation cannot be entered.
-    assert!(kdevice::ProbeContext::with_test_context(parent(), |_| ()).is_none());
+    assert!(drvcore::ProbeContext::with_test_context(parent(), |_| ()).is_none());
 }
 
 #[def_test(serial)]
@@ -290,7 +290,7 @@ impl Drop for ClassCleanup {
 /// Builds a disk on the test provider and activates it through the same
 /// wake-slot wiring the production `activate()` uses.
 fn activate_on_provider(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     features: u64,
 ) -> DriverResult<(BlockActivation, Arc<SpinNoIrq<virtio::mock_virtio::BlockTestHardware>>)> {
     let slot: WakeSlot = Arc::new(SpinNoIrq::new(None));
@@ -307,12 +307,12 @@ fn two_block_activations_close_independently() {
     let id_a = parent_a.id();
     let id_b = parent_b.id();
     let _classes = ClassCleanup(alloc::vec![id_a, id_b]);
-    let (activation_a, hardware_a) = kdevice::ProbeContext::with_test_context(parent_a, |ctx| {
+    let (activation_a, hardware_a) = drvcore::ProbeContext::with_test_context(parent_a, |ctx| {
         activate_on_provider(ctx, 0)
     })
     .unwrap()
     .unwrap();
-    let (activation_b, hardware_b) = kdevice::ProbeContext::with_test_context(parent_b, |ctx| {
+    let (activation_b, hardware_b) = drvcore::ProbeContext::with_test_context(parent_b, |ctx| {
         activate_on_provider(ctx, 1)
     })
     .unwrap()
@@ -341,14 +341,14 @@ fn disk_alloc_failure_closes_only_the_new_activation() {
     let id = parent.id();
     let _classes = ClassCleanup(alloc::vec![id]);
     let (activation, hardware_a) =
-        kdevice::ProbeContext::with_test_context(parent.clone(), |ctx| {
+        drvcore::ProbeContext::with_test_context(parent.clone(), |ctx| {
             activate_on_provider(ctx, 0)
         })
         .unwrap()
         .unwrap();
 
     fail_next_disk_alloc();
-    let failed = kdevice::ProbeContext::with_test_context(parent, |ctx| {
+    let failed = drvcore::ProbeContext::with_test_context(parent, |ctx| {
         activate_on_provider(ctx, 1)
     })
     .unwrap();
@@ -368,18 +368,18 @@ fn disk_alloc_failure_closes_irq_and_reclaimer_without_publish() {
     let parent = bound_parent_with_id(u64::MAX - 123);
     let id = parent.id();
     let _classes = ClassCleanup(alloc::vec![id]);
-    let disk_number_slot: Arc<SpinNoIrq<Option<kdevice::DeviceNumber>>> =
+    let disk_number_slot: Arc<SpinNoIrq<Option<drvcore::DeviceNumber>>> =
         Arc::new(SpinNoIrq::new(None));
     let queue_live_after: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
     fail_next_disk_alloc();
     let result = {
         let q = queue_live_after.clone();
         let d = disk_number_slot.clone();
-        kdevice::ProbeContext::with_test_context(parent, move |ctx| {
+        drvcore::ProbeContext::with_test_context(parent, move |ctx| {
             let slot: WakeSlot = Arc::new(SpinNoIrq::new(None));
             let (device, hardware) =
                 block_test_disk_with(0, false, resource(IRQ), &PROVIDER, wake_signal(&slot));
-            *d.lock() = Some(kdevice::DeviceNumber::new(
+            *d.lock() = Some(drvcore::DeviceNumber::new(
                 virtio::VIRTIO_BLK_MAJOR,
                 device.index() << virtio::VIRTIO_BLK_PART_BITS,
             ));

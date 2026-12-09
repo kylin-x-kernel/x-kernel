@@ -3,11 +3,11 @@
 ## Purpose
 
 `kclass` is x-kernel's typed runtime device class layer, located in
-`drivers/base/`. Built on top of the `kdevice` device core, it provides
+`drivers/base/`. Built on top of the `drvcore` device core, it provides
 type-safe publication, enumeration, lookup, and availability-subscription
 interfaces for each device category (net / block / char / hwrng / display /
 input / vsock / 9p). It lives in `drivers/base/` because it owns the typed
-class registries and the activation bridge from `kdevice`, not only the class
+class registries and the activation bridge from `drvcore`, not only the class
 trait declarations.
 
 The `virtio-9p` feature still depends on and re-exports the concrete
@@ -50,11 +50,11 @@ modifying class registry semantics, or adding new device categories.
 - No IRQ handling: interrupt registration and dispatch belong to `kirq`
   and `device-res-xkernel`; kclass stores only the `irq` metadata value.
 - No driver binding or probing: the discover → match → bind pipeline is
-  owned by `kdevice` and `kdevmanager`; kclass consumes the already-bound
+  owned by `drvcore` and `kdevmanager`; kclass consumes the already-bound
   device object at publish time.
 - No device lifecycle or node-allocation ownership: hotplug state transitions,
   class indices, major/minor numbers, and `devname` templates belong to
-  `kdevice`. kclass only supplies class-specific metadata at activation.
+  `drvcore`. kclass only supplies class-specific metadata at activation.
 - No runtime dispatch policy between consumers: after publication the
   consumer holds `ClassDevice<T>` directly and kclass steps out of the
   call path.
@@ -65,7 +65,7 @@ The Linux kernel class mechanism (`/sys/class/`) provides a view of
 devices organized by functional category, orthogonal to bus topology
 (`/sys/bus/`). `kclass` fills the same role in x-kernel:
 
-- **kdevice** owns bus attachment, lifecycle state, and driver binding;
+- **drvcore** owns bus attachment, lifecycle state, and driver binding;
 - **kclass** adds the typed per-category view
   (net/block/char/hwrng/display/input/vsock/9p) on top;
 - **kdevmanager** calls `publish_*()` after a successful probe to inject the
@@ -103,7 +103,7 @@ drivers/base/kclass/
     │                                         │
     │  ┌─────────────────────────────────┐    │
     │  │     ACTIVATION_BRIDGE           │    │
-    │  │  (kdevice event subscriber)     │    │
+    │  │  (drvcore event subscriber)     │    │
     │  │  Activated → notify_class_avail │    │
     │  │              + register node     │    │
     │  │  Removed / BindingRetired       │    │
@@ -158,9 +158,9 @@ drivers/base/kclass/
 | `ClassDeviceInner<T>` | Shared state: parent, captured `BindingRef`, immutable `PublicationId`, atomic state/`revoke_requested`, runtime, name, kind, irq, metadata |
 | `ClassRegistry<T>` | Typed registry: publish exact publications, enumerate available devices, lookup by `PublicationId`, list by `DeviceId`, subscribe to availability/removal, exact revocation orchestration |
 | `RevocationOutcome` | `Completed` (unpublish and removed callbacks done), `Deferred` (a live activation/revocation executor owns completion), `AlreadyRevoked` |
-| `ACTIVATION_BRIDGE` | Global event bridge: subscribes to `kdevice` `Activated` / `Removed` / `BindingRetired` events and drives class-level notify/remove; removable for tests via `reinstall_event_bridge_for_tests` |
+| `ACTIVATION_BRIDGE` | Global event bridge: subscribes to `drvcore` `Activated` / `Removed` / `BindingRetired` events and drives class-level notify/remove; removable for tests via `reinstall_event_bridge_for_tests` |
 | `ClassPublication::revoke` | Exact `PublicationId` request; `Deferred` means a live activation/revoke executor owns cleanup, not that the publication remains available |
-| `ClassRuntimeMetadata::device_node_class` | Supplies input capability metadata or the DRM primary class to `kdevice`; other runtime classes return no node request |
+| `ClassRuntimeMetadata::device_node_class` | Supplies input capability metadata or the DRM primary class to `drvcore`; other runtime classes return no node request |
 | `class_registries!` macro | Declaratively generates all 8 class registries and their companion functions |
 | `ClassDeviceMetadata` | Optional class-specific metadata (currently only the input class carries physical_location / unique_id) |
 | `prelude` module | Centralized re-export of all public types for publishers such as `kdevmanager` |
@@ -198,7 +198,7 @@ Published --Activated--> Activating --callback commit--> Notifying --done--> Ava
 
 ### Captured binding reference
 
-`ClassDeviceInner` captures a `kdevice::BindingRef` at construction:
+`ClassDeviceInner` captures a `drvcore::BindingRef` at construction:
 
 - driver identity is the immutable historical identity of the binding that
   created this class device; after unbind/removal it stays readable and never
@@ -249,7 +249,7 @@ Published --Activated--> Activating --callback commit--> Notifying --done--> Ava
    it calls `notify_class_available(kind, id)`, dispatching on
    `DeviceKind` to the matching class notify function. Input and display
    notify functions capture their class metadata and call
-   `kdevice::register_device_node_for_publication` for the entry's exact
+   `drvcore::register_device_node_for_publication` for the entry's exact
    `PublicationId` and captured binding before availability callbacks.
 2. `DeviceEventKind::Removed` and `DeviceEventKind::BindingRetired`
    subscribers are registered: on each event they call
@@ -420,22 +420,22 @@ encapsulation — callers could bypass device state checks.
 exchange for:
 
 - no explicit kclass init call inside `init_drivers`;
-- kclass consumers need no init-order knowledge — only that kdevice is
+- kclass consumers need no init-order knowledge — only that drvcore is
   initialized;
 - if no class feature is enabled in the build, the bridge is never
   registered.
 
 **Rejected alternative**: registering events from a global constructor
 (e.g. a dummy `LazyInit`). More "proactive", but it creates a hidden
-init-order dependency — kdevice would have to be initialized whenever
+init-order dependency — drvcore would have to be initialized whenever
 kclass constructs.
 
 ### Exact publication identity replaces same-ID retirement reservation
 
 **Choice**: every publication has a globally unique `PublicationId` allocated
-by `kdevice`, and node ownership is keyed by
+by `drvcore`, and node ownership is keyed by
 `DeviceNodeKey(DeviceId, PublicationId)`. kclass owns the publication state
-machine and credential; kdevice only owns the identity space required by the
+machine and credential; drvcore only owns the identity space required by the
 node registry.
 
 **Trade-off**: one identity allocation and a slightly larger
@@ -521,7 +521,7 @@ driver storage alive.
 
 ## Probe-context publication
 
-`publish_*` accepts the kdevice `ProbeContext` rather than a raw stable object.
+`publish_*` accepts the drvcore `ProbeContext` rather than a raw stable object.
 The class handle captures the context's exact `BindingRef`; publication never
 queries the current binding slot itself. Remove/PM contexts cannot call the
 publish API, so class publication cannot be smuggled into teardown.

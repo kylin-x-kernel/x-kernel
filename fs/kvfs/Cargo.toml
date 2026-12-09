@@ -12,7 +12,7 @@ repository.workspace = true
 kalloc-types.workspace = true
 block.workspace = true
 kcred = { workspace = true }
-kdevice = { workspace = true }
+drvcore = { workspace = true }
 kerrno = { workspace = true}
 kquota.workspace = true
 ktime_types.workspace = true

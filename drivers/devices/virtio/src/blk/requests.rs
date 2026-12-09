@@ -46,7 +46,7 @@ type RequestPointerOps = KBoxPointerOps<VirtioRequest>;
 const REQUEST_POINTER_OPS: RequestPointerOps = KBoxPointerOps::new();
 
 /// Adapter joining KBox ownership to the intrusive linked list (same
-/// hand-rolled shape as the kdevice deferred queue: the crate macro only
+/// hand-rolled shape as the drvcore deferred queue: the crate macro only
 /// supports owned pointers with blanket impls, not KBox).
 #[derive(Clone, Copy)]
 pub(super) struct RequestAdapter {
@@ -71,7 +71,7 @@ unsafe impl Sync for RequestAdapter {}
 // pointers to live, uniquely-owned nodes of this list; every node is a
 // KBox<VirtioRequest> whose `links` field is recovered via the exact
 // `offset_of!`, and the two operations are mutual inverses (same shape
-// as the kdevice deferred queue adapter, kalloc_types KBoxPointerOps).
+// as the drvcore deferred queue adapter, kalloc_types KBoxPointerOps).
 unsafe impl Adapter for RequestAdapter {
     type LinkOps = <LinkedListAtomicLink as DefaultLinkOps>::Ops;
     type PointerOps = RequestPointerOps;

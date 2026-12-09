@@ -114,8 +114,8 @@ fn iomap_mmio(
     feature = "fxmac"
 ))]
 fn first_mmio_resource(
-    device: &kdevice::DeviceObject,
-) -> driver_base::DriverResult<kdevice::MmioRegion> {
+    device: &drvcore::DeviceObject,
+) -> driver_base::DriverResult<drvcore::MmioRegion> {
     device
         .first_mmio()
         .ok_or(driver_base::DriverError::InvalidInput)
@@ -123,7 +123,7 @@ fn first_mmio_resource(
 
 #[cfg(any(feature = "ahci", feature = "sdmmc", feature = "ixgbe"))]
 fn iomap_first_mmio(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     name: &'static str,
 ) -> driver_base::DriverResult<(core::ptr::NonNull<u8>, usize)> {
     use resource::DeviceResourceExt as _;
@@ -137,7 +137,7 @@ fn iomap_first_mmio(
 ///
 /// This is the primary entry point for the driver subsystem. It:
 ///
-/// 1. Initializes the global device registry ([`kdevice::init_device_registry`]).
+/// 1. Initializes the global device registry ([`drvcore::init_device_registry`]).
 /// 2. Runs unified bus discovery and driver matching/probing via
 ///    [`discover_unified`].
 /// 3. Logs device class, device-core state, and ownership summaries at
@@ -156,7 +156,7 @@ pub fn init_drivers() {
     block_completion_dispatch::init();
 
     // Initialize global object/metadata stores before any device is activated.
-    kdevice::init_device_registry();
+    drvcore::init_device_registry();
 
     // The executor must exist before discovery so the first binding success can
     // drain any request deferred during early boot. This context is sleepable
@@ -172,12 +172,12 @@ pub fn init_drivers() {
 
 /// Snapshot the current long-lived device topology from the driver core.
 ///
-/// Returns a [`kdevice::DeviceTopology`] that can be iterated to inspect
+/// Returns a [`drvcore::DeviceTopology`] that can be iterated to inspect
 /// buses, drivers, and devices currently registered in the device model.
 /// The snapshot is a point-in-time view and does not track subsequent
 /// hot-plug or remove events.
-pub fn current_device_ownership() -> kdevice::DeviceTopology {
-    kdevice::device_topology()
+pub fn current_device_ownership() -> drvcore::DeviceTopology {
+    drvcore::device_topology()
 }
 
 /// Summarize the current long-lived ownership graph through the `kdevmanager` facade.
@@ -230,37 +230,37 @@ pub fn current_driver_ownership_summaries() -> alloc::vec::Vec<DriverOwnershipSu
 
 /// Enumerate current device cores attached to one bus through the `kdevmanager` facade.
 ///
-/// Returns all [`kdevice::DeviceCore`] handles for devices on the given bus.
-/// Each handle is a lightweight identifier usable with other `kdevice` APIs.
-pub fn current_devices_on_bus(bus: kdevice::BusId) -> alloc::vec::Vec<kdevice::DeviceCore> {
+/// Returns all [`drvcore::DeviceCore`] handles for devices on the given bus.
+/// Each handle is a lightweight identifier usable with other `drvcore` APIs.
+pub fn current_devices_on_bus(bus: drvcore::BusId) -> alloc::vec::Vec<drvcore::DeviceCore> {
     let ownership = current_device_ownership();
     ownership
         .devices_on_bus(bus)
-        .map(|device| kdevice::DeviceCore::new(device.record.id))
+        .map(|device| drvcore::DeviceCore::new(device.record.id))
         .collect()
 }
 
 /// Enumerate current device cores associated with one driver through the
 /// `kdevmanager` facade.
 ///
-/// Returns all [`kdevice::DeviceCore`] handles for devices bound to the given
+/// Returns all [`drvcore::DeviceCore`] handles for devices bound to the given
 /// driver. Useful for diagnostics, device enumeration, and debugging which
 /// hardware instances a driver is managing.
 pub fn current_devices_for_driver(
-    driver: kdevice::DriverId,
-) -> alloc::vec::Vec<kdevice::DeviceCore> {
+    driver: drvcore::DriverId,
+) -> alloc::vec::Vec<drvcore::DeviceCore> {
     let ownership = current_device_ownership();
     ownership
         .devices_for_driver(driver)
-        .map(|device| kdevice::DeviceCore::new(device.record.id))
+        .map(|device| drvcore::DeviceCore::new(device.record.id))
         .collect()
 }
 
 fn log_class_summary() {
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     let active = records
         .iter()
-        .filter(|r| r.state == kdevice::DeviceState::Active)
+        .filter(|r| r.state == drvcore::DeviceState::Active)
         .count();
     debug!("total devices: {} ({} active)", records.len(), active);
 
@@ -277,7 +277,7 @@ fn log_class_summary() {
 }
 
 fn log_device_core_summary() {
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     let mut discovered = 0usize;
     let mut matched = 0usize;
     let mut bound = 0usize;
@@ -287,12 +287,12 @@ fn log_device_core_summary() {
 
     for record in &records {
         match record.state {
-            kdevice::DeviceState::Discovered => discovered += 1,
-            kdevice::DeviceState::Matched => matched += 1,
-            kdevice::DeviceState::Bound => bound += 1,
-            kdevice::DeviceState::Active => active += 1,
-            kdevice::DeviceState::Removing => removing += 1,
-            kdevice::DeviceState::Removed => removed += 1,
+            drvcore::DeviceState::Discovered => discovered += 1,
+            drvcore::DeviceState::Matched => matched += 1,
+            drvcore::DeviceState::Bound => bound += 1,
+            drvcore::DeviceState::Active => active += 1,
+            drvcore::DeviceState::Removing => removing += 1,
+            drvcore::DeviceState::Removed => removed += 1,
         }
     }
 

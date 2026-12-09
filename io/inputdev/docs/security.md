@@ -14,7 +14,7 @@ NOWAIT applies only to callback owner storage, not the whole initialization path
 
 `inputdev` receives hardware-origin event type, code, and value fields through
 the `InputDevice` class contract. It receives device identity and lifecycle
-notifications from `kclass` and `kdevice`. It does not access userspace memory
+notifications from `kclass` and `drvcore`. It does not access userspace memory
 or hardware registers directly and contains no unsafe code.
 
 ## Invariants and thread safety

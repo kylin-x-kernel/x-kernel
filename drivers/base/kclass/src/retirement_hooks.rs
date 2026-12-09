@@ -10,7 +10,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use kdevice::{DeviceId, PublicationId};
+use drvcore::{DeviceId, PublicationId};
 use kspin::SpinNoPreempt;
 use lazyinit::LazyInit;
 

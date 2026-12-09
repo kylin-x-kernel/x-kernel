@@ -13,11 +13,11 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use driver_base::DriverResult;
+use drvcore::PublicationId;
 use kclass::{
     CharDeviceImpl, ClassDevice, char_devices, publish_char, subscribe_char_available,
     subscribe_char_removed,
 };
-use kdevice::PublicationId;
 use kspin::SpinNoPreempt;
 use lazyinit::LazyInit;
 
@@ -122,7 +122,7 @@ fn ensure_console_bridge() {
 /// The runtime implementation must wrap the same early stdout port, not another
 /// device. Called by serial adoption in task context, before driver activation.
 pub fn register_stdout_console(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     runtime: CharDeviceImpl,
 ) -> DriverResult<()> {
     ensure_console_bridge();

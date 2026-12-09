@@ -6,12 +6,12 @@
 
 use alloc::sync::Arc;
 
+use drvcore::PublicationId;
 use hwrng::HwrngDevice;
 use kalloc_types::KBox;
 use kclass::{
     ClassDevice, HwrngDeviceImpl, hwrng_devices, subscribe_hwrng_available, subscribe_hwrng_removed,
 };
-use kdevice::PublicationId;
 use kerrno::{KError, KResult};
 use klazy::Lazy;
 use kspin::SpinNoIrq;

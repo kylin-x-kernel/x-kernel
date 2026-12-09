@@ -1,20 +1,20 @@
-# kdevice — Design
+# drvcore — Design
 
 Kernel unit tests live in `ut-tests/` and are mounted from their original
 source modules with `unittest::path_mod_test!` under `cfg(unittest)`.
 
 ## Purpose
 
-`kdevice` is x-kernel's device core, located in `drivers/base/`. It provides
+`drvcore` is x-kernel's device core, located in `drivers/base/`. It provides
 the stable type definitions for the bus / device / driver triple, the global
 object registries, the lifecycle state machine, Linux-compatible device-node
 identity assignment, and event distribution infrastructure. It lives in
 `drivers/base/` rather than `drivers/contracts/` because it owns registries
 and binding/removal orchestration, not only interface declarations.
 
-`kdevice` is the bottom of the device-driver stack — `kdevmanager` (driver
+`drvcore` is the bottom of the device-driver stack — `kdevmanager` (driver
 orchestration) and `kclass` (the typed class layer) are built on top of
-it, but `kdevice` itself depends on neither. All persistent device
+it, but `drvcore` itself depends on neither. All persistent device
 topology information (bus instances, device objects, driver objects,
 discovery descriptors) and shared device-node identity (class index,
 major/minor, and `devname`) is managed here.
@@ -28,7 +28,7 @@ queries.
 The Linux kernel device model provides complete
 discover → bind → activate → remove lifecycle management through its three
 core structures (`device`, `device_driver`, `bus_type`) plus the devres
-(device resource) mechanism. x-kernel's `kdevice` lands that mechanism in
+(device resource) mechanism. x-kernel's `drvcore` lands that mechanism in
 Rust's type system and ownership model:
 
 - **Type safety**: bus instances, device objects, and driver objects are
@@ -43,7 +43,7 @@ Rust's type system and ownership model:
   `DeviceUse` guards retain the exact instance they were created from, so they
   cannot follow the object into a later binding. `DeviceRegistry` owns the
   global indexes; binding transitions are atomic through `AtomicU8` + CAS;
-- **Publication identity**: kdevice owns the opaque, globally unique
+- **Publication identity**: drvcore owns the opaque, globally unique
   `PublicationId` space because node ownership must be keyed without a kclass
   dependency. It owns no publication state or revocation permission; kclass
   owns those. `DeviceNodeKey(DeviceId, PublicationId)` lets one stable device
@@ -62,7 +62,7 @@ Rust's type system and ownership model:
 ## Scope
 
 ```text
-drivers/base/kdevice/
+drivers/base/drvcore/
 ├── Cargo.toml
 ├── docs/
 │   ├── design.md
@@ -126,7 +126,7 @@ drivers/base/kdevice/
          │ remove_device_managed        │
          ▼                              ▼
     ┌─────────────────────────────────────────────┐
-    │ kdevice                                      │
+    │ drvcore                                      │
     │                                              │
     │  ┌──────────────────────────────────────┐    │
     │  │   lifecycle::mod                      │    │
@@ -293,7 +293,7 @@ hardware usable and does not delay or re-run the explicit cleanup batch.
 `kclass` calls `register_device_node_for_publication` from the `Activated` event path for
 runtime classes that require Linux character nodes. The caller supplies the
 driver-core id, class-specific metadata, runtime name, driver name, and bus
-location. `kdevice` assigns the lowest free class index and derives both the
+location. `drvcore` assigns the lowest free class index and derives both the
 Linux `DeviceNumber` and path below `/dev` from one class template:
 
 | Kind | Names | Device numbers | Capacity |
@@ -527,7 +527,7 @@ backends only. The bound does not by itself forbid deliberately leaking a
 dynamic backend, so publication policy must still restrict nodes to boot-static
 storage. A backend cannot be unloaded, and a node handle must not be retained
 past backend destruction. Consumers query nodes in normal task/process context
-during discovery or probe; `kdevice` holds no backend lock and never calls
+during discovery or probe; `drvcore` holds no backend lock and never calls
 backend operations itself, and the contract does not declare backends
 interrupt-safe.
 
@@ -549,7 +549,7 @@ Only `device_descs_snapshot` retains the private descriptor handle; the
 carry a firmware node. Cloning a descriptor snapshot copies the handle but not
 the backend, so the copy still points at the original boot-static backend.
 Registry and per-object locks protect the copied handle, not backend queries.
-`kdevice` unit tests cover descriptor/object/probe copying, retry, absence and
+`drvcore` unit tests cover descriptor/object/probe copying, retry, absence and
 adoption; the production platform-discovery wiring is covered in `kdevmanager`.
 
 ## Flows
@@ -866,12 +866,12 @@ operations can take the same pair in opposite order when the roles swap.
 exchange for:
 
 - external crates can define custom matchers;
-- `kdevice` never enumerates all possible matcher kinds;
+- `drvcore` never enumerates all possible matcher kinds;
 - matchers can carry arbitrary state (e.g. FirmwareMatchSpec implements
   both `DeviceMatcher` and a `firmware_spec()` extension method).
 
 **Rejected alternative**: a `MatchTable` enum. Every new matcher would
-require editing `kdevice`, and externally defined matching logic would be
+require editing `drvcore`, and externally defined matching logic would be
 impossible.
 
 ### AtomicU8 lifecycle + CAS transitions
@@ -1010,7 +1010,7 @@ remove-error handling are unchanged.
 S2 adds a phase-scoped context and one typed private-data slot per binding.
 
 - `ProbeContext`, `RemoveContext`, and `PmContext` are constructed only by
-  kdevice while the caller owns the descriptor binding lock. Their private
+  drvcore while the caller owns the descriptor binding lock. Their private
   permit ties the lifetime to that write window, and a raw-pointer marker makes
   them neither `Send` nor `Sync`. The public `BindingRef` cannot register
   cleanup in production; only `ProbeContext::add_cleanup` can.
@@ -1041,8 +1041,8 @@ S2 adds a phase-scoped context and one typed private-data slot per binding.
 | `driver::data` | internal Data erasure container | lifecycle ordering or data-type policy |
 | `driver::erased` | the single typed-driver ↔ registry erasure boundary; separates driver errors from Data type mismatch | release resources on type mismatch |
 | `device::binding` | BindingRuntime state, usage, devres, DataSlot and its transition errors | call driver callbacks or perform probe/remove policy |
-| `kdevice::lifecycle` | probe/remove/Data transfer and failure classification/order; deferred probe rollback, trigger and entry takeover | hide a type mismatch as a normal driver error |
-| `kdevice::lifecycle::deferred` | pending/active intrusive queues, claimed request identity, trigger sequence, fixed executor handoff | allocate/drop request owners in trigger; own host workqueue or service contracts |
+| `drvcore::lifecycle` | probe/remove/Data transfer and failure classification/order; deferred probe rollback, trigger and entry takeover | hide a type mismatch as a normal driver error |
+| `drvcore::lifecycle::deferred` | pending/active intrusive queues, claimed request identity, trigger sequence, fixed executor handoff | allocate/drop request owners in trigger; own host workqueue or service contracts |
 | `kclass` | consume a `ProbeContext` to publish a class capability | acquire binding-write permission itself |
 | `kdevmanager::…::virtio::block` | own a block activation and perform its concrete stop/close sequence | rely on the old global activation map |
 

@@ -26,7 +26,7 @@ use super::{VirtioBindingData, capability::capability_for_supplier};
 /// the transport/function split. That is an invariant violation, never a
 /// production state, so it returns `BadState` instead of mapping anything.
 pub(super) fn activate_virtio_mmio(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     device_kind: DeviceKind,
     vtype: u32,
 ) -> DriverResult<VirtioBindingData> {
@@ -41,8 +41,8 @@ pub(super) fn activate_virtio_mmio(
     }
     let supplier = ctx.parent_supplier().ok_or(DriverError::InvalidInput)?;
     match ctx.add_dependency(supplier.clone())? {
-        kdevice::DependencyResult::Ready => {}
-        kdevice::DependencyResult::Waiting => return Err(DriverError::Deferred),
+        drvcore::DependencyResult::Ready => {}
+        drvcore::DependencyResult::Waiting => return Err(DriverError::Deferred),
     }
     // A `Ready` edge means the transport is bound, and transport bind inserts
     // the capability before returning, so a miss here is an invariant
@@ -85,7 +85,7 @@ pub(super) fn activate_virtio_mmio(
     )
 )]
 pub(super) fn dispatch_virtio_try_new<T: virtio::Transport + Send + 'static>(
-    ctx: &kdevice::ProbeContext<'_>,
+    ctx: &drvcore::ProbeContext<'_>,
     kind: DeviceKind,
     transport: T,
     irq: Option<IrqResource>,

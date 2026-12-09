@@ -20,7 +20,7 @@ kiface-console-api.workspace = true
 driver_base = { workspace = true }
 fwnode = { workspace = true }
 kclass = { workspace = true, features = ["char"] }
-kdevice = { workspace = true }
+drvcore = { workspace = true }
 khal = { workspace = true }
 kiface = { workspace = true }
 kirq = { workspace = true }

@@ -6,14 +6,14 @@
 //!
 //! These tests exercise the descriptor binding lock with real kernel tasks
 //! (`ktask`) and deterministic semaphore handshakes. They live in `kdevmanager`
-//! because `kdevice` does not depend on the task layer.
+//! because `drvcore` does not depend on the task layer.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use driver_base::{DeviceKind, DriverError, DriverResult};
 use kalloc_types::KBox;
-use kdevice::{
+use drvcore::{
     self, ActiveDeviceAdoption, BusInstance, BusTypeId, CompatibleAliasMatcher, DeviceDesc,
     DeviceDescSpec, DeviceDriver, DeviceEvent, DeviceEventKind, DeviceId, DeviceIdentity,
     DeviceLocation, DeviceMatcher, DeviceObject, DeviceRecord, DeviceState, DiscoveryOrigin,
@@ -23,7 +23,7 @@ use kspin::SpinNoPreempt;
 use ksync::Semaphore;
 use unittest::def_test;
 
-use kdevice::test_hooks::{self, BindingPause};
+use drvcore::test_hooks::{self, BindingPause};
 
 type ProbeFn = dyn Fn(Arc<DeviceObject>) -> DriverResult<()> + Send + Sync;
 
@@ -51,7 +51,7 @@ impl DeviceDriver for ThreadDriver {
         self.matcher.as_ref()
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         (self.probe)(device)
     }
@@ -61,7 +61,7 @@ fn driver(
     name: &'static str,
     alias: &'static str,
     probe: impl Fn(Arc<DeviceObject>) -> DriverResult<()> + Send + Sync + 'static,
-) -> kdevice::BoxedDriver {
+) -> drvcore::BoxedDriver {
     driver_with_matcher(name, CompatibleAliasMatcher(alias), probe)
 }
 
@@ -69,10 +69,10 @@ fn driver_with_matcher(
     name: &'static str,
     matcher: impl DeviceMatcher,
     probe: impl Fn(Arc<DeviceObject>) -> DriverResult<()> + Send + Sync + 'static,
-) -> kdevice::BoxedDriver {
+) -> drvcore::BoxedDriver {
     let matcher: KBox<dyn DeviceMatcher> =
         KBox::new(matcher).expect("test driver matcher allocation failed");
-    kdevice::BoxedDriver::new_adoptable(ThreadDriver {
+    drvcore::BoxedDriver::new_adoptable(ThreadDriver {
         name,
         matcher,
         probe: Arc::new(probe),
@@ -97,11 +97,11 @@ fn setup() -> Arc<BusInstance> {
     // A test that panics before its cleanup must not leave a blocked hook for
     // the next serial test.
     test_hooks::clear_pause_hook();
-    kdevice::reset_and_setup_platform_bus_for_tests("binding-thread-bus").1
+    drvcore::reset_and_setup_platform_bus_for_tests("binding-thread-bus").1
 }
 
 fn desc(bus: &BusInstance, location: u16, alias: &'static str) -> DeviceDesc {
-    kdevice::device_desc_add(DeviceDescSpec {
+    drvcore::device_desc_add(DeviceDescSpec {
         bus_id: bus.id(),
         parent: None,
         location: DeviceLocation::PlatformStatic { id: location },
@@ -125,7 +125,7 @@ fn desc(bus: &BusInstance, location: u16, alias: &'static str) -> DeviceDesc {
 /// dropped before the bus association is detached, and these tests must
 /// observe that intermediate state.
 fn bound_record(bus: &BusInstance, desc: &DeviceDesc) -> Option<DeviceRecord> {
-    kdevice::device_records_snapshot()
+    drvcore::device_records_snapshot()
         .into_iter()
         .find(|record| record.bus_id == bus.id() && record.location == desc.location())
 }
@@ -166,7 +166,7 @@ fn subscribe_events() -> EventTrace {
         DeviceEventKind::Removed,
     ] {
         let trace = trace.clone();
-        kdevice::subscribe_device_event_kind(
+        drvcore::subscribe_device_event_kind(
             kind,
             Arc::new(move |event| trace.lock().push((event.kind(), event_id(event)))),
         );
@@ -278,7 +278,7 @@ fn test_waiter_rechecks_and_skips_after_holder_binds() {
 
     let (probe_entered, probe_release, probe_count) =
         (entered.clone(), release.clone(), probes.clone());
-    kdevice::register_driver_object(driver("thread-holder", "thread", move |_| {
+    drvcore::register_driver_object(driver("thread-holder", "thread", move |_| {
         probe_count.fetch_add(1, Ordering::SeqCst);
         probe_entered.release();
         probe_release.acquire();
@@ -290,7 +290,7 @@ fn test_waiter_rechecks_and_skips_after_holder_binds() {
 
     let holder_outcome = cell();
     let holder_slot = holder_outcome.clone();
-    let holder = ktask::spawn(move || set_cell(&holder_slot, kdevice::probe_device_desc(id).unwrap()));
+    let holder = ktask::spawn(move || set_cell(&holder_slot, drvcore::probe_device_desc(id).unwrap()));
     let holder_started = wait_permit(&entered);
     if !holder_started {
         release.release();
@@ -300,7 +300,7 @@ fn test_waiter_rechecks_and_skips_after_holder_binds() {
 
     let waiter_outcome = cell();
     let waiter_slot = waiter_outcome.clone();
-    let waiter = ktask::spawn(move || set_cell(&waiter_slot, kdevice::probe_device_desc(id).unwrap()));
+    let waiter = ktask::spawn(move || set_cell(&waiter_slot, drvcore::probe_device_desc(id).unwrap()));
     let waiter_blocked = wait_until_blocked(&waiter);
     release.release();
     let holder_code = reap(&holder);
@@ -327,7 +327,7 @@ fn test_waiter_retries_when_holder_returns_pending() {
 
     let (probe_entered, probe_release, probe_count) =
         (entered.clone(), release.clone(), holder_probes.clone());
-    kdevice::register_driver_object(driver("thread-fail", "retry", move |_| {
+    drvcore::register_driver_object(driver("thread-fail", "retry", move |_| {
         probe_count.fetch_add(1, Ordering::SeqCst);
         probe_entered.release();
         probe_release.acquire();
@@ -339,7 +339,7 @@ fn test_waiter_retries_when_holder_returns_pending() {
 
     let holder = ktask::spawn(move || {
         assert_eq!(
-            kdevice::probe_device_desc(id).unwrap(),
+            drvcore::probe_device_desc(id).unwrap(),
             ProbeOutcome::Unclaimed
         );
     });
@@ -369,7 +369,7 @@ fn test_waiter_retries_when_holder_returns_pending() {
         Ok(())
     });
     let waiter = ktask::spawn(move || {
-        kdevice::register_driver_object(waiter_driver);
+        drvcore::register_driver_object(waiter_driver);
     });
     let scan_arrived = wait_permit(&scan_arrived);
     let waiter_blocked = wait_until_blocked(&waiter);
@@ -401,7 +401,7 @@ fn test_cross_thread_contender_never_gets_busy() {
     let release = Arc::new(Semaphore::new(0));
 
     let (probe_entered, probe_release) = (entered.clone(), release.clone());
-    kdevice::register_driver_object(driver("busy-holder", "busy", move |_| {
+    drvcore::register_driver_object(driver("busy-holder", "busy", move |_| {
         probe_entered.release();
         probe_release.acquire();
         Ok(())
@@ -412,7 +412,7 @@ fn test_cross_thread_contender_never_gets_busy() {
 
     let holder = ktask::spawn(move || {
         assert_eq!(
-            kdevice::probe_device_desc(id).unwrap(),
+            drvcore::probe_device_desc(id).unwrap(),
             ProbeOutcome::Activated
         );
     });
@@ -426,7 +426,7 @@ fn test_cross_thread_contender_never_gets_busy() {
     let contender_outcome = cell();
     let contender_slot = contender_outcome.clone();
     let contender =
-        ktask::spawn(move || set_cell(&contender_slot, kdevice::probe_device_desc(id).unwrap()));
+        ktask::spawn(move || set_cell(&contender_slot, drvcore::probe_device_desc(id).unwrap()));
     let contender_blocked = wait_until_blocked(&contender);
     release.release();
     let holder_code = reap(&holder);
@@ -454,14 +454,14 @@ fn test_waiter_binds_after_core_preparation_failure() {
 
     let (probe_entered, probe_release, a_count) =
         (entered.clone(), release.clone(), a_probes.clone());
-    kdevice::register_driver_object(driver("core-fail-a", "core", move |_| {
+    drvcore::register_driver_object(driver("core-fail-a", "core", move |_| {
         a_count.fetch_add(1, Ordering::SeqCst);
         probe_entered.release();
         probe_release.acquire();
         Err(DriverError::Io)
     }));
     let c_count = c_probes.clone();
-    kdevice::register_driver_object(driver("core-fail-c", "core", move |_| {
+    drvcore::register_driver_object(driver("core-fail-c", "core", move |_| {
         c_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }));
@@ -474,7 +474,7 @@ fn test_waiter_binds_after_core_preparation_failure() {
     // A's candidate setup succeeds; C's is the injected core failure.
     test_hooks::fail_candidate_setup_after(1);
     let holder = ktask::spawn(move || {
-        set_cell(&holder_slot, kdevice::probe_device_desc(id));
+        set_cell(&holder_slot, drvcore::probe_device_desc(id));
     });
     let holder_started = wait_permit(&entered);
     if !holder_started {
@@ -502,7 +502,7 @@ fn test_waiter_binds_after_core_preparation_failure() {
         Ok(())
     });
     let waiter = ktask::spawn(move || {
-        kdevice::register_driver_object(waiter_driver);
+        drvcore::register_driver_object(waiter_driver);
     });
     let scan_arrived = wait_permit(&scan_arrived);
     let waiter_blocked = wait_until_blocked(&waiter);
@@ -534,7 +534,7 @@ fn test_delayed_scan_rechecks_after_claim() {
     let bus = setup();
     let c_probes = Arc::new(AtomicUsize::new(0));
     let c_count = c_probes.clone();
-    kdevice::register_driver_object(driver("claim-c", "delayed", move |_| {
+    drvcore::register_driver_object(driver("claim-c", "delayed", move |_| {
         c_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }));
@@ -560,7 +560,7 @@ fn test_delayed_scan_rechecks_after_claim() {
         Ok(())
     });
     let scan = ktask::spawn(move || {
-        kdevice::register_driver_object(b_driver);
+        drvcore::register_driver_object(b_driver);
     });
     let scan_paused = wait_permit(&entered);
     if !scan_paused {
@@ -574,7 +574,7 @@ fn test_delayed_scan_rechecks_after_claim() {
     }
 
     // The scan is paused before taking the lock; C claims and binds first.
-    let claim_outcome = kdevice::probe_device_desc(id);
+    let claim_outcome = drvcore::probe_device_desc(id);
 
     release.release();
     let scan_code = reap(&scan);
@@ -594,10 +594,10 @@ fn test_delayed_scan_rechecks_after_claim() {
 fn test_remove_holds_binding_lock_through_unbind() {
     let bus = setup();
     let trace = subscribe_events();
-    kdevice::register_driver_object(driver("remove-holder", "remove-lock", |_| Ok(())));
+    drvcore::register_driver_object(driver("remove-holder", "remove-lock", |_| Ok(())));
 
     let desc = desc(&bus, 6, "remove-lock");
-    assert_eq!(kdevice::probe_device_desc(desc.id()).unwrap(), ProbeOutcome::Activated);
+    assert_eq!(drvcore::probe_device_desc(desc.id()).unwrap(), ProbeOutcome::Activated);
     let old_id = bound_record(&bus, &desc).unwrap().id;
 
     let entered = Arc::new(Semaphore::new(0));
@@ -616,7 +616,7 @@ fn test_remove_holds_binding_lock_through_unbind() {
     let remove_result = cell();
     let remove_slot = remove_result.clone();
     let remover = ktask::spawn(move || {
-        set_cell(&remove_slot, kdevice::remove_device_managed(old_id));
+        set_cell(&remove_slot, drvcore::remove_device_managed(old_id));
     });
     let remove_paused = wait_permit(&entered);
     if !remove_paused {
@@ -630,14 +630,14 @@ fn test_remove_holds_binding_lock_through_unbind() {
     // registered and still listed on its bus; only the binding slot is going
     // to be cleared after this pause. The binding lock is still held by the
     // remover.
-    let device_present = kdevice::find_device(old_id).is_some();
-    let state_during_remove = kdevice::find_device(old_id).map(|device| device.state());
+    let device_present = drvcore::find_device(old_id).is_some();
+    let state_during_remove = drvcore::find_device(old_id).map(|device| device.state());
     let bus_len_during_remove = bus.devices_snapshot().len();
 
     let binder_outcome = cell();
     let binder_slot = binder_outcome.clone();
     let binder = ktask::spawn(move || {
-        set_cell(&binder_slot, kdevice::probe_device_desc(target).unwrap());
+        set_cell(&binder_slot, drvcore::probe_device_desc(target).unwrap());
     });
     let binder_blocked = wait_until_blocked(&binder);
     let record_still_stable = bound_record(&bus, &desc).map(|record| record.id);
@@ -680,10 +680,10 @@ fn test_remove_holds_binding_lock_through_unbind() {
 #[def_test(serial)]
 fn test_remove_waits_for_inflight_probe() {
     let bus = setup();
-    kdevice::register_driver_object(driver("inflight-a", "inflight", |_| Ok(())));
+    drvcore::register_driver_object(driver("inflight-a", "inflight", |_| Ok(())));
 
     let desc = desc(&bus, 7, "inflight");
-    assert_eq!(kdevice::probe_device_desc(desc.id()).unwrap(), ProbeOutcome::Activated);
+    assert_eq!(drvcore::probe_device_desc(desc.id()).unwrap(), ProbeOutcome::Activated);
     let device_id = bound_record(&bus, &desc).unwrap().id;
 
     let entered = Arc::new(Semaphore::new(0));
@@ -702,7 +702,7 @@ fn test_remove_waits_for_inflight_probe() {
     let probe_outcome = cell();
     let probe_slot = probe_outcome.clone();
     let holder = ktask::spawn(move || {
-        set_cell(&probe_slot, kdevice::probe_device_desc(target).unwrap());
+        set_cell(&probe_slot, drvcore::probe_device_desc(target).unwrap());
     });
     let probe_paused = wait_permit(&entered);
     if !probe_paused {
@@ -715,11 +715,11 @@ fn test_remove_waits_for_inflight_probe() {
     let remove_result = cell();
     let remove_slot = remove_result.clone();
     let remover = ktask::spawn(move || {
-        set_cell(&remove_slot, kdevice::remove_device_managed(device_id));
+        set_cell(&remove_slot, drvcore::remove_device_managed(device_id));
     });
     let remover_blocked = wait_until_blocked(&remover);
     // The remover must not have committed while the probe holds the lock.
-    let observed_state = kdevice::find_device(device_id).map(|device| device.state());
+    let observed_state = drvcore::find_device(device_id).map(|device| device.state());
 
     release.release();
     let holder_code = reap(&holder);
@@ -736,7 +736,7 @@ fn test_remove_waits_for_inflight_probe() {
     assert_eq!(remover_code, Ok(0));
     assert_eq!(get_cell(&probe_outcome), Some(ProbeOutcome::Skipped));
     assert_eq!(get_cell(&remove_result), Some(Ok(())));
-    let retained = kdevice::find_device(device_id).expect("unbind keeps the stable object");
+    let retained = drvcore::find_device(device_id).expect("unbind keeps the stable object");
     assert_eq!(retained.state(), DeviceState::Discovered);
     assert!(retained.binding_ref().is_none());
     assert!(bus.devices_snapshot().is_empty());
@@ -749,10 +749,10 @@ fn test_remove_waits_for_inflight_probe() {
 /// above with the Gone entry substituted.
 fn test_gone_removal_waits_for_inflight_probe_too() {
     let bus = setup();
-    kdevice::register_driver_object(driver("inflight-a", "inflight", |_| Ok(())));
+    drvcore::register_driver_object(driver("inflight-a", "inflight", |_| Ok(())));
 
     let desc = desc(&bus, 7, "inflight");
-    assert_eq!(kdevice::probe_device_desc(desc.id()).unwrap(), ProbeOutcome::Activated);
+    assert_eq!(drvcore::probe_device_desc(desc.id()).unwrap(), ProbeOutcome::Activated);
     let device_id = bound_record(&bus, &desc).unwrap().id;
 
     let entered = Arc::new(Semaphore::new(0));
@@ -771,7 +771,7 @@ fn test_gone_removal_waits_for_inflight_probe_too() {
     let probe_outcome = cell();
     let probe_slot = probe_outcome.clone();
     let holder = ktask::spawn(move || {
-        set_cell(&probe_slot, kdevice::probe_device_desc(target).unwrap());
+        set_cell(&probe_slot, drvcore::probe_device_desc(target).unwrap());
     });
     let probe_paused = wait_permit(&entered);
     if !probe_paused {
@@ -784,14 +784,14 @@ fn test_gone_removal_waits_for_inflight_probe_too() {
     let remove_result = cell();
     let remove_slot = remove_result.clone();
     let remover = ktask::spawn(move || {
-        set_cell(&remove_slot, kdevice::remove_device_managed_with_liveness(
+        set_cell(&remove_slot, drvcore::remove_device_managed_with_liveness(
             device_id,
-            kdevice::DeviceLiveness::Gone,
+            drvcore::DeviceLiveness::Gone,
         ));
     });
     let remover_blocked = wait_until_blocked(&remover);
     // The remover must not have committed while the probe holds the lock.
-    let observed_state = kdevice::find_device(device_id).map(|device| device.state());
+    let observed_state = drvcore::find_device(device_id).map(|device| device.state());
 
     release.release();
     let holder_code = reap(&holder);
@@ -808,7 +808,7 @@ fn test_gone_removal_waits_for_inflight_probe_too() {
     assert_eq!(remover_code, Ok(0));
     assert_eq!(get_cell(&probe_outcome), Some(ProbeOutcome::Skipped));
     assert_eq!(get_cell(&remove_result), Some(Ok(())));
-    let retained = kdevice::find_device(device_id).expect("unbind keeps the stable object");
+    let retained = drvcore::find_device(device_id).expect("unbind keeps the stable object");
     assert_eq!(retained.state(), DeviceState::Discovered);
     assert!(retained.binding_ref().is_none());
     assert!(bus.devices_snapshot().is_empty());
@@ -818,7 +818,7 @@ fn test_gone_removal_waits_for_inflight_probe_too() {
 fn test_remove_waits_for_adoption_publish_window() {
     let bus = setup();
     let trace = subscribe_events();
-    let driver = kdevice::register_driver_object(driver("adopt-a", "adopted", |_| Ok(())));
+    let driver = drvcore::register_driver_object(driver("adopt-a", "adopted", |_| Ok(())));
 
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
@@ -834,7 +834,7 @@ fn test_remove_waits_for_adoption_publish_window() {
     let adopted_id = cell();
     let adopted_slot = adopted_id.clone();
     let adoption = ktask::spawn(move || {
-        let device = kdevice::adopt_active_device(ActiveDeviceAdoption {
+        let device = drvcore::adopt_active_device(ActiveDeviceAdoption {
             bus_id,
             parent: None,
             location: DeviceLocation::PlatformStatic { id: 8 },
@@ -859,7 +859,7 @@ fn test_remove_waits_for_adoption_publish_window() {
         assert!(adopt_paused, "adoption never reached AdoptionBeforeActivate");
     }
 
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     if records.len() != 1 {
         release.release();
         let _ = reap(&adoption);
@@ -872,10 +872,10 @@ fn test_remove_waits_for_adoption_publish_window() {
     let remove_result = cell();
     let remove_slot = remove_result.clone();
     let remover = ktask::spawn(move || {
-        set_cell(&remove_slot, kdevice::remove_device_managed(device_id));
+        set_cell(&remove_slot, drvcore::remove_device_managed(device_id));
     });
     let remover_blocked = wait_until_blocked(&remover);
-    let observed_state = kdevice::find_device(device_id).map(|device| device.state());
+    let observed_state = drvcore::find_device(device_id).map(|device| device.state());
 
     release.release();
     let adoption_code = reap(&adoption);
@@ -893,7 +893,7 @@ fn test_remove_waits_for_adoption_publish_window() {
     assert_eq!(remover_code, Ok(0));
     assert_eq!(get_cell(&adopted_id), Some(device_id));
     assert_eq!(get_cell(&remove_result), Some(Ok(())));
-    let retained = kdevice::find_device(device_id).expect("unbind keeps the adopted object");
+    let retained = drvcore::find_device(device_id).expect("unbind keeps the adopted object");
     assert_eq!(retained.state(), DeviceState::Discovered);
     assert!(retained.binding_ref().is_none());
     let activated_at = event_position(&trace, DeviceEventKind::Activated, device_id)
@@ -909,11 +909,11 @@ fn test_remove_waits_for_adoption_publish_window() {
 #[def_test(serial)]
 fn test_bus_driver_listing_survives_shared_removal_race() {
     let bus = setup();
-    let driver = kdevice::register_driver_object(driver("shared-race", "shared-race", |_| Ok(())));
+    let driver = drvcore::register_driver_object(driver("shared-race", "shared-race", |_| Ok(())));
 
     let first = desc(&bus, 9, "shared-race");
     let second = desc(&bus, 10, "shared-race");
-    assert_eq!(kdevice::probe_device_desc(first.id()).unwrap(), ProbeOutcome::Activated);
+    assert_eq!(drvcore::probe_device_desc(first.id()).unwrap(), ProbeOutcome::Activated);
     let first_id = bound_record(&bus, &first).unwrap().id;
     let driver_id = driver.id();
 
@@ -930,7 +930,7 @@ fn test_bus_driver_listing_survives_shared_removal_race() {
     }));
 
     let remover = ktask::spawn(move || {
-        assert_eq!(kdevice::remove_device_managed(first_id), Ok(()));
+        assert_eq!(drvcore::remove_device_managed(first_id), Ok(()));
     });
     let remove_paused = wait_permit(&entered);
     if !remove_paused {
@@ -942,7 +942,7 @@ fn test_bus_driver_listing_survives_shared_removal_race() {
 
     // The remover has removed the registry entry but has not detached the
     // bus association yet. Publish the second device in that window.
-    let second_outcome = kdevice::probe_device_desc(second.id());
+    let second_outcome = drvcore::probe_device_desc(second.id());
     let second_id = bound_record(&bus, &second).map(|record| record.id);
 
     release.release();
@@ -960,7 +960,7 @@ fn test_bus_driver_listing_survives_shared_removal_race() {
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].id(), second_id);
 
-    assert_eq!(kdevice::remove_device_managed(second_id), Ok(()));
+    assert_eq!(drvcore::remove_device_managed(second_id), Ok(()));
     assert!(bus.drivers_snapshot().is_empty());
     assert!(bus.devices_snapshot().is_empty());
 }
@@ -986,7 +986,7 @@ fn test_probe_that_waited_on_deleted_descriptor_skips() {
     let unregister_result = cell();
     let unregister_slot = unregister_result.clone();
     let unregister =
-        ktask::spawn(move || set_cell(&unregister_slot, kdevice::unregister_device_desc(id)));
+        ktask::spawn(move || set_cell(&unregister_slot, drvcore::unregister_device_desc(id)));
     let unregister_paused = wait_permit(&entered);
     if !unregister_paused {
         release.release();
@@ -1003,7 +1003,7 @@ fn test_probe_that_waited_on_deleted_descriptor_skips() {
     let probe_outcome = cell();
     let probe_slot = probe_outcome.clone();
     let probe = ktask::spawn(move || {
-        set_cell(&probe_slot, kdevice::probe_device_desc(id));
+        set_cell(&probe_slot, drvcore::probe_device_desc(id));
     });
     let probe_blocked = wait_until_blocked(&probe);
     release.release();
@@ -1020,7 +1020,7 @@ fn test_probe_that_waited_on_deleted_descriptor_skips() {
     assert_eq!(probe_code, Ok(0));
     assert_eq!(get_cell(&unregister_result), Some(Ok(())));
     assert_eq!(get_cell(&probe_outcome), Some(Ok(ProbeOutcome::Skipped)));
-    assert!(kdevice::find_device_desc(id).is_none());
+    assert!(drvcore::find_device_desc(id).is_none());
 }
 
 #[def_test(serial)]
@@ -1029,7 +1029,7 @@ fn test_unregister_waits_for_inflight_probe_success() {
     let trace = subscribe_events();
     let probes = Arc::new(AtomicUsize::new(0));
     let count = probes.clone();
-    kdevice::register_driver_object(driver("unreg-probe-ok", "unreg-probe-ok", move |_| {
+    drvcore::register_driver_object(driver("unreg-probe-ok", "unreg-probe-ok", move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }));
@@ -1051,7 +1051,7 @@ fn test_unregister_waits_for_inflight_probe_success() {
     let probe_outcome = cell();
     let probe_slot = probe_outcome.clone();
     let probe = ktask::spawn(move || {
-        set_cell(&probe_slot, kdevice::probe_device_desc(id).unwrap());
+        set_cell(&probe_slot, drvcore::probe_device_desc(id).unwrap());
     });
     let probe_paused = wait_permit(&entered);
     if !probe_paused {
@@ -1064,7 +1064,7 @@ fn test_unregister_waits_for_inflight_probe_success() {
     let unregister_result = cell();
     let unregister_slot = unregister_result.clone();
     let unregister =
-        ktask::spawn(move || set_cell(&unregister_slot, kdevice::unregister_device_desc(id)));
+        ktask::spawn(move || set_cell(&unregister_slot, drvcore::unregister_device_desc(id)));
     let unregister_blocked = wait_until_blocked(&unregister);
 
     release.release();
@@ -1083,9 +1083,9 @@ fn test_unregister_waits_for_inflight_probe_success() {
     assert_eq!(get_cell(&unregister_result), Some(Ok(())));
     assert_eq!(probes.load(Ordering::SeqCst), 1);
 
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     assert!(records.is_empty());
-    assert!(kdevice::find_device_desc(id).is_none());
+    assert!(drvcore::find_device_desc(id).is_none());
     let device_id = trace
         .lock()
         .iter()
@@ -1111,7 +1111,7 @@ fn test_unregister_waits_for_inflight_probe_failure() {
     let trace = subscribe_events();
     let probes = Arc::new(AtomicUsize::new(0));
     let count = probes.clone();
-    kdevice::register_driver_object(driver("unreg-probe-fail", "unreg-probe-fail", move |_| {
+    drvcore::register_driver_object(driver("unreg-probe-fail", "unreg-probe-fail", move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         Err(DriverError::Io)
     }));
@@ -1133,7 +1133,7 @@ fn test_unregister_waits_for_inflight_probe_failure() {
     let probe_outcome = cell();
     let probe_slot = probe_outcome.clone();
     let probe = ktask::spawn(move || {
-        set_cell(&probe_slot, kdevice::probe_device_desc(id).unwrap());
+        set_cell(&probe_slot, drvcore::probe_device_desc(id).unwrap());
     });
     let probe_paused = wait_permit(&entered);
     if !probe_paused {
@@ -1146,7 +1146,7 @@ fn test_unregister_waits_for_inflight_probe_failure() {
     let unregister_result = cell();
     let unregister_slot = unregister_result.clone();
     let unregister =
-        ktask::spawn(move || set_cell(&unregister_slot, kdevice::unregister_device_desc(id)));
+        ktask::spawn(move || set_cell(&unregister_slot, drvcore::unregister_device_desc(id)));
     let unregister_blocked = wait_until_blocked(&unregister);
 
     release.release();
@@ -1165,8 +1165,8 @@ fn test_unregister_waits_for_inflight_probe_failure() {
     assert_eq!(get_cell(&unregister_result), Some(Ok(())));
     assert_eq!(probes.load(Ordering::SeqCst), 1);
 
-    assert!(kdevice::device_records_snapshot().is_empty());
-    assert!(kdevice::find_device_desc(id).is_none());
+    assert!(drvcore::device_records_snapshot().is_empty());
+    assert!(drvcore::find_device_desc(id).is_none());
     assert!(
         trace.lock().is_empty(),
         "failed probe and unregister must not emit lifecycle events"
@@ -1206,7 +1206,7 @@ fn test_registration_scan_skips_after_unregister() {
         },
     );
     let scan = ktask::spawn(move || {
-        kdevice::register_driver_object(scan_driver);
+        drvcore::register_driver_object(scan_driver);
     });
     let scan_paused = wait_permit(&entered);
     if !scan_paused {
@@ -1221,7 +1221,7 @@ fn test_registration_scan_skips_after_unregister() {
 
     // The scan is paused before taking the lock; unregister deletes the
     // registration, so the scan must not match or probe the stale descriptor.
-    let unregister_result = kdevice::unregister_device_desc(id);
+    let unregister_result = drvcore::unregister_device_desc(id);
     release.release();
     let scan_code = reap(&scan);
     test_hooks::clear_pause_hook();
@@ -1230,8 +1230,8 @@ fn test_registration_scan_skips_after_unregister() {
     assert_eq!(scan_code, Ok(0));
     assert_eq!(probes.load(Ordering::SeqCst), 0);
     assert_eq!(matcher_calls.load(Ordering::SeqCst), 0);
-    assert!(kdevice::device_records_snapshot().is_empty());
-    assert!(kdevice::find_device_desc(id).is_none());
+    assert!(drvcore::device_records_snapshot().is_empty());
+    assert!(drvcore::find_device_desc(id).is_none());
 }
 
 #[def_test(serial)]
@@ -1240,7 +1240,7 @@ fn test_unbind_then_unregister_tears_down_once() {
     let trace = subscribe_events();
     let cleanups = Arc::new(AtomicUsize::new(0));
     let cleanup_count = cleanups.clone();
-    kdevice::register_driver_object(driver("unbind-first", "unbind-first", move |device| {
+    drvcore::register_driver_object(driver("unbind-first", "unbind-first", move |device| {
         let cleanup_count = cleanup_count.clone();
         let binding = device
             .binding_ref_for_lifecycle_write()
@@ -1256,7 +1256,7 @@ fn test_unbind_then_unregister_tears_down_once() {
     let desc = desc(&bus, 74, "unbind-first");
     let id = desc.id();
     assert_eq!(
-        kdevice::probe_device_desc(id).unwrap(),
+        drvcore::probe_device_desc(id).unwrap(),
         ProbeOutcome::Activated
     );
     let device_id = bound_record(&bus, &desc).unwrap().id;
@@ -1280,7 +1280,7 @@ fn test_unbind_then_unregister_tears_down_once() {
     let remove_result = cell();
     let remove_slot = remove_result.clone();
     let remover = ktask::spawn(move || {
-        set_cell(&remove_slot, kdevice::remove_device_managed(device_id));
+        set_cell(&remove_slot, drvcore::remove_device_managed(device_id));
     });
     let remove_paused = wait_permit(&entered);
     if !remove_paused {
@@ -1293,7 +1293,7 @@ fn test_unbind_then_unregister_tears_down_once() {
     let unregister_result = cell();
     let unregister_slot = unregister_result.clone();
     let unregister =
-        ktask::spawn(move || set_cell(&unregister_slot, kdevice::unregister_device_desc(id)));
+        ktask::spawn(move || set_cell(&unregister_slot, drvcore::unregister_device_desc(id)));
     let unregister_blocked = wait_until_blocked(&unregister);
 
     release.release();
@@ -1312,8 +1312,8 @@ fn test_unbind_then_unregister_tears_down_once() {
     assert_eq!(get_cell(&unregister_result), Some(Ok(())));
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(removed_count(&trace, device_id), 1);
-    assert!(kdevice::find_device(device_id).is_none());
-    assert!(kdevice::find_device_desc(id).is_none());
+    assert!(drvcore::find_device(device_id).is_none());
+    assert!(drvcore::find_device_desc(id).is_none());
 }
 
 #[def_test(serial)]
@@ -1322,7 +1322,7 @@ fn test_unregister_then_unbind_returns_busy_without_second_teardown() {
     let trace = subscribe_events();
     let cleanups = Arc::new(AtomicUsize::new(0));
     let cleanup_count = cleanups.clone();
-    kdevice::register_driver_object(driver("unreg-first", "unreg-first", move |device| {
+    drvcore::register_driver_object(driver("unreg-first", "unreg-first", move |device| {
         let cleanup_count = cleanup_count.clone();
         let binding = device
             .binding_ref_for_lifecycle_write()
@@ -1338,7 +1338,7 @@ fn test_unregister_then_unbind_returns_busy_without_second_teardown() {
     let desc = desc(&bus, 75, "unreg-first");
     let id = desc.id();
     assert_eq!(
-        kdevice::probe_device_desc(id).unwrap(),
+        drvcore::probe_device_desc(id).unwrap(),
         ProbeOutcome::Activated
     );
     let device_id = bound_record(&bus, &desc).unwrap().id;
@@ -1358,7 +1358,7 @@ fn test_unregister_then_unbind_returns_busy_without_second_teardown() {
     let unregister_result = cell();
     let unregister_slot = unregister_result.clone();
     let unregister =
-        ktask::spawn(move || set_cell(&unregister_slot, kdevice::unregister_device_desc(id)));
+        ktask::spawn(move || set_cell(&unregister_slot, drvcore::unregister_device_desc(id)));
     let unregister_paused = wait_permit(&entered);
     if !unregister_paused {
         release.release();
@@ -1375,7 +1375,7 @@ fn test_unregister_then_unbind_returns_busy_without_second_teardown() {
     let remove_result = cell();
     let remove_slot = remove_result.clone();
     let remover = ktask::spawn(move || {
-        set_cell(&remove_slot, kdevice::remove_device_managed(device_id));
+        set_cell(&remove_slot, drvcore::remove_device_managed(device_id));
     });
     let remover_blocked = wait_until_blocked(&remover);
 
@@ -1398,8 +1398,8 @@ fn test_unregister_then_unbind_returns_busy_without_second_teardown() {
     );
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(removed_count(&trace, device_id), 1);
-    assert!(kdevice::find_device(device_id).is_none());
-    assert!(kdevice::find_device_desc(id).is_none());
+    assert!(drvcore::find_device(device_id).is_none());
+    assert!(drvcore::find_device_desc(id).is_none());
 }
 
 #[def_test(serial)]
@@ -1408,7 +1408,7 @@ fn test_double_unregister_tears_down_once() {
     let trace = subscribe_events();
     let cleanups = Arc::new(AtomicUsize::new(0));
     let cleanup_count = cleanups.clone();
-    kdevice::register_driver_object(driver("double-unreg", "double-unreg", move |device| {
+    drvcore::register_driver_object(driver("double-unreg", "double-unreg", move |device| {
         let cleanup_count = cleanup_count.clone();
         let binding = device
             .binding_ref_for_lifecycle_write()
@@ -1424,7 +1424,7 @@ fn test_double_unregister_tears_down_once() {
     let desc = desc(&bus, 76, "double-unreg");
     let id = desc.id();
     assert_eq!(
-        kdevice::probe_device_desc(id).unwrap(),
+        drvcore::probe_device_desc(id).unwrap(),
         ProbeOutcome::Activated
     );
     let device_id = bound_record(&bus, &desc).unwrap().id;
@@ -1450,7 +1450,7 @@ fn test_double_unregister_tears_down_once() {
     let first_result = cell();
     let first_slot = first_result.clone();
     let first = ktask::spawn(move || {
-        set_cell(&first_slot, kdevice::unregister_device_desc(id));
+        set_cell(&first_slot, drvcore::unregister_device_desc(id));
     });
     let first_paused = wait_permit(&entered);
     if !first_paused {
@@ -1465,7 +1465,7 @@ fn test_double_unregister_tears_down_once() {
     let second_result = cell();
     let second_slot = second_result.clone();
     let second = ktask::spawn(move || {
-        set_cell(&second_slot, kdevice::unregister_device_desc(id));
+        set_cell(&second_slot, drvcore::unregister_device_desc(id));
     });
     let second_blocked = wait_until_blocked(&second);
 
@@ -1485,6 +1485,6 @@ fn test_double_unregister_tears_down_once() {
     assert_eq!(get_cell(&second_result), Some(Ok(())));
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(removed_count(&trace, device_id), 1);
-    assert!(kdevice::find_device(device_id).is_none());
-    assert!(kdevice::find_device_desc(id).is_none());
+    assert!(drvcore::find_device(device_id).is_none());
+    assert!(drvcore::find_device_desc(id).is_none());
 }

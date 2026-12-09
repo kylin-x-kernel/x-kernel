@@ -5,7 +5,7 @@
 use alloc::{boxed::Box, sync::Arc};
 
 use driver_base::{DeviceKind, DriverError};
-use kdevice::{BusTypeId, DeviceDriver, DeviceMatcher, DeviceObject, PciDeviceId, PciIdsMatcher};
+use drvcore::{BusTypeId, DeviceDriver, DeviceMatcher, DeviceObject, PciDeviceId, PciIdsMatcher};
 
 use crate::driver_registry::BoxedDriver;
 
@@ -35,7 +35,7 @@ impl DeviceDriver for IxgbeDriver {
         &IXGBE_MATCH
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> driver_base::DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> driver_base::DriverResult<()> {
         let (vaddr, mmio_size) = crate::iomap_first_mmio(ctx, "ixgbe-bar")?;
         let vaddr = vaddr.as_ptr() as usize;
 

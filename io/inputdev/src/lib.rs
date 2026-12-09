@@ -15,13 +15,13 @@ use alloc::{
 };
 
 use bitmaps::Bitmap;
+use drvcore::PublicationId;
 use kalloc_types::KBox;
 use kclass::{
     ABS_CNT, ABS_MT_FIRST, ABS_MT_LAST, ABS_MT_SLOT, ClassDevice, Event, EventType, InputDevice,
     InputDeviceImpl, InputEventNotifier, input_devices as class_input_devices,
     subscribe_input_available, subscribe_input_removed,
 };
-use kdevice::PublicationId;
 use ksync::Mutex;
 use ktime_types::{MonotonicInstant, SystemTime};
 use kworkng::{SubmitError, WorkHandle};

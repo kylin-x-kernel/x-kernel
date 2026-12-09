@@ -138,7 +138,7 @@ impl<D: DeviceDriver + 'static> ErasedDeviceDriver for D {
     }
 }
 
-/// Public opaque driver handle. Type erasure stays inside kdevice.
+/// Public opaque driver handle. Type erasure stays inside drvcore.
 #[derive(Clone)]
 pub struct BoxedDriver {
     ops: Arc<dyn ErasedDeviceDriver>,
@@ -157,19 +157,19 @@ impl BoxedDriver {
     /// The associated type bound is what guarantees `Data=()`.
     ///
     /// ```compile_fail
-    /// use kdevice::{DeviceDriver, DeviceMatcher, DriverResult, ProbeContext};
+    /// use drvcore::{DeviceDriver, DeviceMatcher, DriverResult, ProbeContext};
     ///
     /// struct DataDriver;
-    /// static MATCHER: kdevice::NeverMatcher = kdevice::NeverMatcher;
+    /// static MATCHER: drvcore::NeverMatcher = drvcore::NeverMatcher;
     /// impl DeviceDriver for DataDriver {
     ///     type Data = u8;
     ///     fn name(&self) -> &'static str { "data" }
-    ///     fn device_kind(&self) -> kdevice::DeviceKind { kdevice::DeviceKind::Char }
-    ///     fn bus_types(&self) -> &'static [kdevice::BusTypeId] { &[] }
+    ///     fn device_kind(&self) -> drvcore::DeviceKind { drvcore::DeviceKind::Char }
+    ///     fn bus_types(&self) -> &'static [drvcore::BusTypeId] { &[] }
     ///     fn matcher(&self) -> &dyn DeviceMatcher { &MATCHER }
     ///     fn probe_device(&self, _: &ProbeContext<'_>) -> DriverResult<u8> { Ok(0) }
     /// }
-    /// let _ = kdevice::BoxedDriver::new_adoptable(DataDriver);
+    /// let _ = drvcore::BoxedDriver::new_adoptable(DataDriver);
     /// ```
     pub fn new_adoptable<D: DeviceDriver<Data = ()> + 'static>(driver: D) -> Self {
         Self {

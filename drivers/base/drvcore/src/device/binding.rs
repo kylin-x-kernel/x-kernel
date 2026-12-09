@@ -140,7 +140,7 @@ impl BindingRef {
     }
 
     /// Exact-instance cleanup registration used only by `ProbeContext` and
-    /// kdevice-internal devm helpers.
+    /// drvcore-internal devm helpers.
     pub(crate) fn runtime(&self) -> &Arc<BindingRuntime> {
         &self.runtime
     }

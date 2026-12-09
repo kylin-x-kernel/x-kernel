@@ -56,7 +56,7 @@ interfaces.
 ## Trust model and external boundaries
 
 Class handles come from `kclass`; node identities, device locations, names,
-and numbers come from trusted `kdevice::DeviceNode` events.
+and numbers come from trusted `drvcore::DeviceNode` events.
 User space can open, read, poll, mmap, and issue ioctls through the generated
 character nodes. The projection never accepts user-selected device numbers or
 kernel object identities and does not allocate identifiers itself.
@@ -172,8 +172,8 @@ provider crates.
 - A driver-core `DeviceId` has at most one filesystem projection record.
 - Every `DeviceFile` uses the exact name and character-device number in its
   source `DeviceNode`.
-- Removal detaches old file objects before the `kdevice` callback returns and
-  before `kdevice` releases the class index for reuse.
+- Removal detaches old file objects before the `drvcore` callback returns and
+  before `drvcore` releases the class index for reuse.
 - A stale remove event cannot delete a replacement record because removal
   compares the complete `DeviceNode` snapshot.
 - Directory lookup returns only a file object still present in the projection
@@ -186,7 +186,7 @@ provider crates.
 ## Thread safety
 
 `DeviceProjection` is protected by one `ksync::Mutex`. Per-open evdev operations
-use an `EventClient` mutex; DRM uses its own locks. `kdevice` delivers owned node snapshots
+use an `EventClient` mutex; DRM uses its own locks. `drvcore` delivers owned node snapshots
 without holding its registry lock, so no borrowed registry data escapes into
 devfs. Removal extracts the record before running detach and `cdev_del`. The
 implementation requires normal task context and may allocate. Hard-IRQ code
@@ -220,7 +220,7 @@ limitation must not be presented as a complete suspend-aware clock.
 
 | ID | Failure mode | Local effect | System effect | Severity | Handling |
 |----|--------------|--------------|---------------|----------|----------|
-| F-01 | Class index space is exhausted in kdevice | No add event reaches devfs | Existing devices remain usable | 3 | `kclass` logs the device-node assignment failure; allocation policy remains in kdevice. |
+| F-01 | Class index space is exhausted in drvcore | No add event reaches devfs | Existing devices remain usable | 3 | `kclass` logs the device-node assignment failure; allocation policy remains in drvcore. |
 | F-02 | Character-device unregister races with lookup | Lookup either clones the old object or reports not found | An already opened old object reports removal | 3 | Registry serialization plus detached file semantics. |
 | F-03 | Active class handle cannot be found for an add event | The `/dev` node is absent | sysfs may still expose the identity | 3 | Log the inconsistent activation ordering; `kclass` publishes nodes only from the active transition. |
 | F-04 | Removal wins during initial snapshot insertion | The callback waits for initialization | No stale node survives | 4 | Initialization holds the projection mutex across subscription and snapshot insertion, then the queued remove callback deletes the record. |
@@ -261,7 +261,7 @@ links before the callback runs).
 ## Audit checklist
 
 - Keep subscriptions installed before snapshots are read.
-- Keep `kdevice` callback delivery outside its registry lock.
+- Keep `drvcore` callback delivery outside its registry lock.
 - Never allocate or reinterpret node names and numbers inside devfs.
 - Preserve detached-fd behavior before enabling index reuse.
 - Add a class adapter before accepting a new `DeviceNodeKind` in devfs.

@@ -2,7 +2,7 @@
 
 ## Trust boundary
 
-All identity and capability fields come from immutable `kdevice::DeviceNode`
+All identity and capability fields come from immutable `drvcore::DeviceNode`
 snapshots. Sysfs validates user-supplied action names before calling the shared
 publisher. Driver text used in NUL-delimited messages has control characters
 replaced with spaces so it cannot inject fields.

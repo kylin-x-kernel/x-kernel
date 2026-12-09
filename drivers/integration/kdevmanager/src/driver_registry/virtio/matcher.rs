@@ -9,7 +9,7 @@
 //! drivers claim only children, and PCI descriptors keep the config-space
 //! type matcher.
 
-use kdevice::{DeviceDesc, DeviceMatcher, FirmwareMatchSpec, MatchResult, VirtioTypeMatcher};
+use drvcore::{DeviceDesc, DeviceMatcher, FirmwareMatchSpec, MatchResult, VirtioTypeMatcher};
 
 /// Matcher chosen by the transport the driver is registered for.
 ///

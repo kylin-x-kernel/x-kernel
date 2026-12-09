@@ -5,7 +5,7 @@
 use alloc::vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use kdevice::{
+use drvcore::{
     BoxedDriver, BusTypeId, DeviceDriver, DeviceId, DeviceKind, DeviceMatcher, DriverId,
     NeverMatcher,
 };
@@ -38,7 +38,7 @@ impl DeviceDriver for TestDriver {
         &NeverMatcher
     }
 
-    fn probe_device(&self, _: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, _: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         Ok(())
     }
 
@@ -46,7 +46,7 @@ impl DeviceDriver for TestDriver {
         true
     }
 
-    fn suspend(&self, _: &kdevice::PmContext<'_>, _: Option<&mut ()>) -> DriverResult<()> {
+    fn suspend(&self, _: &drvcore::PmContext<'_>, _: Option<&mut ()>) -> DriverResult<()> {
         self.visits.lock().push(self.number);
         if self.number == 2 && self.must_fail.load(Ordering::Relaxed) {
             Err(DriverError::ResourceBusy)
@@ -55,7 +55,7 @@ impl DeviceDriver for TestDriver {
         }
     }
 
-    fn resume(&self, _: &kdevice::PmContext<'_>, _: Option<&mut ()>) -> DriverResult<()> {
+    fn resume(&self, _: &drvcore::PmContext<'_>, _: Option<&mut ()>) -> DriverResult<()> {
         self.visits.lock().push(self.number + 10);
         Ok(())
     }
@@ -112,7 +112,7 @@ fn failed_device_prefix_recovers_before_a_complete_retry() {
 
 struct SnapshotDriver {
     name: &'static str,
-    matcher: kdevice::CompatibleAliasMatcher,
+    matcher: drvcore::CompatibleAliasMatcher,
 }
 
 impl DeviceDriver for SnapshotDriver {
@@ -129,32 +129,32 @@ impl DeviceDriver for SnapshotDriver {
     fn matcher(&self) -> &dyn DeviceMatcher {
         &self.matcher
     }
-    fn probe_device(&self, _ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, _ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         Ok(())
     }
     fn supports_suspend(&self) -> bool {
         true
     }
-    fn suspend(&self, _: &kdevice::PmContext<'_>, _: Option<&mut ()>) -> DriverResult<()> {
+    fn suspend(&self, _: &drvcore::PmContext<'_>, _: Option<&mut ()>) -> DriverResult<()> {
         Ok(())
     }
-    fn resume(&self, _: &kdevice::PmContext<'_>, _: Option<&mut ()>) -> DriverResult<()> {
+    fn resume(&self, _: &drvcore::PmContext<'_>, _: Option<&mut ()>) -> DriverResult<()> {
         Ok(())
     }
 }
 
-fn snapshot_desc(bus: &kdevice::BusInstance, location: u16, alias: &'static str) -> kdevice::DeviceDesc {
-    kdevice::device_desc_add(kdevice::DeviceDescSpec {
+fn snapshot_desc(bus: &drvcore::BusInstance, location: u16, alias: &'static str) -> drvcore::DeviceDesc {
+    drvcore::device_desc_add(drvcore::DeviceDescSpec {
         bus_id: bus.id(),
         parent: None,
-        location: kdevice::DeviceLocation::PlatformStatic { id: location },
-        origin: kdevice::DiscoveryOrigin::PlatformStatic,
-        identity: DeviceIdentity::Platform(kdevice::PlatformIdentity {
+        location: drvcore::DeviceLocation::PlatformStatic { id: location },
+        origin: drvcore::DiscoveryOrigin::PlatformStatic,
+        identity: DeviceIdentity::Platform(drvcore::PlatformIdentity {
             alias: Some(alias),
             firmware_id: None,
         }),
         transport: None,
-        resources: kdevice::ResourceSet::new(),
+        resources: drvcore::ResourceSet::new(),
         dma: None,
         intx: None,
         firmware_node: None,
@@ -199,23 +199,23 @@ fn power_snapshot_holds_device_refs() {
         "C4: prepare must not re-query ids through find_device"
     );
 
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("power-snapshot-bus");
-    let driver = kdevice::register_driver_object(kdevice::BoxedDriver::new(SnapshotDriver {
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("power-snapshot-bus");
+    let driver = drvcore::register_driver_object(drvcore::BoxedDriver::new(SnapshotDriver {
         name: "pm-snapshot-a",
-        matcher: kdevice::CompatibleAliasMatcher("pm-snapshot-a"),
+        matcher: drvcore::CompatibleAliasMatcher("pm-snapshot-a"),
     }));
     let first = snapshot_desc(&bus, 0x9001, "pm-snapshot-a");
     let second = snapshot_desc(&bus, 0x9002, "pm-snapshot-a");
     assert_eq!(
-        kdevice::probe_device_desc(first.id()).unwrap(),
-        kdevice::ProbeOutcome::Activated
+        drvcore::probe_device_desc(first.id()).unwrap(),
+        drvcore::ProbeOutcome::Activated
     );
     assert_eq!(
-        kdevice::probe_device_desc(second.id()).unwrap(),
-        kdevice::ProbeOutcome::Activated
+        drvcore::probe_device_desc(second.id()).unwrap(),
+        drvcore::ProbeOutcome::Activated
     );
 
-    let snapshot = kdevice::live_device_objects();
+    let snapshot = drvcore::live_device_objects();
     let held: Vec<Arc<DeviceObject>> = snapshot
         .iter()
         .filter(|device| device.record_snapshot().driver_id == Some(driver.id()))
@@ -234,18 +234,18 @@ fn power_snapshot_holds_device_refs() {
 
     let removed = held[0].id();
     let survivor = held[1].id();
-    kdevice::remove_device_managed(removed).unwrap();
+    drvcore::remove_device_managed(removed).unwrap();
     // Strong refs in the snapshot and in `power` keep both objects usable
     // after one device left its binding.
     assert_eq!(held[0].record_snapshot().driver_id, None);
-    assert_ne!(held[0].state(), kdevice::DeviceState::Active);
-    assert_eq!(held[1].state(), kdevice::DeviceState::Active);
+    assert_ne!(held[0].state(), drvcore::DeviceState::Active);
+    assert_eq!(held[1].state(), drvcore::DeviceState::Active);
     assert_eq!(survivor, held[1].id());
-    let after = kdevice::live_device_objects();
+    let after = drvcore::live_device_objects();
     assert!(
         after.iter().any(|device| Arc::ptr_eq(device, &held[1])),
         "the surviving object must be the same strong reference"
     );
 
-    kdevice::remove_device_managed(survivor).unwrap();
+    drvcore::remove_device_managed(survivor).unwrap();
 }

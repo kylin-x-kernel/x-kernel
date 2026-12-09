@@ -69,7 +69,7 @@ kclass = { workspace = true, features = ["display"] }
 inputdev = { workspace = true, optional = true }
 console_driver = { workspace = true, optional = true }
 driver_base.workspace = true
-kdevice.workspace = true
+drvcore.workspace = true
 kdevice_uevent.workspace = true
 unittest.workspace = true
 

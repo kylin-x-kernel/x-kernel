@@ -42,17 +42,17 @@ fn actions_accept_only_the_linux_kobject_set() {
     reason = "CG-049-no-std-box-in-kernel-tests: the production CharDeviceImpl/DeferredNodeRetirement API requires a standard Box owner"
 )]
 fn drm_render_node_has_its_own_uevent_projection() {
-    let device = Arc::new(kdevice::DeviceObject::new_bound_for_test(
-        kdevice::DeviceId::new(9001),
-        kdevice::DeviceKind::Display,
+    let device = Arc::new(drvcore::DeviceObject::new_bound_for_test(
+        drvcore::DeviceId::new(9001),
+        drvcore::DeviceKind::Display,
     ));
     let binding = device.binding_ref().expect("fixture binding");
-    let publication = kdevice::PublicationId::allocate().expect("publication id");
-    let node = kdevice::register_device_node_for_publication(
+    let publication = drvcore::PublicationId::allocate().expect("publication id");
+    let node = drvcore::register_device_node_for_publication(
         device.id(),
         publication,
         &binding,
-        kdevice::DeviceNodeClass::Drm(kdevice::DrmDeviceNodeMetadata::new(
+        drvcore::DeviceNodeClass::Drm(drvcore::DrmDeviceNodeMetadata::new(
             String::from("Virtual-1"),
             String::from("connected"),
             String::from("On"),
@@ -61,11 +61,11 @@ fn drm_render_node_has_its_own_uevent_projection() {
         )),
         String::from("display"),
         String::from("test"),
-        kdevice::DeviceLocation::PlatformStatic { id: 9001 },
+        drvcore::DeviceLocation::PlatformStatic { id: 9001 },
         None,
     )
     .expect("a DRM node must register");
-    let render_minor = kdevice::DRM_RENDER_MINOR_BASE + node.index();
+    let render_minor = drvcore::DRM_RENDER_MINOR_BASE + node.index();
 
     assert_eq!(
         render_uevent_path(&node),
@@ -92,12 +92,12 @@ fn drm_render_node_has_its_own_uevent_projection() {
     );
 
     assert_eq!(
-        kdevice::unregister_device_node_for_publication(
+        drvcore::unregister_device_node_for_publication(
             device.id(),
             publication,
             &binding,
             Box::new(|| {}),
         ),
-        kdevice::NodeRemoval::Removed
+        drvcore::NodeRemoval::Removed
     );
 }

@@ -39,7 +39,7 @@ fn gsi_route_goes_through_map_gsi_not_the_hwirq_path() {
         },
     )
     .expect("GSI mapping accepted");
-    assert_eq!(seen.get(), Some((28, kdevice::IrqTrigger::LevelLow)));
+    assert_eq!(seen.get(), Some((28, drvcore::IrqTrigger::LevelLow)));
     assert_eq!(mapped.virq().raw(), 9);
 }
 
@@ -63,7 +63,7 @@ fn hwirq_route_keeps_the_irq_route_desc_path() {
     .expect("hwirq mapping accepted");
     let route = seen.get().expect("map_irq was called");
     assert_eq!(route.hwirq, 35);
-    assert_eq!(route.trigger, kdevice::IrqTrigger::LevelHigh);
+    assert_eq!(route.trigger, drvcore::IrqTrigger::LevelHigh);
     assert_eq!(route.controller, driver_os_api::IrqController::Gic);
     assert_eq!(route.domain, None);
     assert_eq!(mapped.virq().raw(), 7);

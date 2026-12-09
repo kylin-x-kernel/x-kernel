@@ -39,7 +39,7 @@ kaddr_layout.workspace = true
 kalloc.workspace = true
 kcpu.workspace = true
 kcpu_id_map.workspace = true
-kdevice.workspace = true
+drvcore.workspace = true
 entropy.workspace = true
 khal.workspace = true
 klockstat = { workspace = true, optional = true }

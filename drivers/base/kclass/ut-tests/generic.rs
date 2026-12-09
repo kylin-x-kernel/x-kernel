@@ -11,7 +11,7 @@
 use alloc::sync::Arc;
 
 use driver_base::DeviceKind;
-use kdevice::{DeviceId, DeviceObject};
+use drvcore::{DeviceId, DeviceObject};
 use unittest::{assert, assert_eq, def_test};
 
 use crate::{Event, EventType, RevocationOutcome};
@@ -403,12 +403,12 @@ fn test_two_input_publications_have_independent_real_nodes() {
     const ID: u64 = 0xB1_2006;
     let fixture = fixture(ID);
     fixture.parent.force_active_for_test();
-    let first = kdevice::ProbeContext::with_test_context(fixture.parent.clone(), |ctx| {
+    let first = drvcore::ProbeContext::with_test_context(fixture.parent.clone(), |ctx| {
         crate::publish_input(ctx, Box::new(TestInput))
     })
     .expect("probe context")
     .expect("first input publication");
-    let second = kdevice::ProbeContext::with_test_context(fixture.parent.clone(), |ctx| {
+    let second = drvcore::ProbeContext::with_test_context(fixture.parent.clone(), |ctx| {
         crate::publish_input(ctx, Box::new(TestInput))
     })
     .expect("probe context")
@@ -416,11 +416,11 @@ fn test_two_input_publications_have_independent_real_nodes() {
 
     let first_id = first.publication_id();
     let second_id = second.publication_id();
-    let first_node = kdevice::device_nodes_snapshot()
+    let first_node = drvcore::device_nodes_snapshot()
         .into_iter()
         .find(|node| node.publication_id() == first_id)
         .expect("first real node");
-    let second_node = kdevice::device_nodes_snapshot()
+    let second_node = drvcore::device_nodes_snapshot()
         .into_iter()
         .find(|node| node.publication_id() == second_id)
         .expect("second real node");
@@ -431,12 +431,12 @@ fn test_two_input_publications_have_independent_real_nodes() {
         RevocationOutcome::Completed
     );
     assert!(
-        kdevice::device_nodes_snapshot()
+        drvcore::device_nodes_snapshot()
             .iter()
             .all(|node| node.publication_id() != first_id)
     );
     assert!(
-        kdevice::device_nodes_snapshot()
+        drvcore::device_nodes_snapshot()
             .iter()
             .any(|node| node.publication_id() == second_id)
     );

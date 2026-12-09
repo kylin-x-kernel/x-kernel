@@ -8,8 +8,8 @@ use alloc::{boxed::Box, sync::Arc};
 
 use driver_base::{DriverError, DriverResult};
 use driver_os_api::{IrqEvent, IrqResource};
+use drvcore::ProbeContext;
 use kclass::prelude::DisplayDevice;
-use kdevice::ProbeContext;
 use kspin::SpinNoPreempt;
 use virtio::{GpuHost, Transport, VirtIoGpuDev};
 
@@ -52,7 +52,7 @@ pub(super) fn activate<T: Transport + Send + 'static>(
         };
         if kclass::find_display_publication(publication).is_some()
             && work_gpu.refresh_info().is_some()
-            && let Some(node) = kdevice::device_nodes_snapshot()
+            && let Some(node) = drvcore::device_nodes_snapshot()
                 .into_iter()
                 .find(|n| n.publication_id() == publication)
         {

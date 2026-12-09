@@ -8,8 +8,8 @@ use unittest::{assert_eq, assert_ne, def_test};
 use super::*;
 
 /// A minimal connector snapshot for a test DRM card.
-fn drm_metadata() -> kdevice::DrmDeviceNodeMetadata {
-    kdevice::DrmDeviceNodeMetadata::new(
+fn drm_metadata() -> drvcore::DrmDeviceNodeMetadata {
+    drvcore::DrmDeviceNodeMetadata::new(
         String::from("Virtual-1"),
         String::from("connected"),
         String::from("On"),
@@ -151,21 +151,21 @@ fn platform_devices_expose_a_modalias_uevent() {
     // DRM node here would take `card0`, making the DRM test's node `card1` and
     // failing its `card0-Virtual-1` assertion depending on run order. The
     // platform-uevent projection is the same for every kind.
-    let device = Arc::new(kdevice::DeviceObject::new_bound_for_test(
-        kdevice::DeviceId::new(9003),
-        kdevice::DeviceKind::Input,
+    let device = Arc::new(drvcore::DeviceObject::new_bound_for_test(
+        drvcore::DeviceId::new(9003),
+        drvcore::DeviceKind::Input,
     ));
     let binding = device.binding_ref().expect("fixture binding");
-    let publication = kdevice::PublicationId::allocate().expect("publication id");
-    let node = kdevice::register_device_node_for_publication(
+    let publication = drvcore::PublicationId::allocate().expect("publication id");
+    let node = drvcore::register_device_node_for_publication(
         device.id(),
         publication,
         &binding,
-        kdevice::DeviceNodeClass::Input(kdevice::InputDeviceNodeMetadata::new(
+        drvcore::DeviceNodeClass::Input(drvcore::InputDeviceNodeMetadata::new(
             String::from("test-input"),
             String::from("test"),
             String::from("test"),
-            kdevice::InputDeviceNodeId {
+            drvcore::InputDeviceNodeId {
                 bus_type: 0x19,
                 vendor: 1,
                 product: 2,
@@ -176,7 +176,7 @@ fn platform_devices_expose_a_modalias_uevent() {
         )),
         String::from("virtio-input-mmio"),
         String::from("test"),
-        kdevice::DeviceLocation::Mmio {
+        drvcore::DeviceLocation::Mmio {
             base: 0xa003e00,
             size: 0x1000,
         },
@@ -208,13 +208,13 @@ fn platform_devices_expose_a_modalias_uevent() {
 
     // Release the node so a later test's `build_tree` does not see it.
     assert_eq!(
-        kdevice::unregister_device_node_for_publication(
+        drvcore::unregister_device_node_for_publication(
             device.id(),
             publication,
             &binding,
             Box::new(|| {}),
         ),
-        kdevice::NodeRemoval::Removed
+        drvcore::NodeRemoval::Removed
     );
 }
 
@@ -229,24 +229,24 @@ fn platform_devices_expose_a_modalias_uevent() {
     reason = "CG-049-no-std-box-in-kernel-tests: the production CharDeviceImpl/DeferredNodeRetirement API requires a standard Box owner"
 )]
 fn drm_nodes_project_a_render_minor() {
-    let device = Arc::new(kdevice::DeviceObject::new_bound_for_test(
-        kdevice::DeviceId::new(9002),
-        kdevice::DeviceKind::Display,
+    let device = Arc::new(drvcore::DeviceObject::new_bound_for_test(
+        drvcore::DeviceId::new(9002),
+        drvcore::DeviceKind::Display,
     ));
     let binding = device.binding_ref().expect("fixture binding");
-    let publication = kdevice::PublicationId::allocate().expect("publication id");
-    let node = kdevice::register_device_node_for_publication(
+    let publication = drvcore::PublicationId::allocate().expect("publication id");
+    let node = drvcore::register_device_node_for_publication(
         device.id(),
         publication,
         &binding,
-        kdevice::DeviceNodeClass::Drm(drm_metadata()),
+        drvcore::DeviceNodeClass::Drm(drm_metadata()),
         String::from("display"),
         String::from("test"),
-        kdevice::DeviceLocation::PlatformStatic { id: 9002 },
+        drvcore::DeviceLocation::PlatformStatic { id: 9002 },
         None,
     )
     .expect("a DRM node must register");
-    let minor = kdevice::DRM_RENDER_MINOR_BASE + node.index();
+    let minor = drvcore::DRM_RENDER_MINOR_BASE + node.index();
     let projected = Arc::new(ProjectedDevice::new(node.clone()));
     let mut nodes = BTreeMap::new();
     nodes.insert(node.key(), projected);
@@ -299,13 +299,13 @@ fn drm_nodes_project_a_render_minor() {
     );
 
     assert_eq!(
-        kdevice::unregister_device_node_for_publication(
+        drvcore::unregister_device_node_for_publication(
             device.id(),
             publication,
             &binding,
             Box::new(|| {}),
         ),
-        kdevice::NodeRemoval::Removed
+        drvcore::NodeRemoval::Removed
     );
 }
 

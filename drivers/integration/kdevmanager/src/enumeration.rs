@@ -6,12 +6,12 @@
 //!
 //! Bus backends use [`EnumerationContext`] while emitting discovery-stage
 //! descriptors. Matching/probing is run after enumeration through the current
-//! `kdevice` compatibility bridge.
+//! `drvcore` compatibility bridge.
 
 use alloc::vec::Vec;
 
 use driver_base::DriverResult;
-use kdevice::{DeviceDesc, DeviceDescId, DeviceDescSpec, ProbeOutcome};
+use drvcore::{DeviceDesc, DeviceDescId, DeviceDescSpec, ProbeOutcome};
 
 use crate::bus::{backend::SlotOutcome, slot_evidence::LedgerKey};
 
@@ -22,7 +22,7 @@ use crate::bus::{backend::SlotOutcome, slot_evidence::LedgerKey};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BookedObject {
     /// Object identity (unbind target).
-    pub(crate) device: kdevice::DeviceId,
+    pub(crate) device: drvcore::DeviceId,
     /// Descriptor identity (unregister target).
     pub(crate) desc: DeviceDescId,
 }
@@ -44,7 +44,7 @@ pub(crate) struct PublicationDeferral {
 ///
 /// Bus backends use [`EnumerationContext`] while emitting discovery-stage
 /// descriptors. Matching/probing is run after enumeration through the current
-/// `kdevice` compatibility bridge.
+/// `drvcore` compatibility bridge.
 pub struct EnumerationContext {
     pending: Vec<DeviceDesc>,
     unclaimed: Vec<DeviceDesc>,
@@ -120,7 +120,7 @@ impl EnumerationContext {
     /// copy that later probe attempts rebuild from, so a retried probe keeps
     /// the same firmware-node association.
     pub fn register_device(&mut self, spec: DeviceDescSpec) -> DriverResult<DeviceDescId> {
-        let desc = kdevice::device_desc_add(spec)?;
+        let desc = drvcore::device_desc_add(spec)?;
         let id = desc.id();
         self.registered_count += 1;
         self.pending.push(desc);
@@ -133,7 +133,7 @@ impl EnumerationContext {
         let mut activated = 0usize;
 
         for desc in pending {
-            match kdevice::probe_device_desc(desc.id()) {
+            match drvcore::probe_device_desc(desc.id()) {
                 Ok(ProbeOutcome::Activated) => activated += 1,
                 Ok(ProbeOutcome::Skipped | ProbeOutcome::Deferred) => {}
                 Ok(ProbeOutcome::Unmatched | ProbeOutcome::Unclaimed) => self.add_unclaimed(desc),

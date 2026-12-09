@@ -5,12 +5,12 @@
 use alloc::boxed::Box;
 
 use driver_base::{Device, DeviceKind};
-use kdevice::DeviceObject;
+use drvcore::DeviceObject;
 use kclass::CharDevice;
 use unittest::def_test;
 
 use super::*;
-use kdevice::DeviceId;
+use drvcore::DeviceId;
 
 struct DummyConsole;
 
@@ -76,7 +76,7 @@ fn stdout_identity_requires_local_handle_and_clears_on_removal() {
         publication
     );
     assert!(!subsystem.stdout_handle().unwrap().is_available());
-    let other = kdevice::PublicationId::allocate().unwrap();
+    let other = drvcore::PublicationId::allocate().unwrap();
     assert!(subsystem.remove(other).is_none());
     assert_eq!(
         subsystem.stdout_handle().unwrap().publication_id(),

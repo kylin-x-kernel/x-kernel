@@ -8,7 +8,7 @@ of the object model described in `design.md`.
 A card has two minors; the render minor is `128 + card index` and both resolve
 to the same `DrmDevice`.
 
-- **Topology**: `kdevice::DeviceNode::render_device_number()` /
+- **Topology**: `drvcore::DeviceNode::render_device_number()` /
   `render_devname()` are the only place the `128 + index` rule is written down.
   devfs registers a second cdev for the same card, `kdevice-uevent` publishes
   the render `DEVPATH`/`DEVNAME`/`uevent`, and sysfs projects

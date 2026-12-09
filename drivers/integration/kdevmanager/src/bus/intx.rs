@@ -11,7 +11,7 @@
 //! and never escape as ACPI types.
 
 use driver_os_api::{IrqOp, IrqResource};
-use kdevice::{DiscoveryOrigin, IntxRouteStatus};
+use drvcore::{DiscoveryOrigin, IntxRouteStatus};
 use pci::{DeviceFunction, PciConfigAccess};
 
 use super::{acpi_owner, map_pci_legacy_irq};

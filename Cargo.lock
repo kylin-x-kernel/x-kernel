@@ -366,8 +366,8 @@ dependencies = [
  "bitflags 2.13.2",
  "driver-os-api",
  "driver_base",
+ "drvcore",
  "intrusive-collections",
- "kdevice",
  "kerrno",
  "klazy",
  "kspin",
@@ -689,9 +689,9 @@ version = "0.3.0-rc1"
 dependencies = [
  "arm_pl011",
  "driver_base",
+ "drvcore",
  "fwnode",
  "kclass",
- "kdevice",
  "khal",
  "kiface",
  "kiface-console-api",
@@ -1178,6 +1178,7 @@ dependencies = [
  "dmabuf",
  "driver_base",
  "drmdevice",
+ "drvcore",
  "entropy",
  "fbdevice",
  "gimli 0.34.0",
@@ -1188,7 +1189,6 @@ dependencies = [
  "kalloc-types",
  "kclass",
  "kcred",
- "kdevice",
  "kdevice-uevent",
  "kerrno",
  "kexec",
@@ -1366,6 +1366,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "drvcore"
+version = "0.3.0-rc1"
+dependencies = [
+ "driver-os-api",
+ "driver_base",
+ "fwnode",
+ "intrusive-collections",
+ "kalloc-types",
+ "kerrno",
+ "kmutex",
+ "kspin",
+ "lazyinit",
+ "log",
+ "smallvec",
+ "unittest",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1465,11 +1483,11 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 name = "entropy"
 version = "0.3.0-rc1"
 dependencies = [
+ "drvcore",
  "hwrng",
  "kalloc-types",
  "karch",
  "kclass",
- "kdevice",
  "kerrno",
  "khal",
  "klazy",
@@ -2091,9 +2109,9 @@ name = "inputdev"
 version = "0.3.0-rc1"
 dependencies = [
  "bitmaps",
+ "drvcore",
  "kalloc-types",
  "kclass",
- "kdevice",
  "ksync",
  "ktime",
  "ktime_types",
@@ -2329,9 +2347,9 @@ dependencies = [
  "char_driver",
  "display",
  "driver_base",
+ "drvcore",
  "hwrng",
  "input",
- "kdevice",
  "kspin",
  "lazyinit",
  "log",
@@ -2419,28 +2437,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "kdevice"
-version = "0.3.0-rc1"
-dependencies = [
- "driver-os-api",
- "driver_base",
- "fwnode",
- "intrusive-collections",
- "kalloc-types",
- "kerrno",
- "kmutex",
- "kspin",
- "lazyinit",
- "log",
- "smallvec",
- "unittest",
-]
-
-[[package]]
 name = "kdevice-uevent"
 version = "0.3.0-rc1"
 dependencies = [
- "kdevice",
+ "drvcore",
  "klazy",
  "knet",
  "unittest",
@@ -2460,6 +2460,7 @@ dependencies = [
  "driver-os-api",
  "driver-os-api-xkernel",
  "driver_base",
+ "drvcore",
  "hwrng",
  "input",
  "intrusive-collections",
@@ -2471,7 +2472,6 @@ dependencies = [
  "kclass",
  "kcompletion",
  "kcpu_id_map",
- "kdevice",
  "kdevice-uevent",
  "kdma",
  "khal",
@@ -3018,6 +3018,7 @@ dependencies = [
  "arrayvec",
  "async-channel",
  "bitflags 2.13.2",
+ "drvcore",
  "entropy",
  "enum_dispatch",
  "etherparse",
@@ -3028,7 +3029,6 @@ dependencies = [
  "kclass",
  "kcpu_id_map",
  "kcred",
- "kdevice",
  "kerrno",
  "khal",
  "kidentity",
@@ -3736,12 +3736,12 @@ dependencies = [
  "bytemuck",
  "char_driver",
  "console-driver",
+ "drvcore",
  "intrusive-collections",
  "kalloc-types",
  "kclass",
  "kcpu_id_map",
  "kcred",
- "kdevice",
  "kerrno",
  "khal",
  "klazy",
@@ -3788,13 +3788,13 @@ version = "0.3.0-rc1"
 dependencies = [
  "bitflags 2.13.2",
  "block",
+ "drvcore",
  "hashbrown 0.15.5",
  "inherit-methods-macro",
  "intrusive-collections",
  "iov_iter",
  "kalloc-types",
  "kcred",
- "kdevice",
  "kerrno",
  "klazy",
  "kpoll",
@@ -4910,6 +4910,7 @@ dependencies = [
 name = "procfs"
 version = "0.3.0-rc1"
 dependencies = [
+ "drvcore",
  "entropy",
  "iov_iter",
  "kaddr_layout",
@@ -4919,7 +4920,6 @@ dependencies = [
  "kcpu",
  "kcpu_id_map",
  "kcred",
- "kdevice",
  "kerrno",
  "kfd_objects",
  "khal",
@@ -5771,9 +5771,9 @@ name = "sysfs"
 version = "0.3.0-rc1"
 dependencies = [
  "block",
+ "drvcore",
  "kalloc-types",
  "kcpu_id_map",
- "kdevice",
  "kdevice-uevent",
  "kerrno",
  "khal",

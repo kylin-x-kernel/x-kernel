@@ -5,7 +5,7 @@
 //! Common VFS data types.
 
 /// Device number stored in special inodes (`dev_t`).
-pub use kdevice::DeviceNumber as DeviceId;
+pub use drvcore::DeviceNumber as DeviceId;
 use ktime_types::SystemTime;
 
 use crate::Dentry;

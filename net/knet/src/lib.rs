@@ -208,7 +208,7 @@ pub fn init_network() -> KResult<()> {
     Ok(())
 }
 
-fn subscribe_network_unregister(publication: kdevice::PublicationId) {
+fn subscribe_network_unregister(publication: drvcore::PublicationId) {
     subscribe_net_removed(Arc::new(move |_, removed| {
         if removed != publication {
             return;
@@ -224,7 +224,7 @@ fn subscribe_network_unregister(publication: kdevice::PublicationId) {
 /// Takes [`control::network_config_lock`] so teardown is serialized with
 /// control-plane mutations.
 #[cfg(unittest)]
-pub(crate) fn unregister_netdev_for_test(id: kdevice::DeviceId) -> bool {
+pub(crate) fn unregister_netdev_for_test(id: drvcore::DeviceId) -> bool {
     if !SERVICE.is_inited() {
         return false;
     }
@@ -236,7 +236,7 @@ pub(crate) fn unregister_netdev_for_test(id: kdevice::DeviceId) -> bool {
     true
 }
 
-pub(crate) fn unregister_netdev(publication: kdevice::PublicationId) -> bool {
+pub(crate) fn unregister_netdev(publication: drvcore::PublicationId) -> bool {
     if !SERVICE.is_inited() {
         return false;
     }

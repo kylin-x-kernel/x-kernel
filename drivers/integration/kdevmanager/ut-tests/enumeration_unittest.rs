@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use kdevice::{
+use drvcore::{
     DeviceDescSpec, DeviceIdentity, DeviceLocation, DiscoveryOrigin, PlatformIdentity,
     ResourceSet,
 };
@@ -10,8 +10,8 @@ use unittest::{assert_eq, def_test};
 
 use super::*;
 
-fn reset_model() -> alloc::sync::Arc<kdevice::BusInstance> {
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("enumeration-test-bus");
+fn reset_model() -> alloc::sync::Arc<drvcore::BusInstance> {
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("enumeration-test-bus");
     bus
 }
 
@@ -38,15 +38,15 @@ fn test_register_device_publishes_a_discovered_stable_object() {
         })
         .unwrap();
 
-    let desc = kdevice::find_device_desc(id).unwrap();
+    let desc = drvcore::find_device_desc(id).unwrap();
     assert_eq!(desc.id(), id);
     assert_eq!(context.registered_count(), 1);
     // Registration publishes the stable object before any driver binds it:
     // the record exists, projects `Discovered`, and carries no driver.
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].id, desc.device_id());
-    assert_eq!(records[0].state, kdevice::DeviceState::Discovered);
+    assert_eq!(records[0].state, drvcore::DeviceState::Discovered);
     assert_eq!(records[0].driver_id, None);
 }
 

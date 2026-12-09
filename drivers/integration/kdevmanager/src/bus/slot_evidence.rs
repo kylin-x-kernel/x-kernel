@@ -22,7 +22,7 @@ use alloc::{
     vec::Vec,
 };
 
-use kdevice::{BusId, DeviceId};
+use drvcore::{BusId, DeviceId};
 use smallvec::SmallVec;
 
 use super::backend::{SlotIdentity, SlotOutcome};

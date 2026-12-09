@@ -12,7 +12,7 @@ documentation.workspace = true
 [dependencies]
 block.workspace = true
 kalloc-types.workspace = true
-kdevice.workspace = true
+drvcore.workspace = true
 kerrno.workspace = true
 kcpu_id_map.workspace = true
 khal.workspace = true

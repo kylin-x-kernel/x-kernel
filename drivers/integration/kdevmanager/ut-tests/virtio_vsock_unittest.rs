@@ -10,7 +10,7 @@
 
 use alloc::sync::Arc;
 
-use kdevice::{DeviceId, DeviceKind, DeviceObject};
+use drvcore::{DeviceId, DeviceKind, DeviceObject};
 use unittest::{assert, def_test};
 use virtio::{DeviceType, mock_virtio::MockTransport};
 
@@ -50,8 +50,8 @@ fn vsock_transport() -> MockTransport {
     transport
 }
 
-fn with_ctx<R>(parent: &Arc<DeviceObject>, f: impl FnOnce(&kdevice::ProbeContext<'_>) -> R) -> R {
-    kdevice::ProbeContext::with_test_context(parent.clone(), f)
+fn with_ctx<R>(parent: &Arc<DeviceObject>, f: impl FnOnce(&drvcore::ProbeContext<'_>) -> R) -> R {
+    drvcore::ProbeContext::with_test_context(parent.clone(), f)
         .expect("bound fixture admits a probe context")
 }
 

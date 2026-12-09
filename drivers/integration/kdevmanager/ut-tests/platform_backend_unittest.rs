@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use driver_base::{DeviceKind, DriverResult};
-use kdevice::{DeviceDriver, DeviceMatcher, FirmwareMatchSpec, register_driver_object};
+use drvcore::{DeviceDriver, DeviceMatcher, FirmwareMatchSpec, register_driver_object};
 use khal::firmware::devices::{
     FirmwareDevice, FirmwareSource, FwError, FwIrqSpec, FwMmioResource, FwNode, FwNodeId,
     FwNodeOps, FwProperty, FwReference, FwSource, MmioResource,
@@ -127,15 +127,15 @@ impl DeviceDriver for RecordingDriver {
         DeviceKind::Char
     }
 
-    fn bus_types(&self) -> &'static [kdevice::BusTypeId] {
-        &[kdevice::BusTypeId::PLATFORM]
+    fn bus_types(&self) -> &'static [drvcore::BusTypeId] {
+        &[drvcore::BusTypeId::PLATFORM]
     }
 
     fn matcher(&self) -> &dyn DeviceMatcher {
         &SPEC
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         PROBED_NODE.store(
             device
@@ -157,8 +157,8 @@ fn device(firmware_id: &'static str, irq: Result<Option<FwIrqSpec<'static>>, FwE
     }
 }
 
-fn setup() -> (PlatformBackend, EnumerationContext, kdevice::BusId) {
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("platform-backend-bus");
+fn setup() -> (PlatformBackend, EnumerationContext, drvcore::BusId) {
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("platform-backend-bus");
     (PlatformBackend::new(), EnumerationContext::new(), bus.id())
 }
 
@@ -176,15 +176,15 @@ fn firmware_device_registration_preserves_node_association() {
     assert_eq!(context.probe_pending(), 1);
     assert_eq!(PROBED_NODE.load(Ordering::SeqCst), NODE_RAW);
 
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     assert_eq!(records.len(), 1);
-    let device = kdevice::find_device(records[0].id).unwrap();
+    let device = drvcore::find_device(records[0].id).unwrap();
     assert_eq!(device.firmware_node(), Some(dev.node));
 }
 
 #[def_test(serial)]
 fn firmware_device_helper_registers_described_mmio_without_transport() {
-    use kdevice::{DeviceIdentity, DeviceLocation, MmioRegion, PlatformIdentity, ResourceDesc};
+    use drvcore::{DeviceIdentity, DeviceLocation, MmioRegion, PlatformIdentity, ResourceDesc};
 
     let (mut backend, mut context, bus_id) = setup();
 
@@ -198,7 +198,7 @@ fn firmware_device_helper_registers_described_mmio_without_transport() {
         .unwrap();
     assert_eq!(context.registered_count(), 2);
 
-    let descs = kdevice::device_descs_snapshot();
+    let descs = drvcore::device_descs_snapshot();
     assert_eq!(descs.len(), 2);
     let transport = descs.iter().find(|desc| desc.parent().is_none()).unwrap();
     assert_eq!(
@@ -263,7 +263,7 @@ fn firmware_device_helper_rejects_malformed_mmio_without_registering() {
         .register_firmware_device(&mut context, bus_id, &malformed)
         .is_err());
     assert_eq!(context.registered_count(), 0);
-    assert!(kdevice::device_descs_snapshot().is_empty());
+    assert!(drvcore::device_descs_snapshot().is_empty());
 
     // A later, well-formed node is still registered: the failure is reported
     // to the caller, which keeps the first error while enumeration continues.
@@ -272,12 +272,12 @@ fn firmware_device_helper_rejects_malformed_mmio_without_registering() {
         .register_firmware_device(&mut context, bus_id, &valid)
         .is_ok());
     assert_eq!(context.registered_count(), 1);
-    assert_eq!(kdevice::device_descs_snapshot().len(), 1);
+    assert_eq!(drvcore::device_descs_snapshot().len(), 1);
 }
 
 #[def_test(serial)]
 fn firmware_device_helper_registers_absent_mmio_and_reports_failure() {
-    use kdevice::DeviceLocation;
+    use drvcore::DeviceLocation;
 
     let (mut backend, mut context, bus_id) = setup();
 
@@ -289,7 +289,7 @@ fn firmware_device_helper_registers_absent_mmio_and_reports_failure() {
         .register_firmware_device(&mut context, bus_id, &absent_mmio)
         .is_ok());
     assert_eq!(context.registered_count(), 1);
-    let descs = kdevice::device_descs_snapshot();
+    let descs = drvcore::device_descs_snapshot();
     assert_eq!(descs.len(), 1);
     assert!(matches!(
         descs[0].location(),
@@ -304,7 +304,7 @@ fn firmware_device_helper_registers_absent_mmio_and_reports_failure() {
         .register_firmware_device(&mut context, bus_id, &failed)
         .is_err());
     assert_eq!(context.registered_count(), 1);
-    assert_eq!(kdevice::device_descs_snapshot().len(), 1);
+    assert_eq!(drvcore::device_descs_snapshot().len(), 1);
 }
 
 /// The (a) cell for the bus-rescan audit: a platform rescan registers
@@ -318,12 +318,12 @@ fn rescan_registers_nothing_new() {
     backend
         .register_firmware_device(&mut context, bus_id, &dev)
         .unwrap();
-    let before = kdevice::device_descs_snapshot().len();
+    let before = drvcore::device_descs_snapshot().len();
     backend
         .rescan(&mut EnumerationContext::new(), bus_id)
         .expect("platform rescan is a documented no-op");
     assert_eq!(
-        kdevice::device_descs_snapshot().len(),
+        drvcore::device_descs_snapshot().len(),
         before,
         "platform rescan must leave the descriptor book untouched"
     );

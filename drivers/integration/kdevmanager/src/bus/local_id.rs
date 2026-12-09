@@ -5,7 +5,7 @@
 //! Backend-local location ID allocator.
 //!
 //! Bus backends often need a small per-backend monotonically increasing
-//! identifier to build [`DeviceLocation`](kdevice::DeviceLocation)
+//! identifier to build [`DeviceLocation`](drvcore::DeviceLocation)
 //! values (for example `FirmwareNode { id }` / `PlatformStatic { id }`).
 //! Keep this helper local to `bus/` so discovery code can reuse it without
 //! duplicating counters in every backend implementation.

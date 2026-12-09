@@ -36,8 +36,8 @@ use core::{
 
 pub use backing_dev::BackingDevInfo;
 pub use bio::{Bio, BioMemory, BioOperation, BioOperations, BioVec, BioVecRef};
+use drvcore::DeviceNumber;
 pub use flush::WriteGeneration;
-use kdevice::DeviceNumber;
 use kerrno::{KError, KResult};
 use klazy::Lazy;
 use ksync::Mutex;

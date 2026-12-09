@@ -10,9 +10,9 @@ repository.workspace = true
 documentation.workspace = true
 
 [package.metadata.cargo-shear]
-# Guest fixtures in ut-tests/tty_ntty.rs use kdevice::DeviceObject and DeviceId.
+# Guest fixtures in ut-tests/tty_ntty.rs use drvcore::DeviceObject and DeviceId.
 # Workspace cargo-shear excludes ut-tests; cfg(unittest) requires a normal dependency.
-ignored = ["kdevice"]
+ignored = ["drvcore"]
 
 [dependencies]
 kalloc-types.workspace = true
@@ -23,7 +23,7 @@ kcpu_id_map.workspace = true
 console_driver.workspace = true
 char_driver.workspace = true
 kclass = { workspace = true, features = ["char"] }
-kdevice.workspace = true
+drvcore.workspace = true
 kerrno.workspace = true
 khal.workspace = true
 klogger.workspace = true

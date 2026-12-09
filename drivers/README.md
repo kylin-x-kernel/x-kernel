@@ -8,7 +8,7 @@ contract it is implementing or consuming.
 ```text
               driver framework core and contracts
                ┌────────────────────────────────────┐
-               │ kdevice / kclass / driver-os-api   │
+               │ drvcore / kclass / driver-os-api   │
                │ driver_base / block / net / char / ... │
                └───────────────┬────────────────────┘
                                │
@@ -33,8 +33,8 @@ without owning device registries:
 
 | Crate | Role |
 |------|------|
-| `kdevice` | Device core: bus/device/driver model, resource descriptions, topology, lifecycle, binding/removal orchestration and device-managed cleanup helpers/storage. |
-| `kclass` | Runtime publication layer for typed device classes, class availability events, and the activation bridge from `kdevice`. |
+| `drvcore` | Device core: bus/device/driver model, resource descriptions, topology, lifecycle, binding/removal orchestration and device-managed cleanup helpers/storage. |
+| `kclass` | Runtime publication layer for typed device classes, class availability events, and the activation bridge from `drvcore`. |
 | `driver-os-api` | OS-neutral MMIO, IRQ, DMA, CPU memory and time contracts with owning guards. |
 
 See [base/README.md](base/README.md) for current dependency facts, prohibited
@@ -70,10 +70,10 @@ These crates or modules adapt the portable driver contracts to X-Kernel:
 |----------------|------|
 | `driver-os-api-xkernel` | Implements `driver-os-api` provider traits using `memspace`, `kirq`, `kdma`, and `khal`. |
 | `kdevmanager` | X-Kernel driver orchestration: bus discovery, provider holder, concrete-driver glue, and publication into `kclass`. |
-| `kdevice-uevent` | Adapts ordered `kdevice` node lifecycle events to X-Kernel kobject netlink messages and shared sysfs formatting. |
+| `kdevice-uevent` | Adapts ordered `drvcore` node lifecycle events to X-Kernel kobject netlink messages and shared sysfs formatting. |
 | `irq-driver`, `timer-driver`, `rtc-driver`, `x86-apic`, `aarch64-pmuv3` | Host/platform driver integration pieces. |
 | `console-driver` | Boot and console integration; ordinary reusable serial drivers should use driver contracts instead. |
-| `pci`, `dice-driver` | Bus and boot-discovery integration. Keep host-specific conversions in adapter code, not in `kdevice` or portable drivers. |
+| `pci`, `dice-driver` | Bus and boot-discovery integration. Keep host-specific conversions in adapter code, not in `drvcore` or portable drivers. |
 
 Adapter crates may depend on host-kernel implementation crates, but should do so
 only to implement or consume driver subsystem contracts.
@@ -108,7 +108,7 @@ first, implement it in an adapter crate, then pass the provider through
 - Avoid adding broad public helper APIs in adapter crates. Adapter crates should
   mainly expose provider types or integration entry points.
 
-ResourceDesc/Set and explicit-provider managed cleanup helpers belong to kdevice.
+ResourceDesc/Set and explicit-provider managed cleanup helpers belong to drvcore.
 The old device-res contract and adapter are removed, not retained as aliases.
 
 ## Kernel Unit-Test Storage

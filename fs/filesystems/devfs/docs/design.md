@@ -37,13 +37,13 @@ retains a registry guard across allocation or iteration.
 ## Purpose
 
 `devfs` provides X-Kernel's singleton `devtmpfs` instance. It projects
-device-node identities assigned by `kdevice` into `/dev` character nodes and
+device-node identities assigned by `drvcore` into `/dev` character nodes and
 adapts input and display class handles to VFS file operations.
 
 ## Responsibilities
 
 - Create `/dev/input/eventN`, `/dev/dri/cardN` and `/dev/dri/renderD{128+N}`
-  from `kdevice::DeviceNode` events.
+  from `drvcore::DeviceNode` events.
 - Create the static `/dev/dma_heap/{system,cma}` heap nodes when the
   `dma-heap` feature (selected by `KFEAT_DMA_HEAP`) is enabled. They hand out
   dma-buf descriptors through `DMA_HEAP_IOCTL_ALLOC`; the two names share one
@@ -57,7 +57,7 @@ adapts input and display class handles to VFS file operations.
 
 `devfs` does not discover hardware, bind drivers, assign class indices,
 allocate major/minor numbers, choose `devname` values, or publish facts to
-sysfs. `kdevice` owns those identities and their lifecycle; `kclass` publishes
+sysfs. `drvcore` owns those identities and their lifecycle; `kclass` publishes
 the runtime input and display capabilities. KVFS owns generic pathname,
 permission, inode, mount, and character-device dispatch semantics.
 
@@ -159,7 +159,7 @@ kclass input/display activation
                │
                │ register_device_node
                ▼
-      kdevice DeviceNode registry
+      drvcore DeviceNode registry
       ├── index and dev_t assignment
       ├── devname templates
       └── add/remove notifications
@@ -200,23 +200,23 @@ The optional `dma-heap` feature pulls in `dmabuf` with its `heap` exporter; the
 top-level `KFEAT_DMA_HEAP` selects it through `kfeat`/`devfs`, and it is what
 installs the `/dev/dma_heap/{system,cma}` nodes.
 
-`devfs` depends on `kdevice`, `kclass` and `kdevice_uevent`. The last one is
+`devfs` depends on `drvcore`, `kclass` and `kdevice_uevent`. The last one is
 how a DRM card publishes the Linux `change`/`HOTPLUG=1` notification when the
 display backend reports a new size: devfs owns the `DeviceNode`, so it installs
 the sink that turns the DRM event into that uevent. `sysfs` depends directly on
-`kdevice`; there is no dependency edge from sysfs to devfs.
+`drvcore`; there is no dependency edge from sysfs to devfs.
 
 ## Initialization and lifecycle
 
 1. `new_devfs` creates the singleton superblock and private root mount.
 2. `dynamic::initialize` creates `DeviceProjection`, subscribes to
-   `kdevice::DeviceNodeEvent`, and receives the current snapshot atomically.
+   `drvcore::DeviceNodeEvent`, and receives the current snapshot atomically.
 3. Initialization holds the projection mutex while installing the subscriber
    and applying the snapshot. A concurrent callback waits and therefore cannot
    make an older snapshot overwrite a newer removal.
 4. An add event looks up the already-active class handle by `DeviceId`, creates
    `EventDev` or `DrmDevice`, and registers the exact `DeviceNumber` assigned by
-   `kdevice`. For a DRM node it registers the primary minor first, then the
+   `drvcore`. For a DRM node it registers the primary minor first, then the
    render minor from `DeviceNode::render_device_number()` over the same
    `DrmDevice`. If render registration fails, the primary character device is
    deleted before returning, so no unremovable half-projection is recorded.
@@ -224,7 +224,7 @@ the sink that turns the DRM event into that uevent. `sysfs` depends directly on
    without rebuilding the directory or retaining cached dentries.
 6. A remove event deletes the projection record, detaches the file object,
    unregisters both DRM character-device numbers (primary and render), and
-   returns. `kdevice` releases the class index only after all projection
+   returns. `drvcore` releases the class index only after all projection
    callbacks finish.
 
 Open files retain their concrete backend through KVFS dispatch after removal.
@@ -316,7 +316,7 @@ worker. Hard-IRQ dispatch does not enter `EventDev` or take a client mutex.
 ## Concurrency model
 
 One `Mutex<DeviceProjection>` serializes filesystem record changes and lookup.
-The `kdevice` registry never invokes callbacks while holding its own lock.
+The `drvcore` registry never invokes callbacks while holding its own lock.
 Removal extracts the record before running the class-specific detach callback
 or calling `cdev_del`, so those operations cannot re-enter the projection
 mutex.

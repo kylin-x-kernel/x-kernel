@@ -10,7 +10,7 @@
 use alloc::sync::Arc;
 
 use driver_base::{DeviceKind, DriverError, DriverResult};
-use kdevice::{BusTypeId, DeviceDriver, DeviceMatcher, FirmwareMatchSpec, VirtioTypeMatcher};
+use drvcore::{BusTypeId, DeviceDriver, DeviceMatcher, FirmwareMatchSpec, VirtioTypeMatcher};
 
 use super::{
     activate_pci::activate_virtio_device,
@@ -67,7 +67,7 @@ impl DeviceDriver for VirtioDriver {
         &self.matcher
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<Self::Data> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<Self::Data> {
         activate_virtio_device(ctx, self.bus_type, self.kind, self.device_type)
     }
 
@@ -77,7 +77,7 @@ impl DeviceDriver for VirtioDriver {
 
     fn suspend(
         &self,
-        _ctx: &kdevice::PmContext<'_>,
+        _ctx: &drvcore::PmContext<'_>,
         data: Option<&mut Self::Data>,
     ) -> DriverResult<()> {
         #[cfg(feature = "virtio-blk")]
@@ -90,7 +90,7 @@ impl DeviceDriver for VirtioDriver {
 
     fn resume(
         &self,
-        _ctx: &kdevice::PmContext<'_>,
+        _ctx: &drvcore::PmContext<'_>,
         data: Option<&mut Self::Data>,
     ) -> DriverResult<()> {
         #[cfg(feature = "virtio-blk")]
@@ -103,7 +103,7 @@ impl DeviceDriver for VirtioDriver {
 
     fn remove(
         &self,
-        _ctx: &kdevice::RemoveContext<'_>,
+        _ctx: &drvcore::RemoveContext<'_>,
         data: Option<&mut Self::Data>,
     ) -> DriverResult<()> {
         #[cfg(feature = "virtio-blk")]
@@ -139,7 +139,7 @@ impl DeviceDriver for VirtioMmioTransportDriver {
         &self.matcher
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device();
         let Some(mmio) = device.first_mmio() else {
             return Err(DriverError::Unsupported);
@@ -182,7 +182,7 @@ impl DeviceDriver for VirtioMmioTransportDriver {
 
     fn remove(
         &self,
-        ctx: &kdevice::RemoveContext<'_>,
+        ctx: &drvcore::RemoveContext<'_>,
         _data: Option<&mut Self::Data>,
     ) -> DriverResult<()> {
         remove_capability(ctx.device().id(), ctx.binding());
@@ -201,7 +201,7 @@ impl DeviceDriver for VirtioMmioTransportDriver {
 
     fn suspend(
         &self,
-        _ctx: &kdevice::PmContext<'_>,
+        _ctx: &drvcore::PmContext<'_>,
         _data: Option<&mut Self::Data>,
     ) -> DriverResult<()> {
         Ok(())
@@ -209,7 +209,7 @@ impl DeviceDriver for VirtioMmioTransportDriver {
 
     fn resume(
         &self,
-        _ctx: &kdevice::PmContext<'_>,
+        _ctx: &drvcore::PmContext<'_>,
         _data: Option<&mut Self::Data>,
     ) -> DriverResult<()> {
         Ok(())

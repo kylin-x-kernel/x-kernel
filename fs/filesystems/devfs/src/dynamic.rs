@@ -6,14 +6,14 @@
 
 use alloc::{borrow::Cow, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
+use drvcore::{
+    DeviceNode, DeviceNodeEvent, DeviceNodeKey, DeviceNodeKind, PublicationId,
+    subscribe_device_nodes,
+};
 use kalloc_types::KBox;
 use kclass::find_display_publication;
 #[cfg(feature = "input")]
 use kclass::find_input_publication;
-use kdevice::{
-    DeviceNode, DeviceNodeEvent, DeviceNodeKey, DeviceNodeKind, PublicationId,
-    subscribe_device_nodes,
-};
 use klazy::Once;
 use ksync::Mutex;
 use kvfs::{

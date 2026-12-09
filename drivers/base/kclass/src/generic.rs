@@ -12,7 +12,7 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use driver_base::{Device, DeviceKind, DriverError, DriverResult};
-use kdevice::{
+use drvcore::{
     BindingRef, BusId, DeviceCore, DeviceId, DeviceLocation, DeviceObject, DeviceState, DriverId,
     PublicationId,
 };

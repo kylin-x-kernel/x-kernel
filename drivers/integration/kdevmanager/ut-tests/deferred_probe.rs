@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use ksync::Semaphore;
 
 use driver_base::{DeviceKind, DriverError, DriverResult};
-use kdevice::{
+use drvcore::{
     ActiveDeviceAdoption, BusTypeId, CompatibleAliasMatcher, DeviceDesc, DeviceDescSpec,
     DeviceDriver, DeviceIdentity, DeviceLocation, DeviceMatcher, DiscoveryOrigin, PlatformIdentity,
     ProbeContext, ProbeOutcome, ResourceSet, adopt_active_device, device_desc_add, find_device,
@@ -57,15 +57,15 @@ fn driver(
     name: &'static str,
     alias: &'static str,
     probe: impl for<'a> Fn(&ProbeContext<'a>) -> DriverResult<()> + Send + Sync + 'static,
-) -> kdevice::BoxedDriver {
-    kdevice::BoxedDriver::new(DeferredDriver {
+) -> drvcore::BoxedDriver {
+    drvcore::BoxedDriver::new(DeferredDriver {
         name,
         matcher: CompatibleAliasMatcher(alias),
         probe: Arc::new(probe),
     })
 }
 
-fn desc(bus_id: kdevice::BusId, alias: &'static str, location: u16) -> DeviceDesc {
+fn desc(bus_id: drvcore::BusId, alias: &'static str, location: u16) -> DeviceDesc {
     device_desc_add(DeviceDescSpec {
         bus_id,
         parent: None,
@@ -104,21 +104,21 @@ fn wait_permit(semaphore: &Semaphore) -> bool {
     false
 }
 
-fn begin_deferred_test(name: &'static str) -> Arc<kdevice::BusInstance> {
+fn begin_deferred_test(name: &'static str) -> Arc<drvcore::BusInstance> {
     crate::deferred::init();
     // Cancel the previous fixture's requests before its descriptors can be
     // reused, then wait for the real work callback to drain.
-    kdevice::cancel_all_deferred_for_tests();
+    drvcore::cancel_all_deferred_for_tests();
     crate::deferred::flush_for_tests();
     core::assert!(
         wait_until(|| {
-            kdevice::deferred_test_hooks::is_idle()
-                && !kdevice::deferred_test_hooks::is_drain_running()
+            drvcore::deferred_test_hooks::is_idle()
+                && !drvcore::deferred_test_hooks::is_drain_running()
         }),
         "deferred drain must be quiescent before resetting test state"
     );
-    kdevice::reset_deferred_for_tests();
-    kdevice::reset_dependency_for_tests();
+    drvcore::reset_deferred_for_tests();
+    drvcore::reset_dependency_for_tests();
     let (_bus_type, bus) = reset_and_setup_platform_bus_for_tests(name);
     bus
 }
@@ -164,10 +164,10 @@ fn consumer_defers_then_supplier_success_wakes_it() -> unittest::TestResult {
     );
     assert_eq!(
         find_device(consumer_desc.device_id()).unwrap().state(),
-        kdevice::DeviceState::Discovered
+        drvcore::DeviceState::Discovered
     );
     // Registering the unrelated supplier must not clear the old wait.
-    assert!(!kdevice::deferred_test_hooks::is_idle());
+    assert!(!drvcore::deferred_test_hooks::is_idle());
     let stats = consumer_driver.probe_stats();
     assert_eq!(stats.attempts, 1);
     assert_eq!(stats.failures, 0);
@@ -180,7 +180,7 @@ fn consumer_defers_then_supplier_success_wakes_it() -> unittest::TestResult {
     assert!(
         wait_until(|| {
             find_device(consumer_desc.device_id())
-                .is_some_and(|device| device.state() == kdevice::DeviceState::Active)
+                .is_some_and(|device| device.state() == drvcore::DeviceState::Active)
         }),
         "supplier success must wake the deferred consumer"
     );
@@ -189,7 +189,7 @@ fn consumer_defers_then_supplier_success_wakes_it() -> unittest::TestResult {
         ProbeOutcome::Skipped
     );
     assert!(
-        wait_until(|| !kdevice::deferred_test_hooks::is_drain_running()),
+        wait_until(|| !drvcore::deferred_test_hooks::is_drain_running()),
         "drain must finish before the test releases its fixture"
     );
     cleanup(&[consumer_desc, supplier_desc]);
@@ -239,7 +239,7 @@ fn supplier_first_leaves_no_pending_request() -> unittest::TestResult {
         probe_device_desc(consumer_desc.id()).unwrap(),
         ProbeOutcome::Skipped
     );
-    assert!(wait_until(|| !kdevice::deferred_test_hooks::is_drain_running()));
+    assert!(wait_until(|| !drvcore::deferred_test_hooks::is_drain_running()));
     cleanup(&[consumer_desc, supplier_desc]);
     unittest::TestResult::Ok
 }
@@ -302,11 +302,11 @@ fn repeated_defer_does_not_self_trigger() -> unittest::TestResult {
     let _ = second_supplier;
 
     assert!(
-        wait_until(|| !kdevice::deferred_test_hooks::is_drain_running()),
+        wait_until(|| !drvcore::deferred_test_hooks::is_drain_running()),
         "drain must finish before the test releases its fixture"
     );
     assert_eq!(
-        kdevice::deferred_test_hooks::max_concurrent_drains(),
+        drvcore::deferred_test_hooks::max_concurrent_drains(),
         1,
         "the single drain work must never run concurrently"
     );
@@ -352,13 +352,13 @@ fn explicit_takeover_invalidates_claimed_worker() -> unittest::TestResult {
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
-    kdevice::deferred_test_hooks::arm_pause_after_claim();
+    drvcore::deferred_test_hooks::arm_pause_after_claim();
     assert_eq!(
         probe_device_desc(supplier_desc.id()).unwrap(),
         ProbeOutcome::Activated
     );
     assert!(
-        kdevice::deferred_test_hooks::wait_until_paused(),
+        drvcore::deferred_test_hooks::wait_until_paused(),
         "worker must claim the deferred request before takeover"
     );
 
@@ -370,15 +370,15 @@ fn explicit_takeover_invalidates_claimed_worker() -> unittest::TestResult {
         ProbeOutcome::Unclaimed
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    kdevice::deferred_test_hooks::release_pause();
+    drvcore::deferred_test_hooks::release_pause();
     assert!(
-        wait_until(|| !kdevice::deferred_test_hooks::is_drain_running()),
+        wait_until(|| !drvcore::deferred_test_hooks::is_drain_running()),
         "paused drain must finish after release"
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(
         find_device(consumer_desc.device_id()).unwrap().state(),
-        kdevice::DeviceState::Discovered
+        drvcore::DeviceState::Discovered
     );
 
     cleanup(&[consumer_desc, supplier_desc]);
@@ -398,15 +398,15 @@ fn unregister_pending_cancels_deferred_request() -> unittest::TestResult {
         probe_device_desc(consumer_desc.id()).unwrap(),
         ProbeOutcome::Deferred
     );
-    assert!(!kdevice::deferred_test_hooks::is_idle());
+    assert!(!drvcore::deferred_test_hooks::is_idle());
 
     unregister_device_desc(consumer_desc.id()).unwrap();
     assert!(
-        kdevice::deferred_test_hooks::is_idle(),
+        drvcore::deferred_test_hooks::is_idle(),
         "unregistering a Pending descriptor must cancel its deferred request: {:?}",
         (
-            kdevice::deferred_test_hooks::debug_counts(),
-            kdevice::deferred_test_hooks::pending_desc()
+            drvcore::deferred_test_hooks::debug_counts(),
+            drvcore::deferred_test_hooks::pending_desc()
         )
     );
     unittest::TestResult::Ok
@@ -483,7 +483,7 @@ fn chain_of_deferred_consumers_advances_through_successes() -> unittest::TestRes
     assert!(
         wait_until(|| {
             find_device(a_desc.device_id()).is_some_and(|device| {
-                device.state() == kdevice::DeviceState::Active
+                device.state() == drvcore::DeviceState::Active
             })
         }),
         "A must be retried after B succeeds"
@@ -551,7 +551,7 @@ fn only_scan_deferred_replaces_old_wait() -> unittest::TestResult {
         probe_device_desc(consumer_desc.id()).unwrap(),
         ProbeOutcome::Deferred
     );
-    let old_candidate = kdevice::deferred_test_hooks::pending_candidate().unwrap();
+    let old_candidate = drvcore::deferred_test_hooks::pending_candidate().unwrap();
 
     let b = register_driver_object(driver(
         "deferred-only-b",
@@ -560,7 +560,7 @@ fn only_scan_deferred_replaces_old_wait() -> unittest::TestResult {
     ));
     assert_ne!(old_candidate, b.id().raw());
     assert_eq!(
-        kdevice::deferred_test_hooks::pending_candidate(),
+        drvcore::deferred_test_hooks::pending_candidate(),
         Some(b.id().raw()),
         "Only-scan Deferred must replace the old pending candidate"
     );
@@ -591,7 +591,7 @@ fn adoption_success_wakes_pending_consumer() -> unittest::TestResult {
     );
     ready.store(true, Ordering::SeqCst);
 
-    let adoption_driver = register_driver_object(kdevice::BoxedDriver::new_adoptable(
+    let adoption_driver = register_driver_object(drvcore::BoxedDriver::new_adoptable(
         DeferredDriver {
             name: "deferred-adopt-source",
             matcher: CompatibleAliasMatcher("deferred-adopt-source"),
@@ -616,13 +616,13 @@ fn adoption_success_wakes_pending_consumer() -> unittest::TestResult {
     assert!(
         wait_until(|| {
             find_device(consumer_desc.device_id()).is_some_and(|device| {
-                device.state() == kdevice::DeviceState::Active
+                device.state() == drvcore::DeviceState::Active
             })
         }),
         "successful adoption must advance the pending consumer"
     );
     cleanup(&[consumer_desc]);
-    let _ = kdevice::remove_device_managed(adopted.id());
+    let _ = drvcore::remove_device_managed(adopted.id());
     unittest::TestResult::Ok
 }
 
@@ -643,13 +643,13 @@ fn busy_removal_does_not_cancel_pending_state() -> unittest::TestResult {
     let device = find_device(device_desc.device_id()).unwrap();
     let binding = device.binding_ref().expect("active binding");
     let guard = binding.try_acquire(&device).expect("active use guard");
-    let before = kdevice::deferred_test_hooks::cancel_count();
+    let before = drvcore::deferred_test_hooks::cancel_count();
     assert_eq!(
         remove_device_managed(device.id()),
         Err(DriverError::ResourceBusy)
     );
     assert_eq!(
-        kdevice::deferred_test_hooks::cancel_count(),
+        drvcore::deferred_test_hooks::cancel_count(),
         before,
         "an uncommitted ResourceBusy removal must not cancel deferred state"
     );
@@ -702,7 +702,7 @@ fn deferred_cleanup_runs_once_per_attempt() -> unittest::TestResult {
     );
     assert!(wait_until(|| {
         find_device(consumer_desc.device_id())
-            .is_some_and(|device| device.state() == kdevice::DeviceState::Active)
+            .is_some_and(|device| device.state() == drvcore::DeviceState::Active)
     }));
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     remove_device_managed(consumer_desc.device_id()).unwrap();
@@ -718,18 +718,18 @@ fn deferred_cleanup_runs_once_per_attempt() -> unittest::TestResult {
 #[def_test(serial)]
 fn executor_backlog_contract_is_isolated() -> unittest::TestResult {
     assert!(
-        kdevice::deferred_backlog_contract_for_test(),
+        drvcore::deferred_backlog_contract_for_test(),
         "pending must be accepted before executor install and promoted by install"
     );
     assert!(
-        kdevice::deferred_promote_order_for_test(),
+        drvcore::deferred_promote_order_for_test(),
         "existing active requests must precede promoted pending requests"
     );
     unittest::TestResult::Ok
 }
 
 
-fn commit_hook_case(point: kdevice::deferred_test_hooks::CommitPause) -> bool {
+fn commit_hook_case(point: drvcore::deferred_test_hooks::CommitPause) -> bool {
     let bus = begin_deferred_test("deferred-commit-hook-bus");
     let ready = Arc::new(AtomicBool::new(false));
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -765,7 +765,7 @@ fn commit_hook_case(point: kdevice::deferred_test_hooks::CommitPause) -> bool {
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     let (hook_entered, hook_release) = (entered.clone(), release.clone());
-    kdevice::deferred_test_hooks::install_commit_hook(
+    drvcore::deferred_test_hooks::install_commit_hook(
         consumer_id,
         point,
         Arc::new(move || {
@@ -787,7 +787,7 @@ fn commit_hook_case(point: kdevice::deferred_test_hooks::CommitPause) -> bool {
     if !hit {
         release.release();
         let _ = task.join();
-        kdevice::deferred_test_hooks::clear_commit_hook();
+        drvcore::deferred_test_hooks::clear_commit_hook();
         cleanup(&[consumer_desc, supplier_desc]);
         return false;
     }
@@ -795,10 +795,10 @@ fn commit_hook_case(point: kdevice::deferred_test_hooks::CommitPause) -> bool {
     release.release();
     let joined = task.join();
     let first_deferred = first.load(Ordering::SeqCst) == 0;
-    kdevice::deferred_test_hooks::clear_commit_hook();
+    drvcore::deferred_test_hooks::clear_commit_hook();
     let active = wait_until(|| {
         find_device(consumer_device)
-            .is_some_and(|device| device.state() == kdevice::DeviceState::Active)
+            .is_some_and(|device| device.state() == drvcore::DeviceState::Active)
     });
     let no_duplicate = attempts.load(Ordering::SeqCst) == 2;
     cleanup(&[consumer_desc, supplier_desc]);
@@ -808,7 +808,7 @@ fn commit_hook_case(point: kdevice::deferred_test_hooks::CommitPause) -> bool {
 #[def_test(serial)]
 fn trigger_before_commit_is_not_lost() -> unittest::TestResult {
     assert!(
-        commit_hook_case(kdevice::deferred_test_hooks::CommitPause::BeforeCommit),
+        commit_hook_case(drvcore::deferred_test_hooks::CommitPause::BeforeCommit),
         "trigger before commit must still retry"
     );
     unittest::TestResult::Ok
@@ -817,7 +817,7 @@ fn trigger_before_commit_is_not_lost() -> unittest::TestResult {
 #[def_test(serial)]
 fn trigger_after_commit_is_not_lost() -> unittest::TestResult {
     assert!(
-        commit_hook_case(kdevice::deferred_test_hooks::CommitPause::AfterCommit),
+        commit_hook_case(drvcore::deferred_test_hooks::CommitPause::AfterCommit),
         "trigger after commit before kick must still retry"
     );
     unittest::TestResult::Ok
@@ -829,7 +829,7 @@ mod b11 {
 
     use driver_base::{Device, DeviceKind, DriverError, DriverResult};
     use kclass::CharDevice;
-    use kdevice::{ProbeContext, ProbeOutcome};
+    use drvcore::{ProbeContext, ProbeOutcome};
     use kspin::SpinNoPreempt;
     use unittest::{assert_eq, def_test};
 
@@ -924,7 +924,7 @@ mod b11 {
         );
         assert!(wait_until(|| {
             find_device(consumer_desc.device_id())
-                .is_some_and(|device| device.state() == kdevice::DeviceState::Active)
+                .is_some_and(|device| device.state() == drvcore::DeviceState::Active)
         }));
         let new = old_cell.lock().take().expect("retry publication");
         assert!(
@@ -935,7 +935,7 @@ mod b11 {
         assert!(!old.binding_ref().same_binding(new.binding_ref()));
 
         assert_eq!(
-            kdevice::remove_device_managed(consumer_desc.device_id()),
+            drvcore::remove_device_managed(consumer_desc.device_id()),
             Ok(())
         );
         assert_eq!(new.publication_state_name(), "Revoked");
@@ -967,7 +967,7 @@ fn deferring_candidate_does_not_starve_later_driver() -> unittest::TestResult {
     );
     assert_eq!(
         find_device(device_desc.device_id()).unwrap().state(),
-        kdevice::DeviceState::Active
+        drvcore::DeviceState::Active
     );
     cleanup(&[device_desc]);
     unittest::TestResult::Ok
@@ -992,11 +992,11 @@ fn supplier_exit_unbinds_dependency_consumer() -> unittest::TestResult {
         "dependency-consumer",
         "dependency-consumer",
         move |ctx| {
-            let supplier = kdevice::lookup_supplier_ref(supplier_device)
+            let supplier = drvcore::lookup_supplier_ref(supplier_device)
                 .ok_or(DriverError::InvalidInput)?;
             match ctx.add_dependency(supplier)? {
-                kdevice::DependencyResult::Ready => Ok(()),
-                kdevice::DependencyResult::Waiting => Err(DriverError::Deferred),
+                drvcore::DependencyResult::Ready => Ok(()),
+                drvcore::DependencyResult::Waiting => Err(DriverError::Deferred),
             }
         },
     ));
@@ -1008,13 +1008,13 @@ fn supplier_exit_unbinds_dependency_consumer() -> unittest::TestResult {
     let consumer_device = consumer_desc.device_id();
     assert_eq!(
         find_device(consumer_device).unwrap().state(),
-        kdevice::DeviceState::Active
+        drvcore::DeviceState::Active
     );
 
     unregister_device_desc(supplier_desc.id()).unwrap();
     assert_eq!(
         find_device(consumer_device).unwrap().state(),
-        kdevice::DeviceState::Discovered,
+        drvcore::DeviceState::Discovered,
         "supplier exit must unbind the dependent consumer first"
     );
     cleanup(&[consumer_desc]);
@@ -1040,7 +1040,7 @@ fn consumer_vanishes_during_supplier_exit() -> unittest::TestResult {
         "dependency-vanish-consumer",
         move |ctx| {
             let supplier =
-                kdevice::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
+                drvcore::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
             let _ = ctx.add_dependency(supplier)?;
             Ok(())
         },
@@ -1054,7 +1054,7 @@ fn consumer_vanishes_during_supplier_exit() -> unittest::TestResult {
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     let (hook_entered, hook_release) = (entered.clone(), release.clone());
-    kdevice::dependency_test_hooks::install_unbind_hook(
+    drvcore::dependency_test_hooks::install_unbind_hook(
         supplier_id,
         Arc::new(move || {
             hook_entered.release();
@@ -1079,10 +1079,10 @@ fn consumer_vanishes_during_supplier_exit() -> unittest::TestResult {
         "dependency-vanish-late",
         move |ctx| {
             let supplier =
-                kdevice::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
+                drvcore::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
             match ctx.add_dependency(supplier)? {
-                kdevice::DependencyResult::Waiting => Err(DriverError::Deferred),
-                kdevice::DependencyResult::Ready => Ok(()),
+                drvcore::DependencyResult::Waiting => Err(DriverError::Deferred),
+                drvcore::DependencyResult::Ready => Ok(()),
             }
         },
     ));
@@ -1095,10 +1095,10 @@ fn consumer_vanishes_during_supplier_exit() -> unittest::TestResult {
     unregister_device_desc(consumer_desc.id()).unwrap();
     release.release();
     let _ = task.join();
-    kdevice::dependency_test_hooks::clear_unbind_hook();
+    drvcore::dependency_test_hooks::clear_unbind_hook();
     assert_eq!(result.load(Ordering::SeqCst), 0);
     assert!(
-        kdevice::find_device(supplier_id).is_none(),
+        drvcore::find_device(supplier_id).is_none(),
         "supplier must still be removed after consumer vanished"
     );
     cleanup(&[consumer_desc]);
@@ -1119,7 +1119,7 @@ fn supplier_ref_rebind_requires_new_generation() -> unittest::TestResult {
         ProbeOutcome::Activated
     );
     let supplier_id = supplier_desc.device_id();
-    let old = kdevice::lookup_supplier_ref(supplier_id).expect("supplier ref");
+    let old = drvcore::lookup_supplier_ref(supplier_id).expect("supplier ref");
     remove_device_managed(supplier_id).unwrap();
     assert_eq!(
         probe_device_desc(supplier_desc.id()).unwrap(),
@@ -1145,7 +1145,7 @@ fn supplier_ref_rebind_requires_new_generation() -> unittest::TestResult {
         "dependency-rebind-new",
         "dependency-rebind-new",
         move |ctx| {
-            let fresh = kdevice::lookup_supplier_ref(supplier_id)
+            let fresh = drvcore::lookup_supplier_ref(supplier_id)
                 .ok_or(DriverError::InvalidInput)?;
             let _ = ctx.add_dependency(fresh)?;
             Ok(())
@@ -1163,24 +1163,24 @@ fn supplier_ref_rebind_requires_new_generation() -> unittest::TestResult {
 #[def_test(serial)]
 fn adopted_bridge_exit_unbinds_parent_dependency() -> unittest::TestResult {
     let bus = begin_deferred_test("dependency-bridge-bus");
-    let bridge_driver = register_driver_object(kdevice::BoxedDriver::new_adoptable(
+    let bridge_driver = register_driver_object(drvcore::BoxedDriver::new_adoptable(
         DeferredDriver {
             name: "dependency-bridge",
             matcher: CompatibleAliasMatcher("dependency-bridge"),
             probe: Arc::new(|_| Ok(())),
         },
     ));
-    let bridge = kdevice::adopt_active_device(kdevice::ActiveDeviceAdoption {
+    let bridge = drvcore::adopt_active_device(drvcore::ActiveDeviceAdoption {
         bus_id: bus.id(),
         parent: None,
-        location: kdevice::DeviceLocation::Bridge { domain: 0 },
-        origin: kdevice::DiscoveryOrigin::PlatformStatic,
-        identity: kdevice::DeviceIdentity::Platform(kdevice::PlatformIdentity {
+        location: drvcore::DeviceLocation::Bridge { domain: 0 },
+        origin: drvcore::DiscoveryOrigin::PlatformStatic,
+        identity: drvcore::DeviceIdentity::Platform(drvcore::PlatformIdentity {
             alias: Some("dependency-bridge"),
             firmware_id: None,
         }),
         transport: None,
-        resources: kdevice::ResourceSet::new(),
+        resources: drvcore::ResourceSet::new(),
         dma: None,
         driver: bridge_driver,
     })
@@ -1195,17 +1195,17 @@ fn adopted_bridge_exit_unbinds_parent_dependency() -> unittest::TestResult {
             Ok(())
         },
     ));
-    let endpoint_desc = kdevice::device_desc_add(kdevice::DeviceDescSpec {
+    let endpoint_desc = drvcore::device_desc_add(drvcore::DeviceDescSpec {
         bus_id: bus.id(),
         parent: Some(bridge.id()),
-        location: kdevice::DeviceLocation::PlatformStatic { id: 0x8220 },
-        origin: kdevice::DiscoveryOrigin::PlatformStatic,
-        identity: kdevice::DeviceIdentity::Platform(kdevice::PlatformIdentity {
+        location: drvcore::DeviceLocation::PlatformStatic { id: 0x8220 },
+        origin: drvcore::DiscoveryOrigin::PlatformStatic,
+        identity: drvcore::DeviceIdentity::Platform(drvcore::PlatformIdentity {
             alias: Some("dependency-endpoint"),
             firmware_id: None,
         }),
         transport: None,
-        resources: kdevice::ResourceSet::new(),
+        resources: drvcore::ResourceSet::new(),
         dma: None,
         intx: None,
         firmware_node: None,
@@ -1216,17 +1216,17 @@ fn adopted_bridge_exit_unbinds_parent_dependency() -> unittest::TestResult {
         ProbeOutcome::Activated
     );
     let endpoint_id = endpoint_desc.device_id();
-    let bridge_desc = kdevice::device_descs_snapshot()
+    let bridge_desc = drvcore::device_descs_snapshot()
         .into_iter()
         .find(|desc| desc.device_id() == bridge.id())
         .expect("adopted bridge descriptor");
     unregister_device_desc(bridge_desc.id()).unwrap();
     assert_eq!(
         find_device(endpoint_id).unwrap().state(),
-        kdevice::DeviceState::Discovered,
+        drvcore::DeviceState::Discovered,
         "bridge exit must unbind endpoint before removing bridge"
     );
-    assert!(kdevice::find_device(bridge.id()).is_none());
+    assert!(drvcore::find_device(bridge.id()).is_none());
     cleanup(&[endpoint_desc]);
     unittest::TestResult::Ok
 }
@@ -1252,7 +1252,7 @@ fn supplier_exit_does_not_touch_other_supplier_consumers() -> unittest::TestResu
         };
         let _driver = register_driver_object(driver(consumer_alias, consumer_alias, move |ctx| {
             let supplier =
-                kdevice::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
+                drvcore::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
             let _ = ctx.add_dependency(supplier)?;
             Ok(())
         }));
@@ -1263,17 +1263,17 @@ fn supplier_exit_does_not_touch_other_supplier_consumers() -> unittest::TestResu
     unregister_device_desc(suppliers[0].1.id()).unwrap();
     assert_eq!(
         find_device(consumers[0].device_id()).unwrap().state(),
-        kdevice::DeviceState::Discovered
+        drvcore::DeviceState::Discovered
     );
     assert_eq!(
         find_device(consumers[1].device_id()).unwrap().state(),
-        kdevice::DeviceState::Active,
+        drvcore::DeviceState::Active,
         "another supplier's consumer must stay active"
     );
     unregister_device_desc(suppliers[1].1.id()).unwrap();
     assert_eq!(
         find_device(consumers[1].device_id()).unwrap().state(),
-        kdevice::DeviceState::Discovered,
+        drvcore::DeviceState::Discovered,
         "the untouched supplier's edge must still be present and actionable"
     );
 
@@ -1290,10 +1290,10 @@ fn supplier_removal_records_terminal_waiter_reason() -> unittest::TestResult {
         "dependency-reason-consumer",
         move |ctx| {
             let supplier =
-                kdevice::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
+                drvcore::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
             match ctx.add_dependency(supplier)? {
-                kdevice::DependencyResult::Waiting => Err(DriverError::Deferred),
-                kdevice::DependencyResult::Ready => Ok(()),
+                drvcore::DependencyResult::Waiting => Err(DriverError::Deferred),
+                drvcore::DependencyResult::Ready => Ok(()),
             }
         },
     ));
@@ -1303,10 +1303,10 @@ fn supplier_removal_records_terminal_waiter_reason() -> unittest::TestResult {
         ProbeOutcome::Deferred
     );
     unregister_device_desc(supplier_desc.id()).unwrap();
-    let (supplier, reason) = kdevice::last_deferred_cancel_for_tests()
+    let (supplier, reason) = drvcore::last_deferred_cancel_for_tests()
         .expect("supplier removal must cancel the waiter");
     assert_eq!(supplier, supplier_id);
-    assert_eq!(reason, kdevice::DeferredCancelReason::SupplierRemoved);
+    assert_eq!(reason, drvcore::DeferredCancelReason::SupplierRemoved);
     unittest::TestResult::Ok
 }
 
@@ -1334,7 +1334,7 @@ fn inflight_probe_never_survives_supplier_removal() -> unittest::TestResult {
         "dependency-inflight-consumer",
         move |ctx| {
             let supplier =
-                kdevice::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
+                drvcore::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
             let _ = ctx.add_dependency(supplier)?;
             in_hook.release();
             release_hook.acquire();
@@ -1358,7 +1358,7 @@ fn inflight_probe_never_survives_supplier_removal() -> unittest::TestResult {
     let hook_entered = Arc::new(Semaphore::new(0));
     let hook_release = Arc::new(Semaphore::new(0));
     let (he, hr) = (hook_entered.clone(), hook_release.clone());
-    kdevice::dependency_test_hooks::install_unbind_hook(
+    drvcore::dependency_test_hooks::install_unbind_hook(
         supplier_id,
         Arc::new(move || {
             he.release();
@@ -1382,16 +1382,16 @@ fn inflight_probe_never_survives_supplier_removal() -> unittest::TestResult {
     let _ = probe_task.join();
     hook_release.release();
     let _ = unregister.join();
-    kdevice::dependency_test_hooks::clear_unbind_hook();
+    drvcore::dependency_test_hooks::clear_unbind_hook();
     assert_eq!(remove_result.load(Ordering::SeqCst), 0);
     assert_eq!(probe_result.load(Ordering::SeqCst), 2);
     assert_eq!(
         find_device(consumer_id).unwrap().state(),
-        kdevice::DeviceState::Discovered
+        drvcore::DeviceState::Discovered
     );
     assert_eq!(
-        kdevice::last_deferred_cancel_for_tests().map(|(_, reason)| reason),
-        Some(kdevice::DeferredCancelReason::SupplierRemoved)
+        drvcore::last_deferred_cancel_for_tests().map(|(_, reason)| reason),
+        Some(drvcore::DeferredCancelReason::SupplierRemoved)
     );
     unittest::TestResult::Ok
 }
@@ -1404,7 +1404,7 @@ fn chained_dependency_exits_level_by_level() -> unittest::TestResult {
     assert_eq!(probe_device_desc(c.id()).unwrap(), ProbeOutcome::Activated);
     let c_id = c.device_id();
     let _b_driver = register_driver_object(driver("dependency-chain-b", "dependency-chain-b", move |ctx| {
-        let c = kdevice::lookup_supplier_ref(c_id).ok_or(DriverError::InvalidInput)?;
+        let c = drvcore::lookup_supplier_ref(c_id).ok_or(DriverError::InvalidInput)?;
         let _ = ctx.add_dependency(c)?;
         Ok(())
     }));
@@ -1412,7 +1412,7 @@ fn chained_dependency_exits_level_by_level() -> unittest::TestResult {
     assert_eq!(probe_device_desc(b.id()).unwrap(), ProbeOutcome::Activated);
     let b_id = b.device_id();
     let _a_driver = register_driver_object(driver("dependency-chain-a", "dependency-chain-a", move |ctx| {
-        let b = kdevice::lookup_supplier_ref(b_id).ok_or(DriverError::InvalidInput)?;
+        let b = drvcore::lookup_supplier_ref(b_id).ok_or(DriverError::InvalidInput)?;
         let _ = ctx.add_dependency(b)?;
         Ok(())
     }));
@@ -1422,7 +1422,7 @@ fn chained_dependency_exits_level_by_level() -> unittest::TestResult {
     for descriptor in [&a, &b] {
         assert_eq!(
             find_device(descriptor.device_id()).unwrap().state(),
-            kdevice::DeviceState::Discovered
+            drvcore::DeviceState::Discovered
         );
     }
     unittest::TestResult::Ok
@@ -1439,14 +1439,14 @@ fn unrelated_supplier_probe_is_not_deferred_by_exit() -> unittest::TestResult {
     assert_eq!(probe_device_desc(s2.id()).unwrap(), ProbeOutcome::Activated);
     let s2_id = s2.device_id();
     let _y = register_driver_object(driver("dependency-unrel-y", "dependency-unrel-y", move |ctx| {
-        let s2 = kdevice::lookup_supplier_ref(s2_id).ok_or(DriverError::InvalidInput)?;
+        let s2 = drvcore::lookup_supplier_ref(s2_id).ok_or(DriverError::InvalidInput)?;
         let _ = ctx.add_dependency(s2)?;
         Ok(())
     }));
     let y = desc(bus.id(), "dependency-unrel-y", 0x8282);
     let s1_id = s1.device_id();
     let _x = register_driver_object(driver("dependency-unrel-x", "dependency-unrel-x", move |ctx| {
-        let s1 = kdevice::lookup_supplier_ref(s1_id).ok_or(DriverError::InvalidInput)?;
+        let s1 = drvcore::lookup_supplier_ref(s1_id).ok_or(DriverError::InvalidInput)?;
         let _ = ctx.add_dependency(s1)?;
         Ok(())
     }));
@@ -1455,7 +1455,7 @@ fn unrelated_supplier_probe_is_not_deferred_by_exit() -> unittest::TestResult {
     let hook_entered = Arc::new(Semaphore::new(0));
     let hook_release = Arc::new(Semaphore::new(0));
     let (he, hr) = (hook_entered.clone(), hook_release.clone());
-    kdevice::dependency_test_hooks::install_unbind_hook(
+    drvcore::dependency_test_hooks::install_unbind_hook(
         s1_id,
         Arc::new(move || {
             he.release();
@@ -1470,10 +1470,10 @@ fn unrelated_supplier_probe_is_not_deferred_by_exit() -> unittest::TestResult {
     assert_eq!(probe_device_desc(y.id()).unwrap(), ProbeOutcome::Activated);
     hook_release.release();
     let _ = exit_task.join();
-    kdevice::dependency_test_hooks::clear_unbind_hook();
+    drvcore::dependency_test_hooks::clear_unbind_hook();
     assert_eq!(
         find_device(y.device_id()).unwrap().state(),
-        kdevice::DeviceState::Active
+        drvcore::DeviceState::Active
     );
     unittest::TestResult::Ok
 }
@@ -1497,7 +1497,7 @@ fn remove_edges_drop_window_keeps_unrelated_edges_visible() -> unittest::TestRes
     ] {
         let _driver = register_driver_object(driver(alias, alias, move |ctx| {
             let supplier =
-                kdevice::lookup_supplier_ref(supplier).ok_or(DriverError::InvalidInput)?;
+                drvcore::lookup_supplier_ref(supplier).ok_or(DriverError::InvalidInput)?;
             let _ = ctx.add_dependency(supplier)?;
             Ok(())
         }));
@@ -1505,35 +1505,35 @@ fn remove_edges_drop_window_keeps_unrelated_edges_visible() -> unittest::TestRes
         assert_eq!(probe_device_desc(consumer.id()).unwrap(), ProbeOutcome::Activated);
         consumers.push(consumer.device_id());
     }
-    assert_eq!(kdevice::dependency_edge_count_for_tests(consumers[0], s1), 1);
-    assert_eq!(kdevice::dependency_edge_count_for_tests(consumers[1], s2), 1);
+    assert_eq!(drvcore::dependency_edge_count_for_tests(consumers[0], s1), 1);
+    assert_eq!(drvcore::dependency_edge_count_for_tests(consumers[1], s2), 1);
 
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     let (he, hr) = (entered.clone(), release.clone());
-    kdevice::dependency_test_hooks::install_drop_hook(Arc::new(move || {
+    drvcore::dependency_test_hooks::install_drop_hook(Arc::new(move || {
         he.release();
         hr.acquire();
     }));
     let z = consumers[2];
     let drop_task = ktask::spawn(move || {
-        kdevice::forget_dependency_consumer_for_tests(z);
+        drvcore::forget_dependency_consumer_for_tests(z);
     });
     assert!(wait_permit(&entered));
-    assert_eq!(kdevice::dependency_edge_count_for_tests(consumers[0], s1), 1);
-    assert_eq!(kdevice::dependency_edge_count_for_tests(consumers[1], s2), 1);
-    assert_eq!(kdevice::dependency_edge_count_for_tests(z, s1), 0);
+    assert_eq!(drvcore::dependency_edge_count_for_tests(consumers[0], s1), 1);
+    assert_eq!(drvcore::dependency_edge_count_for_tests(consumers[1], s2), 1);
+    assert_eq!(drvcore::dependency_edge_count_for_tests(z, s1), 0);
     release.release();
     let _ = drop_task.join();
-    kdevice::dependency_test_hooks::clear_drop_hook();
+    drvcore::dependency_test_hooks::clear_drop_hook();
     remove_device_managed(s1).unwrap();
     assert_ne!(
         find_device(consumers[0]).unwrap().state(),
-        kdevice::DeviceState::Active
+        drvcore::DeviceState::Active
     );
     assert_eq!(
         find_device(consumers[1]).unwrap().state(),
-        kdevice::DeviceState::Active
+        drvcore::DeviceState::Active
     );
     unittest::TestResult::Ok
 }
@@ -1547,7 +1547,7 @@ fn dependency_ledger_reports_no_memory_when_slots_are_full() -> unittest::TestRe
     let supplier_id = supplier.device_id();
     let _consumer = register_driver_object(driver("dependency-slots-consumer", "dependency-slots-consumer", move |ctx| {
         let supplier =
-            kdevice::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
+            drvcore::lookup_supplier_ref(supplier_id).ok_or(DriverError::InvalidInput)?;
         let _ = ctx.add_dependency(supplier)?;
         Ok(())
     }));
@@ -1590,7 +1590,7 @@ fn drop_window_replayed_add_keeps_single_edge() -> unittest::TestResult {
         "dependency-replay-c",
         move |ctx| {
             let supplier =
-                kdevice::lookup_supplier_ref(s_dev).ok_or(DriverError::InvalidInput)?;
+                drvcore::lookup_supplier_ref(s_dev).ok_or(DriverError::InvalidInput)?;
             let _ = ctx.add_dependency(supplier)?;
             Ok(())
         },
@@ -1601,36 +1601,36 @@ fn drop_window_replayed_add_keeps_single_edge() -> unittest::TestResult {
         ProbeOutcome::Activated
     );
     let c_dev = consumer.device_id();
-    assert_eq!(kdevice::dependency_edge_count_for_tests(c_dev, s_dev), 1);
+    assert_eq!(drvcore::dependency_edge_count_for_tests(c_dev, s_dev), 1);
 
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
     let (he, hr) = (entered.clone(), release.clone());
-    kdevice::dependency_test_hooks::install_drop_hook(Arc::new(move || {
+    drvcore::dependency_test_hooks::install_drop_hook(Arc::new(move || {
         he.release();
         hr.acquire();
     }));
     let drop_task = ktask::spawn(move || {
-        kdevice::forget_dependency_consumer_for_tests(c_dev);
+        drvcore::forget_dependency_consumer_for_tests(c_dev);
     });
     assert!(wait_permit(&entered), "drop window must be open");
     assert_eq!(
-        kdevice::dependency_edge_count_for_tests(c_dev, s_dev),
+        drvcore::dependency_edge_count_for_tests(c_dev, s_dev),
         0,
         "the old edge must be unlinked while it is pending drop"
     );
     assert_eq!(
-        kdevice::add_dependency_for_tests(c_dev, kdevice::lookup_supplier_ref(s_dev).unwrap())
+        drvcore::add_dependency_for_tests(c_dev, drvcore::lookup_supplier_ref(s_dev).unwrap())
             .unwrap(),
-        kdevice::DependencyResult::Ready,
+        drvcore::DependencyResult::Ready,
         "replaying the add inside the window must re-establish the pair"
     );
-    assert_eq!(kdevice::dependency_edge_count_for_tests(c_dev, s_dev), 1);
+    assert_eq!(drvcore::dependency_edge_count_for_tests(c_dev, s_dev), 1);
     release.release();
     let _ = drop_task.join();
-    kdevice::dependency_test_hooks::clear_drop_hook();
+    drvcore::dependency_test_hooks::clear_drop_hook();
     assert_eq!(
-        kdevice::dependency_edge_count_for_tests(c_dev, s_dev),
+        drvcore::dependency_edge_count_for_tests(c_dev, s_dev),
         1,
         "pending-drop teardown must not blind-clear the replayed edge"
     );

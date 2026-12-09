@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use driver_base::{DriverError, DriverResult};
 use driver_os_api::{IrqEvent, IrqResource};
-use kdevice::ProbeContext;
+use drvcore::ProbeContext;
 use kspin::SpinNoIrq;
 use ktime::{HostSleepCounter, HostSleepError, SleepTimeError};
 use ktime_types::TimeSpan;

@@ -28,10 +28,10 @@ fn default_manager_holds_pci_host_and_bridge_handles() {
         .expect("default manager must assemble the PCI backend");
 
     assert_eq!(host.name(), "pci-host");
-    assert_eq!(host.device_kind(), kdevice::DeviceKind::Bus);
-    assert_eq!(host.bus_types(), &[kdevice::BusTypeId::PLATFORM][..]);
+    assert_eq!(host.device_kind(), drvcore::DeviceKind::Bus);
+    assert_eq!(host.bus_types(), &[drvcore::BusTypeId::PLATFORM][..]);
     assert_eq!(bridge.name(), "pci-bridge");
-    assert_eq!(bridge.device_kind(), kdevice::DeviceKind::Bus);
-    assert_eq!(bridge.bus_types(), &[kdevice::BusTypeId::PCI][..]);
+    assert_eq!(bridge.device_kind(), drvcore::DeviceKind::Bus);
+    assert_eq!(bridge.bus_types(), &[drvcore::BusTypeId::PCI][..]);
     assert_ne!(host.id(), bridge.id());
 }

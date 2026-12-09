@@ -23,7 +23,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use driver_base::{DeviceKind, DriverError, DriverResult};
 use driver_os_api::{IrqEvent, IrqHandler, IrqOp as _};
-use kdevice::{
+use drvcore::{
     BusTypeId, CompatibleAliasMatcher, DeviceDriver, DeviceMatcher, DeviceNodeClass,
     DrmDeviceNodeMetadata, FirmwareMatchSpec, ProbeContext, PublicationId, RemoveContext,
 };
@@ -268,7 +268,7 @@ impl DeviceDriver for RknpuCardDriver {
             "".into(),
             Vec::new(),
         );
-        kdevice::register_device_node_for_publication(
+        drvcore::register_device_node_for_publication(
             ctx.device().id(),
             publication,
             ctx.binding(),
@@ -287,13 +287,13 @@ impl DeviceDriver for RknpuCardDriver {
         let Some(data) = data else {
             return Ok(());
         };
-        match kdevice::unregister_device_node_for_publication(
+        match drvcore::unregister_device_node_for_publication(
             ctx.device().id(),
             data.publication,
             ctx.binding(),
             Box::new(|| {}),
         ) {
-            kdevice::NodeRemoval::Removed | kdevice::NodeRemoval::NotFound => Ok(()),
+            drvcore::NodeRemoval::Removed | drvcore::NodeRemoval::NotFound => Ok(()),
             other => {
                 warn!("rknpu: card node removal did not complete: {other:?}");
                 Ok(())

@@ -17,7 +17,7 @@ use driver_os_api::{
     MmioClaim, MmioRegion, ResError,
 };
 use driver_os_api_xkernel::XKernelResourceProvider;
-use kdevice::ProbeContext;
+use drvcore::ProbeContext;
 
 static XKERNEL_RESOURCE_PROVIDER: XKernelResourceProvider = XKernelResourceProvider::new();
 
@@ -60,7 +60,7 @@ pub(crate) fn devm_iomap(
     region: MmioRegion,
     name: &'static str,
 ) -> DriverResult<NonNull<u8>> {
-    kdevice::device::managed::devm_iomap_with_provider(resource_provider(), ctx, region, name)
+    drvcore::device::managed::devm_iomap_with_provider(resource_provider(), ctx, region, name)
         .map_err(map_res_err)
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn devm_request_irq(
     irq: IrqResource,
     handler: Arc<dyn DevIrqHandler>,
 ) -> DriverResult<()> {
-    kdevice::device::managed::devm_request_irq_with_provider(resource_provider(), ctx, irq, handler)
+    drvcore::device::managed::devm_request_irq_with_provider(resource_provider(), ctx, irq, handler)
         .map_err(map_res_err)
 }
 
@@ -89,7 +89,7 @@ pub(crate) fn devm_request_threaded_irq(
     thread: Arc<dyn DevIrqThreadHandler>,
     name: Option<&'static str>,
 ) -> DriverResult<()> {
-    kdevice::device::managed::devm_request_threaded_irq_with_provider(
+    drvcore::device::managed::devm_request_threaded_irq_with_provider(
         resource_provider(),
         ctx,
         irq,
@@ -110,7 +110,7 @@ pub(crate) fn devm_request_threaded_irq_default(
     thread: Arc<dyn DevIrqThreadHandler>,
     name: Option<&'static str>,
 ) -> DriverResult<()> {
-    kdevice::device::managed::devm_request_threaded_irq_default_with_provider(
+    drvcore::device::managed::devm_request_threaded_irq_default_with_provider(
         resource_provider(),
         ctx,
         irq,
@@ -130,7 +130,7 @@ pub(crate) fn devm_alloc_coherent(
     ctx: &ProbeContext<'_>,
     spec: DmaSpec,
 ) -> DriverResult<(NonNull<u8>, u64)> {
-    kdevice::device::managed::devm_alloc_coherent_with_provider(resource_provider(), ctx, spec)
+    drvcore::device::managed::devm_alloc_coherent_with_provider(resource_provider(), ctx, spec)
         .map_err(map_res_err)
 }
 

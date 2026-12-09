@@ -282,7 +282,7 @@ Paths in this table are relative to `fs/filesystems/procfs/`.
 | `src/net_nodes/root.rs` | Feature-gated `/proc/net` and `/proc/sys/net` entries backed by `knet` and `kns` |
 | `src/boot_id.rs` | Per-boot random UUID behind `/proc/sys/kernel/random/boot_id`, drawn once from the entropy pool |
 | `src/mem_nodes/root.rs` | Allocator-derived memory statistics |
-| `src/device_nodes/root.rs` | Device, bus, driver, and topology views through `kdevice` |
+| `src/device_nodes/root.rs` | Device, bus, driver, and topology views through `drvcore` |
 | `src/trace_nodes/root.rs` | Trace records, event metadata and enable controls through `ktracing` |
 | `src/sysrq_nodes/root.rs` | Optional task-backtrace trigger |
 | `src/irq_nodes/{root,dir,namespace,file,error}.rs` | Stable per-superblock `/proc/irq/<virq>/` namespace, KIRQ error mapping and checked write entrance |

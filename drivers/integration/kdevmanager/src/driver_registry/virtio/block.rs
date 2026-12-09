@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use block::{Gendisk, GendiskRef, completion::BlockCompletionOperations};
 use driver_base::{Device, DriverError, DriverResult};
 use driver_os_api::{DmaInfo, IrqResource};
-use kdevice::ProbeContext;
+use drvcore::ProbeContext;
 use kspin::SpinNoIrq;
 use virtio::{Transport, VirtIoBlkDev, ops::VirtioDeviceOps};
 

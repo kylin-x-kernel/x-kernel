@@ -30,7 +30,7 @@ support, and the kernel performs matching and binding in between.
   not directly create runtime objects;
 - drivers declare matchers and probe callbacks through the `DeviceDriver`
   trait;
-- `kdevice` provides the shared device core, owning the persistent
+- `drvcore` provides the shared device core, owning the persistent
   topology of `BusInstance`, `DeviceObject`, and `DriverObject`;
 - `kclass` provides the typed publication entry per category
   (net / block / display / input / vsock / char / 9p).
@@ -136,7 +136,7 @@ outside that guarantee.
             │ probe             │
             ▼                   │
      ┌──────────────┐           │
-     │  kdevice core │◄─────────┘
+     │  drvcore core │◄─────────┘
      └──────┬───────┘
             │ publish
             ▼
@@ -155,14 +155,14 @@ outside that guarantee.
 | `BusManager` | Manages coexisting backend instances; owns the `early_init` → `enumerate` → `rescan` → `quiesce` → `remove` lifecycle |
 | `BusBackend` | Bus-backend trait; implementers write `DeviceDesc`s through `EnumerationContext` |
 | `EnumerationContext` | Descriptor buffer: records descriptors produced during discovery, then runs the unified probe |
-| `DriverRegistrar` | Driver registration facade: registers `DeviceDriver` impls into the `kdevice` driver core |
+| `DriverRegistrar` | Driver registration facade: registers `DeviceDriver` impls into the `drvcore` driver core |
 | `PlatformBackend` | Unified platform bus: firmware-described (device-tree / ACPI) plus compile-time-known static devices |
 | `PciBackend` | PCI bus: ECAM/MmioCam enumeration, BAR allocation, host-bridge / PCI-to-PCI-bridge adoption |
 | `driver-os-api-xkernel` | x-kernel resource provider implementation; bridges `memspace` (iomap), `kirq` (irq), `kdma` (dma) |
 | VirtIO driver family | Each VirtIO device type yields two `DeviceDriver` descriptors (PCI/MMIO) sharing one activation path |
 | Platform driver family | ramdisk, AHCI, bcm2835-sdhci, sdmmc, fxmac, RK3588 NPU, and other platform device drivers |
 
-`DriverRegistrar` delegates to `kdevice::register_driver_object`, which
+`DriverRegistrar` delegates to `drvcore::register_driver_object`, which
 immediately scans the descriptors that still await a binding — both `Pending`
 and `Probing` — instead of only those that were pending at registration time.
 The scan takes each descriptor's binding lock and rechecks its state after any
@@ -325,10 +325,10 @@ through bus enumeration — the platform HAL starts it directly.
 This is the main path, driven by `init_drivers()` → `discover_unified()`:
 
 1. **Bus enumeration**: `PlatformBackend` and `PciBackend` each enumerate
-   devices, writing `DeviceDesc`s into the `kdevice` shared core through
+   devices, writing `DeviceDesc`s into the `drvcore` shared core through
    `EnumerationContext::register_device`.
 2. **Driver matching**: `EnumerationContext::probe_pending()` runs
-   `kdevice::probe_device_desc` for every descriptor, matching against
+   `drvcore::probe_device_desc` for every descriptor, matching against
    registered `DeviceDriver`s by `bus_type` + `matcher`. Candidates are tried
    in registration order and the first successful probe wins; later
    registration cannot overtake a binding that is already in flight.
@@ -342,14 +342,14 @@ This is the main path, driven by `init_drivers()` → `discover_unified()`:
 
 Reserved for devices that already run from early init but lack runtime
 device-model objects (such as the boot console).
-`kdevice::adopt_active_device` registers the running device into the device
+`drvcore::adopt_active_device` registers the running device into the device
 tree so later sysfs/device query paths can discover it.
 
 ## State Machine
 
 ### Device core states
 
-Each `DeviceRecord` in `kdevice` moves through:
+Each `DeviceRecord` in `drvcore` moves through:
 
 ```text
                     ┌──────────┐
@@ -558,7 +558,7 @@ answers `route(bdf, pin)` from that table only; it never reads PCI config,
 maps an IRQ, evaluates AML, or locks the context. The PCI integration seam is
 `bus::intx::resolve`: it reads `pci::interrupt_pin` (`0x3D`), calls the owner
 only for `DiscoveryOrigin::Acpi`, maps `Gsi` through the provider, and returns
-either the mapped resource or a driver-neutral `kdevice::IntxRouteStatus`
+either the mapped resource or a driver-neutral `drvcore::IntxRouteStatus`
 (`Routed`/`NotConnected`/`Failed`). `bus::pci_backend` attaches the `Irq`
 resource and stores that status on the descriptor; it does not keep a global
 BDF table and does not clear records at enumeration start. The kdevmanager VirtIO
@@ -578,7 +578,7 @@ retention.
 `firmware_dma` composes the neutral firmware facts carried by
 `FirmwareDevice` into one `driver_os_api::DmaInfo` and hands it to the device
 core through the `DeviceDescSpec` passed to `EnumerationContext::register_device`
-(or `kdevice::device_desc_add`); descriptors, records, and device objects then
+(or `drvcore::device_desc_add`); descriptors, records, and device objects then
 expose the same immutable view. The composition is the kdevmanager
 half of Linux's split: the firmware backend owns DT encoding, the DMA-parent
 relationship, whole-window translation and coherency inheritance; fwnode
@@ -586,7 +586,7 @@ exposes those results as neutral queries; kdevmanager applies device/bus policy;
 and `kdma` still owns allocation, mapping, and synchronization.
 
 The same registration call also carries an optional, driver-neutral
-`kdevice::IntxRouteStatus` from discovery. It travels with the descriptor into
+`drvcore::IntxRouteStatus` from discovery. It travels with the descriptor into
 the runtime object and record, so an activation decision reads the discovery
 result from its own device instead of a global side table. `None` means the
 backend recorded no INTx fact; it never means "no interrupt".
@@ -640,7 +640,7 @@ in `rs_fdtree`'s own host tests (`tests_dma.rs` and `tests_fwnode.rs`).
 ### Driver matching and activation
 
 1. `EnumerationContext::probe_pending` takes all pending descriptors.
-2. For each descriptor it calls `kdevice::probe_device_desc`, which:
+2. For each descriptor it calls `drvcore::probe_device_desc`, which:
    - takes the descriptor's binding lock (cross-task contention blocks and
      rechecks; same-task recursion returns `Busy`);
    - snapshots the bus type's drivers and walks them in registration order;
@@ -748,7 +748,7 @@ no-cache-maintenance backend.
 `driver-os-api` provider contract; the driver-facing resource API is exposed
 to drivers by `kdevmanager::resource` as `DeviceResourceExt`.
 `kdevmanager::resource` holds the static `XKernelResourceProvider` and passes
-it explicitly to `kdevice::device::managed::devm_*_with_provider()`; on release the RAII
+it explicitly to `drvcore::device::managed::devm_*_with_provider()`; on release the RAII
 handles return to the same provider that created them:
 
 - **`device.devm_iomap`**: maps MMIO through `memspace::iomap_device`;
@@ -828,7 +828,7 @@ not allocate from the heap.
   `kdevmanager` keeps no IRQ core state.
 - `PCI_BAR_ALLOCATOR` uses `SpinNoPreempt`: BAR allocation happens only in
   process context (enumeration or probe).
-- The `kdevice` shared core's internal locks are managed by the `kdevice`
+- The `drvcore` shared core's internal locks are managed by the `drvcore`
   crate itself; `kdevmanager` never holds them directly.
 
 ## Design Decisions

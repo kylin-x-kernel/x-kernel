@@ -267,7 +267,7 @@ fwnode = { path = "drivers/firmware/fwnode" }
 driver_os_api = { path = "drivers/base/os-api", package = "driver-os-api" }
 irq_types = { path = "arch/irq-types", package = "irq-types" }
 kclass = { path = "drivers/base/kclass" }
-kdevice = { path = "drivers/base/kdevice" }
+drvcore = { path = "drivers/base/drvcore" }
 pci_base = { path = "drivers/base/pci", package = "pci-base" }
 input = { path = "drivers/contracts/input" }
 net = { path = "drivers/contracts/net" }

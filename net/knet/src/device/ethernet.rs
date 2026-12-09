@@ -1137,11 +1137,11 @@ impl NetDeviceOps for EthernetDevice {
     }
 
     #[cfg(unittest)]
-    fn device_id(&self) -> Option<kdevice::DeviceId> {
+    fn device_id(&self) -> Option<drvcore::DeviceId> {
         Some(self.inner.id())
     }
 
-    fn publication_id(&self) -> Option<kdevice::PublicationId> {
+    fn publication_id(&self) -> Option<drvcore::PublicationId> {
         Some(self.inner.publication_id())
     }
 

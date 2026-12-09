@@ -5,7 +5,7 @@
 //! Built-in driver descriptor registration for the Linux-like device object model.
 
 use driver_base::{DeviceKind, DriverResult};
-use kdevice::DeviceId;
+use drvcore::DeviceId;
 
 pub(crate) mod block;
 #[cfg(feature = "char")]
@@ -21,10 +21,10 @@ pub(crate) mod virtio_ids;
 pub(crate) mod virtio;
 
 /// Convenience type alias for a shared driver implementation.
-pub use kdevice::BoxedDriver;
-/// Re-export the matcher result type from `kdevice` for convenience when
-/// implementing [`DeviceMatcher`](kdevice::DeviceMatcher).
-pub use kdevice::MatchResult;
+pub use drvcore::BoxedDriver;
+/// Re-export the matcher result type from `drvcore` for convenience when
+/// implementing [`DeviceMatcher`](drvcore::DeviceMatcher).
+pub use drvcore::MatchResult;
 
 /// Factory function for one built-in driver descriptor.
 pub type DriverFactory = fn() -> BoxedDriver;
@@ -56,7 +56,7 @@ pub struct OwnershipSummary {
 /// Ownership summary for one bus visible at the driver orchestration boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BusOwnershipSummary {
-    pub id: kdevice::BusId,
+    pub id: drvcore::BusId,
     pub name: &'static str,
     pub device_count: usize,
 }
@@ -64,7 +64,7 @@ pub struct BusOwnershipSummary {
 /// Ownership summary for one driver visible at the driver orchestration boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DriverOwnershipSummary {
-    pub id: kdevice::DriverId,
+    pub id: drvcore::DriverId,
     pub name: &'static str,
     pub device_kind: DeviceKind,
     pub device_count: usize,
@@ -81,7 +81,7 @@ impl DriverRegistrar {
 
     /// Register a driver implementation with every supported bus type.
     pub fn register(&mut self, driver: BoxedDriver) {
-        let object = kdevice::register_driver_object(driver);
+        let object = drvcore::register_driver_object(driver);
         log::debug!(
             "registered driver: {} (driver_id={:?})",
             object.name(),
@@ -90,8 +90,8 @@ impl DriverRegistrar {
     }
 
     /// Snapshot the current long-lived device topology from the driver core.
-    pub fn current_ownership(&self) -> kdevice::DeviceTopology {
-        kdevice::device_topology()
+    pub fn current_ownership(&self) -> drvcore::DeviceTopology {
+        drvcore::device_topology()
     }
 
     /// Summarize the current ownership graph visible to the driver registrar.
@@ -106,7 +106,7 @@ impl DriverRegistrar {
 
     /// Run the driver-core remove path for one device.
     pub fn remove_device(&self, id: DeviceId) -> DriverResult<()> {
-        kdevice::remove_device_managed(id)
+        drvcore::remove_device_managed(id)
     }
 }
 

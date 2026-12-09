@@ -16,7 +16,7 @@
 use alloc::vec::Vec;
 
 use driver_base::{DeviceKind, DriverError};
-use kdevice::{
+use drvcore::{
     BusTypeId, DeviceDescSpec, DeviceIdentity, DeviceLocation, DiscoveryOrigin, MmioRegion,
     PlatformIdentity, ProbeOutcome, ProbeStats, ResourceDesc, ResourceSet, device_desc_add,
     probe_device_desc, register_driver_object, remove_device_managed,
@@ -33,7 +33,7 @@ const CLAIM_SIZE: usize = 0x200;
 /// Tracked ids are removed in reverse order so a function consumer is torn
 /// down before its transport supplier.
 struct Cleanup {
-    devices: Vec<kdevice::DeviceId>,
+    devices: Vec<drvcore::DeviceId>,
 }
 
 impl Cleanup {
@@ -41,7 +41,7 @@ impl Cleanup {
         Self { devices: Vec::new() }
     }
 
-    fn track(&mut self, id: kdevice::DeviceId) {
+    fn track(&mut self, id: drvcore::DeviceId) {
         self.devices.push(id);
     }
 
@@ -66,7 +66,7 @@ impl Drop for Cleanup {
     }
 }
 
-fn mmio_desc(bus_id: kdevice::BusId) -> kdevice::DeviceDesc {
+fn mmio_desc(bus_id: drvcore::BusId) -> drvcore::DeviceDesc {
     let mut resources = ResourceSet::new();
     resources.push(ResourceDesc::Mmio(MmioRegion::new(
         CLAIM_BASE,
@@ -117,7 +117,7 @@ fn retained_reader_defers_transport_release_after_removal() -> unittest::TestRes
 fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
     use super::virtio_mmio_support::{Event, INITIAL_STATUS};
 
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("virtio-mmio-claim-bus");
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("virtio-mmio-claim-bus");
     kclass::reinstall_event_bridge_for_tests();
     let transport_owner = register_driver_object(
         crate::driver_registry::virtio::virtio_mmio_transport_descriptor(),
@@ -252,7 +252,7 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
     assert_eq!(status_at_second_open.as_slice(), &[INITIAL_STATUS]);
     assert_eq!(handle.status(), INITIAL_STATUS);
     assert_eq!(kclass::vsock_devices().len(), vsock_before + 1);
-    let records_after_second = kdevice::device_records_snapshot();
+    let records_after_second = drvcore::device_records_snapshot();
     assert_eq!(
         records_after_second.len(),
         3,
@@ -264,7 +264,7 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
         .expect("the refused descriptor keeps its stable object");
     assert_eq!(
         second_record.state,
-        kdevice::DeviceState::Discovered,
+        drvcore::DeviceState::Discovered,
         "the refused probe leaves the stable object unbound"
     );
     assert!(second_record.driver_name.is_none());
@@ -319,12 +319,12 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
     assert_eq!(kclass::vsock_devices().len(), vsock_before);
     // Unbind keeps all three stable objects and requeues their descriptors;
     // only unregister (or a registry reset) removes them.
-    let records_after_unbind = kdevice::device_records_snapshot();
+    let records_after_unbind = drvcore::device_records_snapshot();
     assert_eq!(records_after_unbind.len(), 3);
     for record in &records_after_unbind {
         assert_eq!(
             record.state,
-            kdevice::DeviceState::Discovered,
+            drvcore::DeviceState::Discovered,
             "unbind returns the stable object to the unbound state"
         );
         assert!(
@@ -332,8 +332,8 @@ fn run_claim_scenario(has_retained_reader: bool) -> unittest::TestResult {
             "unbind clears the binding metadata"
         );
     }
-    assert!(kdevice::find_device(device_id).is_some());
-    assert!(kdevice::find_device(second.device_id()).is_some());
+    assert!(drvcore::find_device(device_id).is_some());
+    assert!(drvcore::find_device(second.device_id()).is_some());
     assert!(driver.bound_devices_snapshot().is_empty());
     assert!(transport_owner.bound_devices_snapshot().is_empty());
 

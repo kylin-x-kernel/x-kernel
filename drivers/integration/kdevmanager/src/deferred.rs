@@ -2,11 +2,11 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Fixed-lifetime host adapter for the kdevice deferred-probe drain work.
+//! Fixed-lifetime host adapter for the drvcore deferred-probe drain work.
 
 use alloc::sync::Arc;
 
-use kdevice::{DeferredExecutor, drain_deferred, install_deferred_executor};
+use drvcore::{DeferredExecutor, drain_deferred, install_deferred_executor};
 use kworkng::{SubmitError, WorkHandle};
 
 struct HostDeferredExecutor {
@@ -78,7 +78,7 @@ fn fatal_submit(error: SubmitError) -> ! {
               the deferred executor; initialization runs after workqueue bring-up"
 )]
 pub(crate) fn init() {
-    if kdevice::deferred_executor_installed() {
+    if drvcore::deferred_executor_installed() {
         return;
     }
     let work = WorkHandle::new(drain_deferred as fn())

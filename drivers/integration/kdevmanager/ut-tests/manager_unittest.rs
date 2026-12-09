@@ -15,17 +15,17 @@ use alloc::vec;
 use unittest::{assert, assert_eq, def_test};
 
 use super::*;
-use kdevice::{
+use drvcore::{
     DeviceDescSpec, DeviceIdentity, DeviceLocation, DiscoveryOrigin, PlatformIdentity, ResourceSet,
 };
 
-fn setup() -> kdevice::BusId {
+fn setup() -> drvcore::BusId {
     let (_bus_type, bus) =
-        kdevice::reset_and_setup_platform_bus_for_tests("publication-executor-bus");
+        drvcore::reset_and_setup_platform_bus_for_tests("publication-executor-bus");
     bus.id()
 }
 
-fn platform_spec(bus: kdevice::BusId, slot: u16) -> DeviceDescSpec {
+fn platform_spec(bus: drvcore::BusId, slot: u16) -> DeviceDescSpec {
     DeviceDescSpec {
         bus_id: bus,
         parent: None,
@@ -43,16 +43,16 @@ fn platform_spec(bus: kdevice::BusId, slot: u16) -> DeviceDescSpec {
     }
 }
 
-fn book_one(bus: kdevice::BusId, slot: u16) -> BookedObject {
-    let desc = kdevice::device_desc_add(platform_spec(bus, slot)).expect("fixture descriptor");
+fn book_one(bus: drvcore::BusId, slot: u16) -> BookedObject {
+    let desc = drvcore::device_desc_add(platform_spec(bus, slot)).expect("fixture descriptor");
     BookedObject {
         device: desc.device_id(),
         desc: desc.id(),
     }
 }
 
-fn on_book(device: kdevice::DeviceId) -> bool {
-    kdevice::device_descs_snapshot()
+fn on_book(device: drvcore::DeviceId) -> bool {
+    drvcore::device_descs_snapshot()
         .iter()
         .any(|desc| desc.device_id() == device)
 }

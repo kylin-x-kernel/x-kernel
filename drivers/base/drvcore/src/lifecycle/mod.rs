@@ -717,13 +717,13 @@ fn fatal_data_invariant(
     error: DriverError,
 ) -> ! {
     log::error!(
-        "kdevice invariant failure at {} for descriptor {:?}, device {:?}: {:?}",
+        "drvcore invariant failure at {} for descriptor {:?}, device {:?}: {:?}",
         stage,
         desc_id,
         device_id,
         error,
     );
-    panic!("kdevice lifecycle invariant failure");
+    panic!("drvcore lifecycle invariant failure");
 }
 
 /// Probe one registered descriptor through the descriptor-first driver path.

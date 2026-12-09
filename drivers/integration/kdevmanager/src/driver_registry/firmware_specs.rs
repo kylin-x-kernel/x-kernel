@@ -10,7 +10,7 @@
     feature = "sdmmc",
     feature = "fxmac"
 ))]
-use kdevice::FirmwareMatchSpec;
+use drvcore::FirmwareMatchSpec;
 
 /// AHCI SATA host controller.
 #[cfg(feature = "ahci")]

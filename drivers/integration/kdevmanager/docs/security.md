@@ -681,7 +681,7 @@ Callers:
 | `DeviceManager` | Fields satisfy `Send` | `SpinNoPreempt<BusManager>` provides interior mutability. |
 | `BusManager` | `Vec<(BusId, Box<dyn BusBackend>)>` satisfies `Send` | Shared access is protected by `SpinNoPreempt`. |
 | `EnumerationContext` | `Vec<DeviceDesc>` satisfies `Send` | Does not implement `Sync`; used by one thread. |
-| `DriverRegistrar` | Zero-sized type | Accesses shared state only through the global `kdevice` lock. |
+| `DriverRegistrar` | Zero-sized type | Accesses shared state only through the global `drvcore` lock. |
 | `driver-os-api-xkernel::XKernelResourceProvider` | Zero-sized type | The provider has no internally mutable state; `kirq` protects IRQ action state. |
 | `PCI_BAR_ALLOCATOR` | `SpinNoPreempt<Option<PciRangeAllocator>>` satisfies `Send` and `Sync` | `SpinNoPreempt` provides interior mutability. |
 | `PlatformBackend` | The `LocalIdAlloc` field is `Copy` and satisfies `Send` | Does not implement `Sync`; access is serialized by the `BusManager` lock. |
@@ -709,7 +709,7 @@ Callers:
 | T-15 | Incorrect conversion between devres and kernel IRQ types causes bad IRQ configuration, lost handled results, or unwoken IRQ threads | Medium | The `driver-os-api-xkernel` adapter omits trigger/controller/handled/wake-thread fields | `driver-os-api-xkernel` centralizes `driver_os_api` to `kirq` conversion; device-specific queue routing stays in the driver, and the IRQ core does not depend on devres. |
 | T-16 | VirtIO input is published before its interrupt action is usable | Medium | Input construction succeeds but IRQ registration fails or races publication | `virtio/input.rs` requires an IRQ, registers its devres action first, and calls `publish_input` only after registration succeeds. |
 | T-17 | A stale or forged firmware-node handle lets probe read another device's properties | Medium | A handle is constructed for storage that has been freed, or one backend is confused with another | `FwNode` equality includes the backend pointer and local id; fallible backend queries return `FwError::InvalidNode` for unknown handles (infallible `name`/`parent` accessors return `None`); only boot-static backends are published; `kdevmanager` copies the handle resolved during discovery and never re-searches by name or compatible. |
-| T-18 | Two enumeration/driver-registration paths bind the same descriptor, producing duplicate devices or a deadlock | Medium | A backend rescans while a probe or another registration scan is in flight | `kdevice` serializes binders on the descriptor's stable binding lock; `kdevmanager` treats `Busy` (same-task recursion only) and core errors as "leave Pending, log, retry later", and `Skipped` as already bound. |
+| T-18 | Two enumeration/driver-registration paths bind the same descriptor, producing duplicate devices or a deadlock | Medium | A backend rescans while a probe or another registration scan is in flight | `drvcore` serializes binders on the descriptor's stable binding lock; `kdevmanager` treats `Busy` (same-task recursion only) and core errors as "leave Pending, log, retry later", and `Skipped` as already bound. |
 | T-19 | A VirtIO GPU command waits indefinitely for completion | Medium | Missing route, registration after discovery, or IRQ disabled across the wait | `gpu::activate` registers the shared handler before `DRIVER_OK`. The driver rejects non-sleepable callers and drains commands before PCI INTx is masked. |
 | T-20 | VirtIO vsock unmasks PCI INTx before its handler is live, stalling the shared line | High | Activation arms the line while no action is installed | `virtio/vsock.rs` registers the devres action first and arms INTx only after registration succeeds; a failed registration leaves INTx masked, and the registered handler ignores a foreign line's event. |
 
@@ -725,14 +725,14 @@ Impact levels:
 |----|--------------|-------|--------------|---------------|----------|------------|
 | F-01 | PCI bus enumeration fails | ECAM/MmioCam mapping failure or inaccessible configuration space | All PCI devices unavailable | PCI-dependent functions such as virtio-blk/net/gpu are unavailable | 2 | Log an error and return when `PciBus::new` fails, without blocking platform bus enumeration. |
 | F-02 | Firmware provides no device description | Missing DT/ACPI tables or `has_device_description()` returns `false` | No devices registered through firmware enumeration | Only static devices remain, such as ramdisk and compile-time AHCI/sdmmc | 3 | Static device discovery is independent of firmware; log at info level. |
-| F-03 | One device fails probe | Every matching driver's `probe_device` returns an error | That descriptor stays `Pending`; no runtime object leaks | Other devices on the same bus activate normally; a later probe or driver registration may retry | 4 | `kdevice` rolls each candidate back and requeues; `kdevmanager` logs the `Unclaimed` outcome and places the descriptor in the unclaimed list, then continues with subsequent devices. |
+| F-03 | One device fails probe | Every matching driver's `probe_device` returns an error | That descriptor stays `Pending`; no runtime object leaks | Other devices on the same bus activate normally; a later probe or driver registration may retry | 4 | `drvcore` rolls each candidate back and requeues; `kdevmanager` logs the `Unclaimed` outcome and places the descriptor in the unclaimed list, then continues with subsequent devices. |
 | F-04 | PCI BAR allocator uninitialized | `pci_bar_allocation_range()` returns `None` and a device has unassigned memory BARs | The PCI device is skipped | One PCI device unavailable | 3 | `configure_pci_device_if_needed` returns `NoMemory`, and the device is skipped. |
 | F-05 | VirtIO MMIO probe finds no matching device | Empty slot (id 0), a different or unknown device id, or a `MagicValue` mismatch | The candidate fails with `Unsupported`/`Io` and the descriptor stays `Pending` | Other platform devices and candidates are unaffected | 4 | The raw id is classified before any transport is constructed; identification is read-only, so a failed candidate cannot reset the device. Log the raw id and continue with the next candidate. |
 | F-06 | IRQ handler registration fails | `kirq` rejects a shared action or its action limit is reached | The device cannot receive interrupts | Block, input, and vsock devices are not published; vsock's polling fallback applies only when no IRQ resource exists, not to a failed registration | 3 | `request_irq` returns `Busy`; partial activation is dropped before probe returns an error. |
 | F-07 | PCI host bridge adoption fails | Platform bus unregistered or `adopt_active_device` fails | PCI devices have no host bridge parent | PCI endpoints are still enumerated, but the device tree is incomplete | 3 | Log a warning and continue enumeration with a parentless layout. |
 | F-08 | Static device MMIO mapping fails | Invalid `kbuild_config` address or absent hardware | The static device unavailable | Other devices on the same bus unaffected | 3 | `iomap_first_mmio` returns an error, and probe fails. |
 | F-09 | Bus-type matcher is not ready when a driver registers | `register_bus_type` runs after driver registration | No device matches the driver | Devices enter the unclaimed list | 2 | `default_bus_manager` registers bus-type matchers before bus backends; drivers are then registered in `DeviceManager::new`. |
-| F-10 | Rescan produces duplicate device descriptors | The backend uses the default `rescan` hook and reruns full `enumerate` | `kdevice` may reject duplicates or create redundant descriptors | Incomplete hot-plug support | 3 | Default `rescan` reruns `enumerate`; backends may override it with incremental scanning. |
+| F-10 | Rescan produces duplicate device descriptors | The backend uses the default `rescan` hook and reruns full `enumerate` | `drvcore` may reject duplicates or create redundant descriptors | Incomplete hot-plug support | 3 | Default `rescan` reruns `enumerate`; backends may override it with incremental scanning. |
 | F-11 | VirtIO transport type differs from the driver's declaration | Reported `DeviceKind` (PCI) or raw MMIO device id differs from the matched driver's `device_type` | Driver probe returns `Unsupported` before constructing a transport | The device enters the unclaimed list | 4 | `activate_virtio_pci` revalidates the transport type; on MMIO the transport probe rejects an empty slot (raw id 0) before opening the transport, and each function candidate compares the capability-recorded device type without touching registers. |
 | F-12 | Quiesce fails to stop device interrupts | Incorrect bus backend `quiesce` implementation or delayed hardware response | Interrupts continue arriving during shutdown | IRQ handlers may access released resources | 2 | Devres resources are released during remove, not quiesce; quiesce only masks interrupt sources. |
 | F-13 | A device reaches probe without a firmware node | Static registration, PCI enumeration or adoption intentionally passes `None`, or discovery had no node | Probe cannot read firmware properties | Driver must rely on static configuration or fail with its own error; no incorrect association is invented | 4 | `None` is the documented normal case; probe queries firmware only when a handle is present and never falls back to a name/compatible lookup. |
@@ -762,7 +762,7 @@ Severity levels:
 - There is no blacklist: a descriptor whose matching candidates all failed
   stays eligible for a later probe or registration scan, and the probe
   statistics are cumulative diagnostics rather than a cooldown.
-- Driver registration delegates to the `kdevice` scan, which waits on a
+- Driver registration delegates to the `drvcore` scan, which waits on a
   descriptor currently being bound by another task and rechecks after the
   wait. Registration attempted from inside the same descriptor's probe is
   logged and skipped, not retried automatically.
@@ -787,7 +787,7 @@ Debug/info logs include device names, BDF addresses, physical address ranges, an
 line numbers, without user process data.
 
 The module does not persist data.
-Device topology is stored in the shared `kdevice` core and its lifetime is managed
+Device topology is stored in the shared `drvcore` core and its lifetime is managed
 by the global device registry.
 
 Trace logs expose compatible strings encountered during firmware enumeration and

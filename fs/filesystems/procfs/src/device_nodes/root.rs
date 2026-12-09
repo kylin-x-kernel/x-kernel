@@ -7,7 +7,7 @@
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
-use kdevice::{DeviceIdentity, DeviceKind, TransportInfo};
+use drvcore::{DeviceIdentity, DeviceKind, TransportInfo};
 use kvfs::{DirMapping, SeqFileInode, SeqIterator, SimpleDir, SimpleFs};
 
 // ---------------------------------------------------------------------------
@@ -35,7 +35,7 @@ impl SeqIterator for DevicesIter {
         self.text.clear();
         self.done = false;
 
-        let topo = kdevice::device_topology();
+        let topo = drvcore::device_topology();
 
         let mut block = Vec::new();
         let mut char_dev = Vec::new();
@@ -176,7 +176,7 @@ impl SeqIterator for BusDevicesIter {
         self.text.clear();
         self.done = false;
 
-        let topo = kdevice::device_topology();
+        let topo = drvcore::device_topology();
         let s = &mut self.text;
 
         for bus in topo.buses() {
@@ -248,7 +248,7 @@ impl SeqIterator for BusDriversIter {
         self.text.clear();
         self.done = false;
 
-        let topo = kdevice::device_topology();
+        let topo = drvcore::device_topology();
         let s = &mut self.text;
 
         for driver in topo.drivers() {
@@ -309,11 +309,11 @@ impl SeqIterator for BusTopologyIter {
         self.text.clear();
         self.done = false;
 
-        let topo = kdevice::device_topology();
+        let topo = drvcore::device_topology();
         let s = &mut self.text;
 
         // Build a map from BusId raw → controller device view.
-        let mut bus_controller: alloc::collections::BTreeMap<u64, kdevice::DeviceRecord> =
+        let mut bus_controller: alloc::collections::BTreeMap<u64, drvcore::DeviceRecord> =
             alloc::collections::BTreeMap::new();
         for device in topo.devices() {
             if let Some(child_bus) = device.record.child_bus {

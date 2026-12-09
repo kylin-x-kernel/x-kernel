@@ -7,7 +7,7 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use driver_base::{DriverError, DriverResult};
-use kdevice::{BindingRef, DeviceIdentity, DeviceLocation, DeviceObject, DriverObject};
+use drvcore::{BindingRef, DeviceIdentity, DeviceLocation, DeviceObject, DriverObject};
 use pci::{Cam, DeviceFunction, PciBus, PciConfigAccess};
 
 /// Returns the boot-discovered ACPI S3 package without evaluating AML in PM.
@@ -70,14 +70,14 @@ impl PowerDevices {
         // Unmatched discovery descriptors have no DeviceObject/record. Firmware
         // can still execute their VGA option ROMs, so validate discovery rather
         // than only the bound runtime participants before any power change.
-        if kdevice::device_descs_snapshot().iter().any(|desc| {
+        if drvcore::device_descs_snapshot().iter().any(|desc| {
             matches!(desc.identity(), DeviceIdentity::Pci(identity) if identity.class == 0x03)
         }) {
             log::warn!("system sleep requires a display-free PCI profile");
             return Err(DriverError::Unsupported);
         }
-        let records = kdevice::device_records_snapshot();
-        let objects = kdevice::live_device_objects();
+        let records = drvcore::device_records_snapshot();
+        let objects = drvcore::live_device_objects();
         let mut devices = Vec::new();
         let mut pci_states = Vec::new();
         let mut config = None;
@@ -86,7 +86,7 @@ impl PowerDevices {
             let Some(driver_id) = record.driver_id else {
                 continue;
             };
-            let driver = kdevice::find_driver(driver_id).ok_or(DriverError::BadState)?;
+            let driver = drvcore::find_driver(driver_id).ok_or(DriverError::BadState)?;
             let binding = device.binding_ref().ok_or(DriverError::BadState)?;
             if binding.driver_id() != driver_id {
                 return Err(DriverError::BadState);

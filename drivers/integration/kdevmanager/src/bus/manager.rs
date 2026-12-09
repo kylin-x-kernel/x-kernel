@@ -6,7 +6,7 @@
 
 use alloc::{boxed::Box, vec::Vec};
 
-use kdevice::BusId;
+use drvcore::BusId;
 
 use super::backend::BusBackend;
 use crate::enumeration::EnumerationContext;
@@ -30,7 +30,7 @@ impl BusManager {
     pub fn register(&mut self, backend: Box<dyn BusBackend>) {
         let bus_type_id = backend.bus_type_id();
         let name = backend.name();
-        let bus = kdevice::register_bus_instance(bus_type_id, name);
+        let bus = drvcore::register_bus_instance(bus_type_id, name);
         let bus_id = bus.id();
         log::info!(
             "bus manager: registered backend {:?} (bus_id={:?})",
@@ -107,8 +107,8 @@ impl BusManager {
     pub(crate) fn pci_driver_handles(
         &self,
     ) -> Option<(
-        alloc::sync::Arc<kdevice::DriverObject>,
-        alloc::sync::Arc<kdevice::DriverObject>,
+        alloc::sync::Arc<drvcore::DriverObject>,
+        alloc::sync::Arc<drvcore::DriverObject>,
     )> {
         self.backends
             .iter()
@@ -136,11 +136,11 @@ pub fn default_bus_manager() -> BusManager {
     use alloc::sync::Arc;
 
     // Register bus type matchers before any bus instances are created.
-    kdevice::register_bus_type(Arc::new(kdevice::BusTypeObject::new(Arc::new(
-        kdevice::PciBusTypeMatcher::new(),
+    drvcore::register_bus_type(Arc::new(drvcore::BusTypeObject::new(Arc::new(
+        drvcore::PciBusTypeMatcher::new(),
     ))));
-    kdevice::register_bus_type(Arc::new(kdevice::BusTypeObject::new(Arc::new(
-        kdevice::PlatformBusTypeMatcher::new(),
+    drvcore::register_bus_type(Arc::new(drvcore::BusTypeObject::new(Arc::new(
+        drvcore::PlatformBusTypeMatcher::new(),
     ))));
 
     let mut manager = BusManager::new();

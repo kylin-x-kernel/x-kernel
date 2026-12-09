@@ -8,7 +8,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use driver_base::{DriverError, DriverResult};
-use kdevice::{DeviceId, DeviceLocation};
+use drvcore::{DeviceId, DeviceLocation};
 use ksync::Mutex;
 use lazyinit::LazyInit;
 use smallvec::SmallVec;
@@ -31,7 +31,7 @@ use crate::{
 /// the slot. `BadState`/`NotFound` on either half mean "already detached",
 /// not failure.
 fn detach_booked(booked: BookedObject) -> bool {
-    match kdevice::remove_device_managed(booked.device) {
+    match drvcore::remove_device_managed(booked.device) {
         // BadState/InvalidInput cover "never bound", "already requeued" and
         // "already gone" — for all of them the unbind half is satisfied (the
         // executor runs in manager task context after the bus lock dropped,
@@ -48,7 +48,7 @@ fn detach_booked(booked: BookedObject) -> bool {
             return false;
         }
     }
-    match kdevice::unregister_device_desc(booked.desc) {
+    match drvcore::unregister_device_desc(booked.desc) {
         // InvalidInput = the descriptor is already off the books.
         Ok(()) | Err(DriverError::InvalidInput) => true,
         Err(error) => {
@@ -218,7 +218,7 @@ impl DeviceManager {
         // Book snapshot: every PCI-form descriptor, duplicates included.
         let mut on_book: BTreeMap<LedgerKey, SmallVec<[DeviceId; 2]>> = BTreeMap::new();
         let mut parent_of: BTreeMap<DeviceId, DeviceId> = BTreeMap::new();
-        for desc in kdevice::device_descs_snapshot() {
+        for desc in drvcore::device_descs_snapshot() {
             let DeviceLocation::Pci {
                 segment,
                 bus,
@@ -304,7 +304,7 @@ impl DeviceManager {
     }
 
     /// Mark a device removed through the driver-core remove path.
-    pub fn remove_device(&self, id: kdevice::DeviceId) -> DriverResult {
+    pub fn remove_device(&self, id: drvcore::DeviceId) -> DriverResult {
         self.driver_registrar.remove_device(id)?;
         Ok(())
     }
@@ -350,9 +350,9 @@ pub fn discover_unified() -> EnumerationContext {
 }
 
 fn active_device_count() -> usize {
-    kdevice::device_records_snapshot()
+    drvcore::device_records_snapshot()
         .into_iter()
-        .filter(|record| record.state == kdevice::DeviceState::Active)
+        .filter(|record| record.state == drvcore::DeviceState::Active)
         .count()
 }
 

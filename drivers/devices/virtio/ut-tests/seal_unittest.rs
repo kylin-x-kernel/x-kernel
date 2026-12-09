@@ -4,7 +4,7 @@
 
 //! M3 cut-6 seal: the grep-surface six-pack, checked by tests instead of
 //! memory (architect ruling: "grep proves design intent, tests prove it
-//! stays true"). Static-shape family (precedent: the kdevice ledger
+//! stays true"). Static-shape family (precedent: the drvcore ledger
 //! critical-section scan). Each item fails LOUDLY when a future refactor
 //! strands the guarantee it watches.
 

@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use driver_base::{DeviceKind, DriverError, DriverResult};
 use kalloc_types::KBox;
-use kdevice::{
+use drvcore::{
     ActiveDeviceAdoption, BusId, DeviceDesc, DeviceDescId, DeviceDescSpec, DeviceDriver,
     DeviceIdentity, DeviceLocation, DeviceMatcher, DeviceObject, DiscoveryOrigin,
     FirmwareMatchSpec, MatchResult, PlatformIdentity, ResourceSet, adopt_active_device,
@@ -322,7 +322,7 @@ impl DeviceDriver for DtConsumingDriver {
         &DT_SPEC
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         record_consumed(&device);
         Ok(())
@@ -351,7 +351,7 @@ impl DeviceDriver for DtFailingDriver {
         &DT_SPEC
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         record_consumed(&device);
         Err(DriverError::Io)
@@ -359,7 +359,7 @@ impl DeviceDriver for DtFailingDriver {
 }
 
 fn setup() -> (PlatformBackend, EnumerationContext, BusId) {
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("fwnode-integration-bus");
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("fwnode-integration-bus");
     (
         PlatformBackend::new(),
         EnumerationContext::new(),
@@ -387,9 +387,9 @@ fn real_dt_node_reaches_probe_through_platform_registration() {
     assert_eq!(consumed.value, Ok(Some("dt-device")));
     assert_eq!(consumed.target, Ok(Some("dt-target")));
 
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     assert_eq!(records.len(), 1);
-    let bound = kdevice::find_device(records[0].id).unwrap();
+    let bound = drvcore::find_device(records[0].id).unwrap();
     assert_eq!(bound.firmware_node(), Some(node));
 }
 
@@ -403,7 +403,7 @@ fn real_dt_virtio_mmio_is_registered_as_a_description_only() {
         .unwrap();
     assert_eq!(context.registered_count(), 2);
 
-    let descs = kdevice::device_descs_snapshot();
+    let descs = drvcore::device_descs_snapshot();
     assert_eq!(descs.len(), 2);
     let transport = descs.iter().find(|desc| desc.parent().is_none()).unwrap();
     assert_eq!(
@@ -455,9 +455,9 @@ fn real_dt_virtio_mmio_is_registered_as_a_description_only() {
     // object registered with the descriptor remains, unbound (`Discovered`).
     assert_eq!(context.probe_pending(), 0);
     assert_eq!(context.unclaimed_count(), 2);
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     assert_eq!(records.len(), 2);
-    assert_eq!(records[0].state, kdevice::DeviceState::Discovered);
+    assert_eq!(records[0].state, drvcore::DeviceState::Discovered);
     assert_eq!(records[0].driver_id, None);
 }
 
@@ -603,7 +603,7 @@ impl DeviceDriver for AliasConsumingDriver {
         &ALIAS_FAKE
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         record_consumed(&device);
         Ok(())
@@ -653,12 +653,12 @@ fn fake_backend_node_reaches_the_same_consumer() {
     assert_eq!(fake_node.source(), FwSource::Unknown);
     assert_eq!(dt_node.source(), FwSource::DeviceTree);
 
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("fwnode-fake-bus");
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("fwnode-fake-bus");
     register_driver_object(Arc::new(AliasConsumingDriver));
     let desc = alias_desc(bus.id(), 1, "fwnode-fake", fake_node);
     assert_eq!(
         probe_device_desc(desc.id()).unwrap(),
-        kdevice::ProbeOutcome::Activated
+        drvcore::ProbeOutcome::Activated
     );
 
     let consumed = taken_consumed();
@@ -668,8 +668,8 @@ fn fake_backend_node_reaches_the_same_consumer() {
     // A1 already covers real phandle resolution.
     assert_eq!(consumed.target, Ok(None));
 
-    let bound = kdevice::find_device(
-        kdevice::device_records_snapshot()
+    let bound = drvcore::find_device(
+        drvcore::device_records_snapshot()
             .first()
             .expect("device was published")
             .id,
@@ -697,9 +697,9 @@ fn failed_probe_retry_and_removal_keep_the_original_node() {
     // binding was retired, and the stable object remains unbound so the
     // retry below reuses the same device id.
     assert_eq!(taken_consumed().node, node);
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].state, kdevice::DeviceState::Discovered);
+    assert_eq!(records[0].state, drvcore::DeviceState::Discovered);
     assert_eq!(records[0].driver_id, None);
 
     let desc_id: DeviceDescId = context.unclaimed()[0].id();
@@ -711,12 +711,12 @@ fn failed_probe_retry_and_removal_keep_the_original_node() {
 
     let consumed = taken_consumed();
     assert_eq!(consumed.node, node);
-    let records = kdevice::device_records_snapshot();
+    let records = drvcore::device_records_snapshot();
     assert_eq!(records.len(), 1);
-    let bound = kdevice::find_device(records[0].id).unwrap();
+    let bound = drvcore::find_device(records[0].id).unwrap();
     assert_eq!(bound.firmware_node(), Some(node));
     assert_eq!(
-        kdevice::find_device_desc(desc_id)
+        drvcore::find_device_desc(desc_id)
             .expect("descriptor survives the retry")
             .id(),
         desc_id
@@ -726,10 +726,10 @@ fn failed_probe_retry_and_removal_keep_the_original_node() {
     // shared, boot-static backend: the original discovery handle is still
     // readable after the binding is gone.
     let device_id = bound.id();
-    kdevice::remove_device_managed(device_id).unwrap();
+    drvcore::remove_device_managed(device_id).unwrap();
     drop(bound);
-    let retained = kdevice::find_device(device_id).expect("unbind keeps the stable object");
-    assert_eq!(retained.state(), kdevice::DeviceState::Discovered);
+    let retained = drvcore::find_device(device_id).expect("unbind keeps the stable object");
+    assert_eq!(retained.state(), drvcore::DeviceState::Discovered);
     assert_eq!(retained.driver_id(), None);
     drop(retained);
     assert_eq!(read_string(node, "test-value"), Ok(Some("dt-device")));
@@ -782,7 +782,7 @@ impl DeviceDriver for ClassifyingDriver {
         &ALIAS_CLASSIFY
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         let node = device
             .firmware_node()
@@ -815,7 +815,7 @@ impl DeviceDriver for UnknownHandleDriver {
         &ALIAS_UNKNOWN
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         let node = device
             .firmware_node()
@@ -846,12 +846,12 @@ fn missing_and_malformed_properties_stay_distinct() {
     let ops = fake_ops(FwNodeId::new(1));
     let node = FwNode::new(ops, FwNodeId::new(1));
 
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("fwnode-classify-bus");
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("fwnode-classify-bus");
     register_driver_object(Arc::new(ClassifyingDriver));
     let desc = alias_desc(bus.id(), 1, "fwnode-classify", node);
     assert_eq!(
         probe_device_desc(desc.id()).unwrap(),
-        kdevice::ProbeOutcome::Activated
+        drvcore::ProbeOutcome::Activated
     );
 
     let classification = (*CLASSIFICATION.lock()).expect("probe did not classify the node");
@@ -870,12 +870,12 @@ fn unknown_node_handle_is_invalid_node() {
         Err(FwError::InvalidNode)
     );
 
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("fwnode-unknown-bus");
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("fwnode-unknown-bus");
     register_driver_object(Arc::new(UnknownHandleDriver));
     let desc = alias_desc(bus.id(), 1, "fwnode-unknown", unknown);
     assert_eq!(
         probe_device_desc(desc.id()).unwrap(),
-        kdevice::ProbeOutcome::Activated
+        drvcore::ProbeOutcome::Activated
     );
 
     assert_eq!(
@@ -908,7 +908,7 @@ impl DeviceDriver for StaticRecordingDriver {
         &ALIAS_STATIC
     }
 
-    fn probe_device(&self, ctx: &kdevice::ProbeContext<'_>) -> DriverResult<()> {
+    fn probe_device(&self, ctx: &drvcore::ProbeContext<'_>) -> DriverResult<()> {
         let device = ctx.device().clone();
         PROBED_RAW.store(
             device
@@ -940,13 +940,13 @@ fn platform_static_device_registers_without_a_firmware_node() {
 
     assert_eq!(context.probe_pending(), 1);
     assert_eq!(PROBED_RAW.load(Ordering::SeqCst), u32::MAX);
-    assert_eq!(kdevice::device_records_snapshot().len(), 1);
+    assert_eq!(drvcore::device_records_snapshot().len(), 1);
 }
 
 #[def_test(serial)]
 fn adopted_device_has_no_firmware_node() {
-    let (_bus_type, bus) = kdevice::reset_and_setup_platform_bus_for_tests("fwnode-adopt-bus");
-    let driver = register_driver_object(kdevice::BoxedDriver::new_adoptable(StaticRecordingDriver));
+    let (_bus_type, bus) = drvcore::reset_and_setup_platform_bus_for_tests("fwnode-adopt-bus");
+    let driver = register_driver_object(drvcore::BoxedDriver::new_adoptable(StaticRecordingDriver));
 
     let device = adopt_active_device(ActiveDeviceAdoption {
         bus_id: bus.id(),

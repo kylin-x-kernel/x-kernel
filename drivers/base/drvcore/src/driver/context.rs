@@ -46,28 +46,28 @@ impl<'a> ContextPermit<'a> {
 ///
 /// ```compile_fail
 /// fn assert_send<T: Send>() {}
-/// assert_send::<kdevice::ProbeContext<'static>>();
+/// assert_send::<drvcore::ProbeContext<'static>>();
 /// ```
 ///
 /// ```compile_fail
 /// fn assert_sync<T: Sync>() {}
-/// assert_sync::<kdevice::ProbeContext<'static>>();
+/// assert_sync::<drvcore::ProbeContext<'static>>();
 /// ```
 ///
 /// ```compile_fail
-/// fn cannot_escape<'a>(ctx: kdevice::ProbeContext<'a>) -> kdevice::ProbeContext<'static> {
+/// fn cannot_escape<'a>(ctx: drvcore::ProbeContext<'a>) -> drvcore::ProbeContext<'static> {
 ///     ctx
 /// }
 /// ```
 ///
 /// ```no_run
-/// fn positive_control(ctx: &kdevice::ProbeContext<'_>) {
+/// fn positive_control(ctx: &drvcore::ProbeContext<'_>) {
 ///     let _ = ctx.binding().state();
 /// }
 /// ```
 ///
 /// ```compile_fail
-/// let _forged = kdevice::ProbeContext {
+/// let _forged = drvcore::ProbeContext {
 ///     device: unreachable!(),
 ///     binding: unreachable!(),
 ///     _permit: unreachable!(),
@@ -184,7 +184,7 @@ pub enum DeviceLiveness {
 /// Context for one remove lifecycle callback.
 ///
 /// ```compile_fail
-/// fn cannot_cleanup(ctx: &kdevice::RemoveContext<'_>) {
+/// fn cannot_cleanup(ctx: &drvcore::RemoveContext<'_>) {
 ///     let _ = ctx.add_cleanup(|| {});
 /// }
 /// ```
@@ -250,7 +250,7 @@ impl<'a> RemoveContext<'a> {
 /// Context reserved for a future PM callback. It is not invoked by kpm yet.
 ///
 /// ```compile_fail
-/// fn cannot_cleanup(ctx: &kdevice::PmContext<'_>) {
+/// fn cannot_cleanup(ctx: &drvcore::PmContext<'_>) {
 ///     let _ = ctx.add_cleanup(|| {});
 /// }
 /// ```
