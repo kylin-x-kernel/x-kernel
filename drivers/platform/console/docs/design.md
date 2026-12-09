@@ -206,7 +206,7 @@ allocator exhaustion recovery.
 
 ## System-sleep UART ownership
 
-The kdriver serial participant calls SerialPort::suspend_ioport and resume_ioport
+The kdevmanager serial participant calls SerialPort::suspend_ioport and resume_ioport
 on the retained stdout instance. The port lock serializes register snapshots
 and recovery; suspend masks RX notifications while keeping polled TX usable
 for PM diagnostics. Resume restores the saved UART configuration before normal

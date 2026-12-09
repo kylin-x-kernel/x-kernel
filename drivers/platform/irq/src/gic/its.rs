@@ -572,7 +572,7 @@ fn lpi_end(event_id_bits: u8) -> Option<usize> {
 
 /// Registers the single ITS child domain after the allocator and GIC root exist.
 ///
-/// Called by the boot orchestration sequence, not by kdriver. The parent is the
+/// Called by the boot orchestration sequence, not by kdevmanager. The parent is the
 /// already-registered GIC root; a missing GIC domain, unusable event width,
 /// multiple/absent ITS or any registry rejection leaves the system without an
 /// ITS domain (fail closed).

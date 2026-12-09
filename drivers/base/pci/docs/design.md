@@ -12,7 +12,7 @@ The INTx hook is injected by integration code, matching Linux
 `pci_host_bridge.swizzle_irq`, so this crate never imports `irq-driver`.
 Current integration forms are architecture-specific: aarch64 installs the GIC
 decoder, riscv64 installs the PLIC raw-cell hook, and loongarch64 installs its
-PCH PIC legacy fallback. These are choices of the kdriver adapters, not
+PCH PIC legacy fallback. These are choices of the kdevmanager adapters, not
 capabilities or architecture contracts of `pci-base`; ACPI hosts leave the
 hook `None` and use `_PRT` GSI routes.
 

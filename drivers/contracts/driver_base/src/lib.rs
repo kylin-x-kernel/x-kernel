@@ -18,8 +18,8 @@
 //!
 //! Use the following crates for device-type-specific traits:
 //!
-//! - `kdriver_block`: block storage drivers.
-//! - `kdriver_display`: graphics display drivers.
+//! - `kdevmanager_block`: block storage drivers.
+//! - `kdevmanager_display`: graphics display drivers.
 //! - `net`: network (NIC) drivers.
 //!
 //! # Example

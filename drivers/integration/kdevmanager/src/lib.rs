@@ -180,7 +180,7 @@ pub fn current_device_ownership() -> kdevice::DeviceTopology {
     kdevice::device_topology()
 }
 
-/// Summarize the current long-lived ownership graph through the `kdriver` facade.
+/// Summarize the current long-lived ownership graph through the `kdevmanager` facade.
 ///
 /// Returns an [`OwnershipSummary`] with counts of buses, drivers, and devices
 /// currently registered. Use this for diagnostics and monitoring rather than
@@ -194,7 +194,7 @@ pub fn current_device_ownership_summary() -> OwnershipSummary {
     }
 }
 
-/// Summarize current device ownership per bus through the `kdriver` facade.
+/// Summarize current device ownership per bus through the `kdevmanager` facade.
 ///
 /// Returns a `Vec<`[`BusOwnershipSummary`]`>` with one entry per registered bus,
 /// each carrying the bus id, name, and count of devices attached to it.
@@ -210,7 +210,7 @@ pub fn current_bus_ownership_summaries() -> alloc::vec::Vec<BusOwnershipSummary>
         .collect()
 }
 
-/// Summarize current device ownership per driver through the `kdriver` facade.
+/// Summarize current device ownership per driver through the `kdevmanager` facade.
 ///
 /// Returns a `Vec<`[`DriverOwnershipSummary`]`>` with one entry per registered
 /// driver, each carrying the driver id, name, device kind, and count of bound
@@ -228,7 +228,7 @@ pub fn current_driver_ownership_summaries() -> alloc::vec::Vec<DriverOwnershipSu
         .collect()
 }
 
-/// Enumerate current device cores attached to one bus through the `kdriver` facade.
+/// Enumerate current device cores attached to one bus through the `kdevmanager` facade.
 ///
 /// Returns all [`kdevice::DeviceCore`] handles for devices on the given bus.
 /// Each handle is a lightweight identifier usable with other `kdevice` APIs.
@@ -241,7 +241,7 @@ pub fn current_devices_on_bus(bus: kdevice::BusId) -> alloc::vec::Vec<kdevice::D
 }
 
 /// Enumerate current device cores associated with one driver through the
-/// `kdriver` facade.
+/// `kdevmanager` facade.
 ///
 /// Returns all [`kdevice::DeviceCore`] handles for devices bound to the given
 /// driver. Useful for diagnostics, device enumeration, and debugging which

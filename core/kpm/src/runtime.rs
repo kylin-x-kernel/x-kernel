@@ -4,7 +4,7 @@
 
 //! Reset-aware x86 guest system sleep coordinator.
 
-use kdriver::power::SuspendedDevices;
+use kdevmanager::power::SuspendedDevices;
 use khal::power::SystemSleepIf;
 use ktask::{
     KtaskRef,
@@ -48,7 +48,7 @@ impl GuestSleepTaskIf {
 }
 
 fn suspend_on_boot_cpu(owner: &mut SleepTask) -> KResult {
-    let mut devices = kdriver::power::PowerDevices::prepare().map_err(driver_error)?;
+    let mut devices = kdevmanager::power::PowerDevices::prepare().map_err(driver_error)?;
     let mut accounting = RtcSleepAccounting::new(
         Persistent,
         TimeSpan::from_secs(86400),
@@ -58,7 +58,7 @@ fn suspend_on_boot_cpu(owner: &mut SleepTask) -> KResult {
     let mut exemptions: alloc::vec::Vec<KtaskRef> =
         infrastructure_tasks().map_err(|_| KError::ResourceBusy)?;
     exemptions.push(RcuPmTaskIf::grace_period_worker().ok_or(KError::BadState)?);
-    let sleep_types = kdriver::power::s3_sleep_types().ok_or(KError::OperationNotSupported)?;
+    let sleep_types = kdevmanager::power::s3_sleep_types().ok_or(KError::OperationNotSupported)?;
     let task_cancel = FreezeCancellation::new();
     let queue_cancel = kworkng::QueueFreezeCancellation::new();
     let preparation = freeze_system_workqueues(

@@ -5,7 +5,7 @@
 //! Cross-task topology and registration interleavings.
 //!
 //! These tests need real kernel tasks (`ktask`) and therefore live in
-//! `kdriver`; `kdevice` itself has no task-layer dependency. Every pause uses
+//! `kdevmanager`; `kdevice` itself has no task-layer dependency. Every pause uses
 //! either a blocking yield gate in a task context (pause hooks) or a bounded
 //! atomic handshake while relation spinlocks are held (relations-lock hook).
 

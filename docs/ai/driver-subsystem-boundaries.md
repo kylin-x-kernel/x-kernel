@@ -42,12 +42,12 @@ host kernel adapter
 - Host-specific adapter crates may depend on host-kernel crates only to
   implement driver subsystem contracts. Current examples are
   `driver-os-api-xkernel`, irqchip drivers, timer drivers, and X-Kernel integration
-  glue under `kdriver`.
+  glue under `kdevmanager`.
 - `driver_os_api` remains OS-neutral. It defines capability traits and RAII
   ownership helpers, but it must not depend on X-Kernel implementation crates.
 - `kirq`, `memspace`, `kdma`, and other kernel subsystems must not depend on
   `driver_os_api` or concrete driver crates.
-- `kdriver` is the X-Kernel integration/orchestration layer. It may hold the
+- `kdevmanager` is the X-Kernel integration/orchestration layer. It may hold the
   X-Kernel provider and publish devices into `kclass`, but it must not expose
   host-kernel APIs as the public API expected by reusable concrete drivers.
 - New driver needs must be represented as capability contracts first. Do not
@@ -73,7 +73,7 @@ inventory.
   above.
 - **Portable concrete drivers**: reusable hardware/protocol drivers such as
   `virtio`. These crates consume contracts and implement device class traits.
-- **X-Kernel adapters and integration**: `driver-os-api-xkernel`, `kdriver`, and
+- **X-Kernel adapters and integration**: `driver-os-api-xkernel`, `kdevmanager`, and
   platform/host integration drivers such as `irq-driver`, `timer-driver`,
   `rtc-driver`, `x86-apic`, and early `console-driver` paths.
 

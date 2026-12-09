@@ -1,5 +1,5 @@
 [package]
-name = "kdriver"
+name = "kdevmanager"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -78,7 +78,7 @@ console-ns16550-ioport = ["console", "console_driver/ns16550-ioport"]
 
 # Per-instance UART serial drivers: each UART node becomes a char device. They
 # build on the matching console-* backend (early stdout console) and add the
-# kdriver serial driver module on top.
+# kdevmanager serial driver module on top.
 serial-pl011 = ["console-pl011"]
 serial-ns16550-mmio = ["console-ns16550-mmio"]
 serial-ns16550-ioport = ["console-ns16550-ioport"]

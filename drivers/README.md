@@ -69,7 +69,7 @@ These crates or modules adapt the portable driver contracts to X-Kernel:
 | Crate or module | Role |
 |----------------|------|
 | `driver-os-api-xkernel` | Implements `driver-os-api` provider traits using `memspace`, `kirq`, `kdma`, and `khal`. |
-| `kdriver` | X-Kernel driver orchestration: bus discovery, provider holder, concrete-driver glue, and publication into `kclass`. |
+| `kdevmanager` | X-Kernel driver orchestration: bus discovery, provider holder, concrete-driver glue, and publication into `kclass`. |
 | `kdevice-uevent` | Adapts ordered `kdevice` node lifecycle events to X-Kernel kobject netlink messages and shared sysfs formatting. |
 | `irq-driver`, `timer-driver`, `rtc-driver`, `x86-apic`, `aarch64-pmuv3` | Host/platform driver integration pieces. |
 | `console-driver` | Boot and console integration; ordinary reusable serial drivers should use driver contracts instead. |
@@ -97,7 +97,7 @@ kernel APIs. Current examples include:
 
 When a concrete driver needs a new kernel facility, add a capability contract
 first, implement it in an adapter crate, then pass the provider through
-`kdriver` glue.
+`kdevmanager` glue.
 
 ## Naming Guidance
 

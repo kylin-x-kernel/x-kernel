@@ -50,7 +50,7 @@ modifying class registry semantics, or adding new device categories.
 - No IRQ handling: interrupt registration and dispatch belong to `kirq`
   and `device-res-xkernel`; kclass stores only the `irq` metadata value.
 - No driver binding or probing: the discover → match → bind pipeline is
-  owned by `kdevice` and `kdriver`; kclass consumes the already-bound
+  owned by `kdevice` and `kdevmanager`; kclass consumes the already-bound
   device object at publish time.
 - No device lifecycle or node-allocation ownership: hotplug state transitions,
   class indices, major/minor numbers, and `devname` templates belong to
@@ -68,7 +68,7 @@ devices organized by functional category, orthogonal to bus topology
 - **kdevice** owns bus attachment, lifecycle state, and driver binding;
 - **kclass** adds the typed per-category view
   (net/block/char/hwrng/display/input/vsock/9p) on top;
-- **kdriver** calls `publish_*()` after a successful probe to inject the
+- **kdevmanager** calls `publish_*()` after a successful probe to inject the
   runtime capability into the kclass registries.
 
 This layering lets upper subsystems (network stack, filesystem) stay
@@ -94,7 +94,7 @@ drivers/base/kclass/
 ## Architecture
 
 ```text
-                kdriver (probe success)
+                kdevmanager (probe success)
                      │
                      │ publish_net / publish_block / publish_display / ...
                      v
@@ -163,7 +163,7 @@ drivers/base/kclass/
 | `ClassRuntimeMetadata::device_node_class` | Supplies input capability metadata or the DRM primary class to `kdevice`; other runtime classes return no node request |
 | `class_registries!` macro | Declaratively generates all 8 class registries and their companion functions |
 | `ClassDeviceMetadata` | Optional class-specific metadata (currently only the input class carries physical_location / unique_id) |
-| `prelude` module | Centralized re-export of all public types for publishers such as `kdriver` |
+| `prelude` module | Centralized re-export of all public types for publishers such as `kdevmanager` |
 | Trait delegation impls | Implement the operation traits (e.g. `NetDevice`) for categories consumed through class handles, delegating to the inner runtime; the net class also forwards `NetRxScheduler` attach/detach, while block I/O goes only through the block core canonical `BlockDevice` |
 
 ## State Machine

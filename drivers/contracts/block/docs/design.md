@@ -104,7 +104,7 @@ converts the totals to milliseconds. Operation/sector counts wrap; durations
 saturate on overflow. Every view contributes to its whole disk; independent
 partition statistics are not implemented.
 
-kdriver installs its existing driver_os_api::TimeOp provider with init_io_clock
+kdevmanager installs its existing driver_os_api::TimeOp provider with init_io_clock
 before consumers start; block imports no host clock implementation. Without a
 clock, counts work but timing remains unavailable (zero); no duration is
 manufactured. A backend that drops a Bio without terminal completion leaves
@@ -177,7 +177,7 @@ work, not elapsed time or a whole BIO's lifetime.
 Terminal bio callbacks run after releasing the device lock and must not sleep.
 
 `BioWait` is a caller-side adapter over the existing `BlockWaiter`/`BlockSignals`
-contracts. `kdriver` installs its provider at driver initialization. The adapter
+contracts. `kdevmanager` installs its provider at driver initialization. The adapter
 owns the terminal result and returned allocations, and enrolls host notification
 only while the result is absent. A registered waiter uses the host's permanent
 `kpoll::Completion`. Prepare all handles, submit all bios, then wait as needed.
@@ -327,7 +327,7 @@ no geometry or capacity state.
   to the concrete backend behind `BlockDeviceOperations` (for example
   `virtio::blk`); the core only validates and routes.
 - No IRQ wiring or completion threading: waiting, admission, and
-  IRQ/softirq delivery are owned by `kdriver`'s block host providers;
+  IRQ/softirq delivery are owned by `kdevmanager`'s block host providers;
   this crate defines the contracts only.
 - No page-cache algorithm or cache ownership: the disk owns the shared
   readahead budget; file windows, cached pages, byte-level adaptation, durability

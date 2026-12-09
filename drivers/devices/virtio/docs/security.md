@@ -265,7 +265,7 @@ or drop order.
 
 **Callers:**
 
-- `kdriver::activate_virtio_mmio`, where firmware or the device tree
+- `kdevmanager::activate_virtio_mmio`, where firmware or the device tree
   guarantees a valid address and `iomap_mmio` established the mapping. Before
   the first register read it acquires an exclusive claim on
   `[base, base + size)` through `driver_os_api::MmioClaimOp`, implemented by
@@ -508,7 +508,7 @@ allocation, and `fill` only leaks a `Box` after `add` succeeded.
    duration of the call, with no other alias accessing it (its header read is
    an exclusive `UniqueMmioPointer`); the region passed to
    `open_mmio_transport` must remain mapped and exclusive for the device
-   lifetime. The kdriver call site establishes exclusivity with the shared
+   lifetime. The kdevmanager call site establishes exclusivity with the shared
    range-claim contract described above, not with the per-descriptor binding
    lock; non-participants are not arbitrated.
 3. **NetBuf handle uniqueness:** Every caller of `NetBuf::from_handle` must

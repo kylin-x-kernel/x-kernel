@@ -37,7 +37,7 @@ It was an accounting bridge, not a new design authority. PCI-HOME commit
 c5da38a69  refactor(of): delete the of crate (A removed)
 f0147ede2  pci-base skeleton
 42eae8262  khal/ACPI produce pci-base host/window types
-260ce0756  kdriver consumes PciIntxRouteKind
+260ce0756  kdevmanager consumes PciIntxRouteKind
 0446e802f  GicXlate public + raw khal INTx + pci_base swizzle hook
 70bb461ba  FDT-LAYER A-2 closure docs
 <this>     preserve legacy lenient decode + A-2 wording
@@ -79,6 +79,6 @@ rg -n 'irq_driver|irq-driver' drivers/base/pci/Cargo.toml drivers/base/pci/src
 -> no output
 ```
 
-The kdriver tests cover the installed hook, a device-tree host with no hook,
+The kdevmanager tests cover the installed hook, a device-tree host with no hook,
 and the ACPI `Gsi` path; `irq-driver` tests cover the strict legacy decode and
 reject a non-GIC firmware node.

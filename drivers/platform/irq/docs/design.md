@@ -1118,7 +1118,7 @@ parent/domain/devid model; B0c does not pre-empt that design.
 
 ### Boot phase
 
-The controller-domain lifecycle is boot orchestration, not kdriver:
+The controller-domain lifecycle is boot orchestration, not kdevmanager:
 
 ```text
 GIC early init (before allocator)
@@ -1134,13 +1134,13 @@ kruntime boot sequence
     controller node = ITS FwNode
   (failure: log only, no ITS domain)
 
-kdriver::init_drivers()
+kdevmanager::init_drivers()
   PCI discovery begins
 ```
 
 The move to `kruntime` is deliberate. `NewChild` needs an initialized
 allocator, and GIC's root domain must exist first; the GIC early-init hook has
-neither guarantee for a child allocation. `kdriver` is intentionally unaware
+neither guarantee for a child allocation. `kdevmanager` is intentionally unaware
 of ITS: controller-domain ownership stays in the irqchip/boot layer.
 
 Only one ITS is supported. `Absent`, `Malformed`, `Unsupported(MultipleIts)`,

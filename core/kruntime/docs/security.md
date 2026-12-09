@@ -263,7 +263,7 @@ All external inputs to `kruntime` come from inside the kernel trust boundary, bu
 | NMI mechanism | GIC version / FEAT_NMI probing and per-CPU enabling (`khal::nmi::early_init` / `late_init`) | Mechanism misdetection causes invalid register accesses, or the watchdog falsely reports a hardlockup | Gated by the platform `detect_mode()`; with `NmiMode::None` the watchdog disables hard-lockup detection at startup; all NMI register accesses are gated by readiness |
 | Boot log filter (DT) | `/chosen/x-kernel,log-level` string, read by `khal::firmware::dt_log_level()` inside `resolve_boot_log_filter` | A malformed or hostile property could mute the boot log or install an unintended per-target filter | `klogger::set_filter_spec` validates the whole spec before applying it; a rejected value is reported on the console through `kprintln!` (the unfiltered path, because the level being installed is what would filter a `warn!`) and the resolver falls through to the command line and the Kconfig default, so logging is never left off by a typo |
 
-This crate does not directly handle user memory, user-supplied pointers, DMA buffer contents or device register reads and writes; the related trust boundaries are located in `memspace`, `kdma`, `kdriver` and the specific HAL/drivers. It registers the fixed MMIO mapping metadata of the boot console, but does not access that MMIO directly.
+This crate does not directly handle user memory, user-supplied pointers, DMA buffer contents or device register reads and writes; the related trust boundaries are located in `memspace`, `kdma`, `kdevmanager` and the specific HAL/drivers. It registers the fixed MMIO mapping metadata of the boot console, but does not access that MMIO directly.
 
 ## Unsafe Code Inventory
 

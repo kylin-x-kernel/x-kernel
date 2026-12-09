@@ -18,7 +18,7 @@ use driver_base::DriverError;
 use driver_os_api::{DeviceDma, DmaInfo, ResError};
 use driver_os_api_xkernel::XKernelDeviceDma;
 
-/// net historical depth (pre-c4 kdriver passed QS=64; c4 keeps the value
+/// net historical depth (pre-c4 kdevmanager passed QS=64; c4 keeps the value
 /// so this knife changes shape, not depth behavior).
 #[cfg(feature = "virtio-net")]
 pub(crate) const NET_QUEUE_DEPTH: usize = 64;

@@ -346,7 +346,7 @@ static CAPTURE: CaptureIrq = CaptureIrq { last: SpinNoIrq::new(None) };
 const TEST_IRQ: IrqResource = IrqResource::plain(Virq::new(9), IrqTrigger::LevelHigh);
 
 /// Fires the captured shim exactly like the real interrupt line.
-/// Public so the kdriver-side block integration tests drive the same
+/// Public so the kdevmanager-side block integration tests drive the same
 /// production IRQ path (shell shim ack + dispatch) the device uses.
 pub fn fire_block_test_irq() -> bool {
     let Some(handler) = CAPTURE.last.lock().clone() else {
@@ -375,7 +375,7 @@ pub fn block_test_disk(features: u64, is_immediate: bool) -> (Arc<Disk>, Arc<Spi
 /// Provider/signal-injectable disk builder. The device interrupt is
 /// registered inside `try_new_irq` (the shell's `find_vqs`), so a caller
 /// that passes its own `provider` observes registration/release exactly
-/// where the production shell performs it — this is how the kdriver
+/// where the production shell performs it — this is how the kdevmanager
 /// activation tests watch the IRQ lifecycle after the c3b move.
 pub fn block_test_disk_with(
     features: u64,

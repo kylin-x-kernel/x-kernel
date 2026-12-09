@@ -4,7 +4,7 @@
 
 //! Credentials for x86 firmware entry and the subsequent AP restart.
 
-use kdriver::power::SuspendedDevices;
+use kdevmanager::power::SuspendedDevices;
 use kerrno::KResult;
 use khal::time::MonotonicSuspendToken;
 use kspin::NoPreemptIrqSave;

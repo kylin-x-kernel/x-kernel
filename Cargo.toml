@@ -278,7 +278,7 @@ virtio = { path = "drivers/devices/virtio" }
 
 # Internal: driver adapters and integration
 driver_os_api_xkernel = { path = "drivers/adapters/xkernel/provider", package = "driver-os-api-xkernel" }
-kdriver = { path = "drivers/integration/kdriver" }
+kdevmanager = { path = "drivers/integration/kdevmanager" }
 kdevice_uevent = { path = "drivers/integration/kdevice-uevent", package = "kdevice-uevent" }
 
 # Internal: platform, firmware, and host driver support

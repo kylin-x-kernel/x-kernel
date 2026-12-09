@@ -398,7 +398,7 @@ fn late_init_main(cpu_id: kcpu_id_map::LogicalCpuId) {
 
     #[cfg(feature = "fs")]
     fs_boot::init_device_discovery();
-    kdriver::init_drivers();
+    kdevmanager::init_drivers();
     #[cfg(feature = "char")]
     if let Err(error) = ktty::tty::try_handoff_console() {
         warn!("tty: native console preparation failed ({error:?}); retaining boot console");
@@ -534,7 +534,7 @@ fn register_boot_console_runtime_region(boot_info: &boot_info::BootInfo) {
 ///
 /// The Release store publishes the completed ITS domain registration; the
 /// test-only `its_registered_in_boot` observer uses an Acquire load. Moving
-/// registration into kdriver removes this store, so the ordering/placement
+/// registration into kdevmanager removes this store, so the ordering/placement
 /// test can detect that regression.
 #[cfg(target_arch = "aarch64")]
 static ITS_REGISTERED_IN_BOOT: core::sync::atomic::AtomicBool =
@@ -577,7 +577,7 @@ pub fn rust_main(arg: usize) -> ! {
     kernel_boot::bootln!("memory space map ready");
     khal::early_driver_init();
 
-    // ITS domain lifecycle belongs to boot orchestration, not kdriver: GIC
+    // ITS domain lifecycle belongs to boot orchestration, not kdevmanager: GIC
     // root registration happened in early_driver_init and the allocator is
     // ready here. Register the ITS child before any PCI discovery so driver
     // integration never owns controller-domain lifecycle.

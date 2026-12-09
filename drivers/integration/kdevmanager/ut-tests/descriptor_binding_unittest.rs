@@ -5,7 +5,7 @@
 //! Cross-task descriptor binding regressions.
 //!
 //! These tests exercise the descriptor binding lock with real kernel tasks
-//! (`ktask`) and deterministic semaphore handshakes. They live in `kdriver`
+//! (`ktask`) and deterministic semaphore handshakes. They live in `kdevmanager`
 //! because `kdevice` does not depend on the task layer.
 
 use alloc::{sync::Arc, vec::Vec};

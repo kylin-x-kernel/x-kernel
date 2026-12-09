@@ -11,7 +11,7 @@
 //! a private preparation step.
 //!
 //! Every boot, including the unittest boot, runs
-//! `late_init_main -> kdriver::init_drivers() -> discover_unified()` before
+//! `late_init_main -> kdevmanager::init_drivers() -> discover_unified()` before
 //! this harness executes, so the first (cold) registration is exercised by
 //! the boot path itself. This test pins the assembly contract rather than the
 //! process-wide register-once slot: it inspects the handles held by the

@@ -60,7 +60,7 @@ PCI probing identifies the pvclock device as `DeviceKind::Clock`. With the
 `pvclock` feature, this crate re-exports `VirtIOPvClock` and
 `PvClockPciTransport`. `PciTransport::into_pvclock_transport` transfers
 ownership of a pvclock function using legacy INTx to the driver. On ARM64,
-`kdriver` reads the cumulative host sleep counter and passes it to `ktime`
+`kdevmanager` reads the cumulative host sleep counter and passes it to `ktime`
 to update BOOTTIME and REALTIME.
 
 ## Architecture
@@ -112,7 +112,7 @@ satisfy the following constraints:
   `identify_mmio_device` and `open_mmio_transport` require a valid mapped
   MMIO register region, and the caller must have exclusive access to it:
   identification creates a `UniqueMmioPointer` over the header and the
-  transport owns the registers for its lifetime. kdriver establishes this
+  transport owns the registers for its lifetime. kdevmanager establishes this
   with an exclusive claim from the shared `driver_os_api::MmioClaimOp`
   contract, acquired before the first register read and held until the
   transport is dropped; a duplicate descriptor registered by a rescan cannot
@@ -533,7 +533,7 @@ virtio-vsock operations:
   type and payload to the caller.
 - `guest_cid`: return the configured guest CID.
 
-`VsockDevice` is a low-level packet-transport trait. `kdriver` publishes
+`VsockDevice` is a low-level packet-transport trait. `kdevmanager` publishes
 `VirtIoVsockDev` through the existing `VsockDevice` class registry.
 `VSOCK_CONN_MANAGER` in `net/knet` consumes the trait directly and owns all
 connection, listening, buffer, and credit semantics.
@@ -811,7 +811,7 @@ release paths; this change does not convert them.
 
 | Consumer | Stop precondition | Release path | This round | Remaining risk | Verification |
 | --- | --- | --- | --- | --- | --- |
-| VSOCK `VirtIOSocket` | Owner `Drop` runs `queue_unset` ×3 then `reset`; a fatal published TX failure resets before detaching; a failed `fill` resets before its locals drop. | `OwningQueue::Drop` detaches every outstanding token, unshares and frees; remaining rings, then transport (last field). | Field order, owner reset, checked TX token, `failed` poison, `fill` rollback. | Reset busy-polls with no timeout and may hold `SpinNoIrq`; it is device-side evidence only. VSOCK is polled and registers no IRQ callback. | Vendor UTs: `drop_stops_device_before_releasing_unconsumed_rx_buffers`, `completed_rx_buffer_is_reused_and_released_once`, `rx_fill_failure_resets_before_releasing_published_buffers`, `indirect_tx_unshares_every_mapping_once`, `wrong_token_stops_device_and_releases_every_outstanding_buffer`, `unpublished_tx_failure_does_not_stop_the_device`, `ring_allocation_failure_releases_partial_queue`, `next_queue_allocation_failure_releases_existing_queues_after_reset`; the kdriver MMIO integration tests assert HAL and provider baselines. |
+| VSOCK `VirtIOSocket` | Owner `Drop` runs `queue_unset` ×3 then `reset`; a fatal published TX failure resets before detaching; a failed `fill` resets before its locals drop. | `OwningQueue::Drop` detaches every outstanding token, unshares and frees; remaining rings, then transport (last field). | Field order, owner reset, checked TX token, `failed` poison, `fill` rollback. | Reset busy-polls with no timeout and may hold `SpinNoIrq`; it is device-side evidence only. VSOCK is polled and registers no IRQ callback. | Vendor UTs: `drop_stops_device_before_releasing_unconsumed_rx_buffers`, `completed_rx_buffer_is_reused_and_released_once`, `rx_fill_failure_resets_before_releasing_published_buffers`, `indirect_tx_unshares_every_mapping_once`, `wrong_token_stops_device_and_releases_every_outstanding_buffer`, `unpublished_tx_failure_does_not_stop_the_device`, `ring_allocation_failure_releases_partial_queue`, `next_queue_allocation_failure_releases_existing_queues_after_reset`; the kdevmanager MMIO integration tests assert HAL and provider baselines. |
 | sound `VirtIOSound` | Owner `Drop` runs `queue_unset` ×4 then `reset`; queue creation and config-read failures reset before return; an `OwningQueue::fill` failure resets. | `event_queue` `OwningQueue::Drop` detaches, unshares and frees; other rings, then transport (last field). | Field order, owner reset, `try_or_reset!` around creation and config reads, deferred `fill`. | No behavioral UT covers the sound teardown path; the reset limitations above apply. | Compile-time contract only this round; no sound failure-injection test. |
 | Unchecked `add_notify_wait_pop` callers: vendor `console`, `blk`, `rtc`, `rng`, `virtio_9p`, `net/dev_raw`, and sound control queue | Each caller's existing owner/transport `Drop`; only some transports reset in `Drop` (`MmioTransport`, `PciTransport`), and `HypPciTransport` requires an explicit reset. | Success recycles descriptors; a post-publication error returns no token, so the chain stays published until the queue and transport are destroyed. | None: the old helper keeps its signature and semantics. | A wrong token or post-publication error can leave a mapping and buffer unreleased until teardown; these paths were not converted or individually audited. | Existing per-device tests unchanged; no new wrong-token coverage for these consumers. |
 | Transport wrappers: `SomeTransport`, `OwnedMmioTransport`, driver `PciTransport`, `HypPciTransport`, mock/test transports | A wrapper must forward rather than reimplement reset. | Each wrapper reaches its inner transport, which performs the status write and readback poll. | Explicit forwarding added to `SomeTransport`, `OwnedMmioTransport` and driver `PciTransport`; explicit reset added to `HypPciTransport`. | A wrapper that failed to forward would lose an inner override; `HypPciTransport` still depends on its owner calling reset before release. | The vsock recording transport observes the wrapper call; the MMIO integration tests observe the reset write through the mock transport. |
@@ -876,7 +876,7 @@ Only VirtIO RNG devices with a usable IRQ are supported. Missing IRQ resources
 or failure to register the completion IRQ cause probing to fail, and the device
 is not published in the Hwrng class. This intentionally narrows compatibility
 relative to the old polling adapter; there is no polling fallback.
-`driver_virtio_rng` enables Hwrng through `kdriver/virtio-rng`; neither its
+`driver_virtio_rng` enables Hwrng through `kdevmanager/virtio-rng`; neither its
 Cargo feature nor `KFEAT_DRIVER_VIRTIO_RNG` requires the Char subsystem.
 
 The driver is disabled globally by default. QEMU and crosvm defconfigs enable

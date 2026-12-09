@@ -14,7 +14,7 @@ description = "Top-level feature selection for x-kernel"
 # through feature edges rather than direct code references. The `smp` and `vmm`
 # edges are load-bearing: crates such as karch, kplat and page_table gate code
 # on `feature = "smp"`, so removing the edge would silently drop that code.
-ignored = ["apploader_service", "alloc-engine", "entropy", "fbdevice", "inputdev", "kalloc", "karch", "kbpf", "kipi", "kirq", "knet", "kplat", "krcu", "kspin", "ksync", "ktask", "ktimer_core", "ktracing", "memspace", "fs_boot", "page_table", "timer_driver", "procfs", "tee_kernel", "tee_task_iface", "backtrace", "devfs", "kdriver", "kexec", "khal", "kvmm", "kvmm-api", "kprocess", "kruntime", "ksyscall", "linux_sysno", "pagecache"]
+ignored = ["apploader_service", "alloc-engine", "entropy", "fbdevice", "inputdev", "kalloc", "karch", "kbpf", "kipi", "kirq", "knet", "kplat", "krcu", "kspin", "ksync", "ktask", "ktimer_core", "ktracing", "memspace", "fs_boot", "page_table", "timer_driver", "procfs", "tee_kernel", "tee_task_iface", "backtrace", "devfs", "kdevmanager", "kexec", "khal", "kvmm", "kvmm-api", "kprocess", "kruntime", "ksyscall", "linux_sysno", "pagecache"]
 
 [features]
 default = []
@@ -25,7 +25,7 @@ kernel-tests = [
     "dep:krcu-list-kernel-tests",
     "dep:kxarray",
     "dep:kxarray-kernel-tests",
-    "kdriver/unittest-threads",
+    "kdevmanager/unittest-threads",
     "kvmm?/kernel-tests",
     "kvmm-api?/kernel-tests",
 ]
@@ -74,7 +74,7 @@ vmm = [
 
 # Interrupts
 ipi = ["kipi/reschedule", "kipi/timer-reprogram", "kruntime/ipi", "ktask/ipi", "krcu/ipi", "kplat-aarch64?/ipi"]
-dma-trace = ["kdriver/dma-trace"]
+dma-trace = ["kdevmanager/dma-trace"]
 dev_log = ["devfs/dev-log"]
 dice = [
     "dep:tee_kernel",
@@ -89,8 +89,8 @@ arm_timer_resume_fixup = [
     "timer_driver/arm-timer-resume-fixup",
 ]
 rootfs_secondary_block = ["dep:fs_boot", "kruntime/rootfs-secondary-block"]
-pci_non_ecam = ["kdriver/pci-non-ecam"]
-pci_dma_default_coherent = ["kdriver/pci-dma-default-coherent"]
+pci_non_ecam = ["kdevmanager/pci-non-ecam"]
+pci_dma_default_coherent = ["kdevmanager/pci-dma-default-coherent"]
 
 # Platform wiring
 platform_kplat_aarch64 = ["dep:kplat-aarch64", "fp-simd", "smp", "dev_log"]
@@ -150,32 +150,32 @@ rtc = ["kruntime/rtc"]
 # independently (via Kconfig or by hand). They use underscores so they map
 # directly from `KFEAT_DRIVER_*` Kconfig symbols (see
 # `scripts/make/kfeat_features.sh`).
-driver_virtio_blk = ["kdriver/virtio-blk"]
-driver_virtio_net = ["kdriver/virtio-net"]
-driver_virtio_gpu = ["kdriver/virtio-gpu"]
-driver_virtio_input = ["kdriver/virtio-input"]
-driver_virtio_socket = ["kdriver/virtio-socket"]
-driver_virtio_9p = ["kdriver/virtio-9p"]
-driver_virtio_pvclock = ["kdriver/virtio-pvclock"]
-driver_virtio_rng = ["kdriver/virtio-rng"]
+driver_virtio_blk = ["kdevmanager/virtio-blk"]
+driver_virtio_net = ["kdevmanager/virtio-net"]
+driver_virtio_gpu = ["kdevmanager/virtio-gpu"]
+driver_virtio_input = ["kdevmanager/virtio-input"]
+driver_virtio_socket = ["kdevmanager/virtio-socket"]
+driver_virtio_9p = ["kdevmanager/virtio-9p"]
+driver_virtio_pvclock = ["kdevmanager/virtio-pvclock"]
+driver_virtio_rng = ["kdevmanager/virtio-rng"]
 entropy_virtio_rng = ["dep:entropy", "entropy/entropy_virtio_rng"]
 entropy_arch_cpu = ["dep:entropy", "entropy/entropy_arch_cpu"]
 entropy_smccc_trng = ["dep:entropy", "entropy/entropy_smccc_trng"]
 entropy_jitter = ["dep:entropy", "entropy/entropy_jitter"]
-driver_ramdisk = ["kdriver/ramdisk"]
-driver_ramdisk_static = ["kdriver/ramdisk-static"]
-driver_ixgbe = ["kdriver/ixgbe"]
-driver_fxmac = ["kdriver/fxmac"]
-driver_ahci = ["kdriver/ahci"]
-driver_bcm2835_sdhci = ["kdriver/bcm2835-sdhci"]
-driver_sdmmc = ["kdriver/sdmmc"]
-driver_console_pl011 = ["kdriver/console-pl011"]
-driver_console_ns16550_mmio = ["kdriver/console-ns16550-mmio"]
-driver_rknpu = ["kdriver/rknpu", "devfs/rknpu"]
-driver_console_ns16550_ioport = ["kdriver/console-ns16550-ioport"]
-driver_serial_pl011 = ["kdriver/serial-pl011"]
-driver_serial_ns16550_mmio = ["kdriver/serial-ns16550-mmio"]
-driver_serial_ns16550_ioport = ["kdriver/serial-ns16550-ioport"]
+driver_ramdisk = ["kdevmanager/ramdisk"]
+driver_ramdisk_static = ["kdevmanager/ramdisk-static"]
+driver_ixgbe = ["kdevmanager/ixgbe"]
+driver_fxmac = ["kdevmanager/fxmac"]
+driver_ahci = ["kdevmanager/ahci"]
+driver_bcm2835_sdhci = ["kdevmanager/bcm2835-sdhci"]
+driver_sdmmc = ["kdevmanager/sdmmc"]
+driver_console_pl011 = ["kdevmanager/console-pl011"]
+driver_console_ns16550_mmio = ["kdevmanager/console-ns16550-mmio"]
+driver_rknpu = ["kdevmanager/rknpu", "devfs/rknpu"]
+driver_console_ns16550_ioport = ["kdevmanager/console-ns16550-ioport"]
+driver_serial_pl011 = ["kdevmanager/serial-pl011"]
+driver_serial_ns16550_mmio = ["kdevmanager/serial-ns16550-mmio"]
+driver_serial_ns16550_ioport = ["kdevmanager/serial-ns16550-ioport"]
 
 # Backtrace
 # In-kernel DWARF symbolication (legacy mode; KFEAT_DWARF)
@@ -257,7 +257,7 @@ kalloc = { workspace = true, optional = true }
 backtrace.workspace = true
 fbdevice = { workspace = true, optional = true }
 fat = { workspace = true, optional = true }
-kdriver.workspace = true
+kdevmanager.workspace = true
 kirq = { workspace = true, optional = true }
 kprocess.workspace = true
 kplat-aarch64 = { workspace = true, optional = true, features = [

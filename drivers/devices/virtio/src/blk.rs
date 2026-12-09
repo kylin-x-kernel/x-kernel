@@ -41,7 +41,7 @@ use requests::{BlockRequests, RequestAdapter, RequestList};
 /// Depth of the single blk request queue (vendor device/blk.rs:13
 /// `QUEUE_SIZE`; the segment ceiling derives from it:
 /// MAX_DATA_SEGMENTS = QUEUE_SIZE - 2). Public for the platform shell's
-/// monomorphized depth parameter (kdriver block activation).
+/// monomorphized depth parameter (kdevmanager block activation).
 pub const QUEUE_SIZE: u16 = 16;
 
 /// Feature bits this adapter negotiates (virtio 1.x spec §5.2.3; the

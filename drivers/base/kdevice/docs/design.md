@@ -12,7 +12,7 @@ identity assignment, and event distribution infrastructure. It lives in
 `drivers/base/` rather than `drivers/contracts/` because it owns registries
 and binding/removal orchestration, not only interface declarations.
 
-`kdevice` is the bottom of the device-driver stack — `kdriver` (driver
+`kdevice` is the bottom of the device-driver stack — `kdevmanager` (driver
 orchestration) and `kclass` (the typed class layer) are built on top of
 it, but `kdevice` itself depends on neither. All persistent device
 topology information (bus instances, device objects, driver objects,
@@ -116,7 +116,7 @@ drivers/base/kdevice/
 ## Architecture
 
 ```text
-    kdriver (enumerate, probe)    kclass (event subscriber)
+    kdevmanager (enumerate, probe)    kclass (event subscriber)
          │                              │
          │ register_bus_instance        │ subscribe_device_event_kind
          │ register_driver_object       │
@@ -550,7 +550,7 @@ carry a firmware node. Cloning a descriptor snapshot copies the handle but not
 the backend, so the copy still points at the original boot-static backend.
 Registry and per-object locks protect the copied handle, not backend queries.
 `kdevice` unit tests cover descriptor/object/probe copying, retry, absence and
-adoption; the production platform-discovery wiring is covered in `kdriver`.
+adoption; the production platform-discovery wiring is covered in `kdevmanager`.
 
 ## Flows
 
@@ -1044,7 +1044,7 @@ S2 adds a phase-scoped context and one typed private-data slot per binding.
 | `kdevice::lifecycle` | probe/remove/Data transfer and failure classification/order; deferred probe rollback, trigger and entry takeover | hide a type mismatch as a normal driver error |
 | `kdevice::lifecycle::deferred` | pending/active intrusive queues, claimed request identity, trigger sequence, fixed executor handoff | allocate/drop request owners in trigger; own host workqueue or service contracts |
 | `kclass` | consume a `ProbeContext` to publish a class capability | acquire binding-write permission itself |
-| `kdriver::…::virtio::block` | own a block activation and perform its concrete stop/close sequence | rely on the old global activation map |
+| `kdevmanager::…::virtio::block` | own a block activation and perform its concrete stop/close sequence | rely on the old global activation map |
 
 Data install/take/restore policy is owned by `BindingRuntime` and exposed to
 lifecycle only through exact-instance context methods. The erased layer reports

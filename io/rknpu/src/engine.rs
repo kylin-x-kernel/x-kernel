@@ -5,7 +5,7 @@
 //! Where the hardware attaches.
 //!
 //! The card is a substrate: it exists, and serves the whole buffer half of the
-//! ABI, whether or not an NPU was ever found. `kdriver`'s `rknpu` driver attaches an
+//! ABI, whether or not an NPU was ever found. `kdevmanager`'s `rknpu` driver attaches an
 //! [`NpuEngine`] from its probe once the silicon answers, and everything that
 //! needs registers goes through it.
 //!

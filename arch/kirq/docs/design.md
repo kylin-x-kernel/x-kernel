@@ -1635,7 +1635,7 @@ execution before returning the owner, without disposing of the descriptor. Share
 fanout, teardown and later threaded/oneshot extension points are all concentrated in the IRQ core, not hidden in the
 local aggregation table of the devres adapter. The `IrqEvent` returned by a handler is merged by `kirq`
 after the fanout on the same line completes; data-ready notification is the responsibility of the device subsystem.
-`kdriver` takes no part in the IRQ wake bridge; it is responsible only for adapting the devres IRQ
+`kdevmanager` takes no part in the IRQ wake bridge; it is responsible only for adapting the devres IRQ
 resource to the `kirq` action lifecycle.
 
 ### MSI/MSI-X

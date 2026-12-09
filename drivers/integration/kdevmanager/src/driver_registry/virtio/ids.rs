@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Shared mapping for the VirtIO device ids currently supported by kdriver.
+//! Shared mapping for the VirtIO device ids currently supported by kdevmanager.
 //!
 //! The PCI bus backend turns a supported VirtIO PCI device id into a VirtIO
 //! type code carried by `PciIdentity::virtio_type`; the matching driver
@@ -31,7 +31,7 @@ pub(crate) mod virtio_type {
 
 /// Translate a Red Hat / VirtIO PCI device id (vendor `0x1af4`) into the
 /// abstract VirtIO device type code used by the drivers currently wired into
-/// kdriver, or `None` if the device id is unknown or not yet supported.
+/// kdevmanager, or `None` if the device id is unknown or not yet supported.
 ///
 /// Supports both the legacy and modern PCI ids for the mapped device types
 /// below; it does not claim to cover the full VirtIO PCI id space.

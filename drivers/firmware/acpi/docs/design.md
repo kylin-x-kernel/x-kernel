@@ -170,7 +170,7 @@ by `&mut self`, and decode closures must copy what they need before returning.
 The returned `PrtTable` contains fixed-size copied entries and no vendor object
 or firmware link name, so lookup remains valid independently of the context.
 The firmware layer stops at the query; PCI INTx resolution and consumer routing
-belong to `kdriver` (`bus::intx`).
+belong to `kdevmanager` (`bus::intx`).
 
 ### Host failure and poisoning
 
@@ -251,7 +251,7 @@ Remove it only after a real PCI root-bridge address-resource query exists and
 The interpreter context is generic over `H: acpi_rs::Handler + AmlHost`. The
 concrete owner is:
 
-- Type: `kdriver::bus::acpi_owner` (x86 only), holding
+- Type: `kdevmanager::bus::acpi_owner` (x86 only), holding
   `acpi::context::AcpiContext<driver_os_api_xkernel::acpi_osl::AcpiOs>` and the
   loaded `acpi::prt::PrtTable` in one `OwnerState`.
 - Instance: one `static OWNER: LazyInit<OwnerState>` in that module. The state
@@ -260,13 +260,13 @@ concrete owner is:
   `ContextError`/`PrtError` is logged once during initialization; the snapshot
   keeps the failure publishable from a `Sync` static and reachable from the
   PCI INTx resolver's route queries.
-- Construction: `kdriver::bus::pci_backend::PciBackend::enumerate` (the
+- Construction: `kdevmanager::bus::pci_backend::PciBackend::enumerate` (the
   `BusBackend` implementation). After `PciBus::new` succeeds and `origin` is
   computed, inside the `DiscoveryOrigin::Acpi` branch and before Pass 1,
   construct it with `AcpiOs::for_kernel(Some(*bus.parts_mut().1))`, execute
   `_PIC(1)`, and load the root `_PRT`.
 
-`PciBackend::enumerate` runs during `kdriver::init_drivers()` in late init,
+`PciBackend::enumerate` runs during `kdevmanager::init_drivers()` in late init,
 after the allocator and after `khal::firmware::init()` has called `acpi::init()`.
 That satisfies the lifetime rule. The owner is not created by `prt` and the
 firmware crate does not depend on the provider crate.
@@ -280,11 +280,11 @@ the host/OSL lifetime remains valid; it is not a per-lookup lock.
 
 The PCI INTx route producer is not a `khal` seam. `pci` owns the Interrupt Pin
 read and forwards a `PciIntxKey` to the `pci_base::PciHostBridge.swizzle_irq`
-hook supplied by the integration layer; `kdriver::bus::acpi_owner` publishes
+hook supplied by the integration layer; `kdevmanager::bus::acpi_owner` publishes
 the x86 `Gsi` lookup as `PciIntxRouteKind::Gsi` from the retained table; the
 non-x86 DT `Hwirq` producer stays in the per-architecture integration hook.
 Reading the pin, mapping the route, and recording the result belong to the PCI
-integration (`kdriver::bus::intx`, `bus::pci_backend`): the outcome is a
+integration (`kdevmanager::bus::intx`, `bus::pci_backend`): the outcome is a
 driver-neutral `IntxRouteStatus` stored on the device, not a global BDF table,
 and probe-error policy belongs to the VirtIO integration.
 

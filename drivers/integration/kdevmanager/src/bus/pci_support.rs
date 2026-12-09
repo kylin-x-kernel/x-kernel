@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Shared PCI helper routines used by the kdriver bus and activation paths.
+//! Shared PCI helper routines used by the kdevmanager bus and activation paths.
 
 use driver_base::{DriverError, DriverResult};
 use kspin::{SpinNoPreempt, SpinNoPreemptGuard};

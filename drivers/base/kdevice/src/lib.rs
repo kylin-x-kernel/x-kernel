@@ -7,7 +7,7 @@
 //! This crate hosts the shared device model and owns the device registry,
 //! lifecycle orchestration, binding/removal serialization and topology
 //! snapshots. It is framework core rather than a pure interface crate:
-//! `kdriver` and `kclass` consume it, and it does not depend on the driver
+//! `kdevmanager` and `kclass` consume it, and it does not depend on the driver
 //! orchestration layer.
 //! It also owns stable Linux-facing device-node identity: class index,
 //! major/minor number, `devname`, and the immutable metadata projected by

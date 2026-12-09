@@ -7,7 +7,7 @@
 //! Semantics align with Linux v6.12 `virtio_config_ops`: config-space access,
 //! feature negotiation, device status, and queue establishment including
 //! interrupt wiring (M3 cut 1, D2). Implementations are platform shells: the
-//! MMIO shell (`kdriver`) wraps a transport lease plus the OS IRQ/DMA
+//! MMIO shell (`kdevmanager`) wraps a transport lease plus the OS IRQ/DMA
 //! services; a third implementation proves the abstraction without touching
 //! any feature driver.
 //!

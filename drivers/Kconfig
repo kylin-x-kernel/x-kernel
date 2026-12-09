@@ -345,7 +345,7 @@ config KFEAT_DRIVER_SERIAL_PL011
     select KFEAT_DRIVER_CONSOLE_PL011
     default y if MACHINE_AARCH64_QEMU
     help
-      Enable the kdriver per-instance serial driver for PL011 UARTs. Each UART
+      Enable the kdevmanager per-instance serial driver for PL011 UARTs. Each UART
       node becomes a character device; the stdout UART shares the early-boot
       instance.
 
@@ -357,7 +357,7 @@ config KFEAT_DRIVER_SERIAL_NS16550_MMIO
     default y if MACHINE_RISCV64_QEMU
     default y if MACHINE_LOONGARCH64_QEMU
     help
-      Enable the kdriver per-instance serial driver for NS16550 MMIO UARTs.
+      Enable the kdevmanager per-instance serial driver for NS16550 MMIO UARTs.
 
 config KFEAT_DRIVER_SERIAL_NS16550_IOPORT
     bool "NS16550 I/O-port per-instance serial driver"
@@ -365,7 +365,7 @@ config KFEAT_DRIVER_SERIAL_NS16550_IOPORT
     select KFEAT_DRIVER_CONSOLE_NS16550_IOPORT
     default y if MACHINE_X86_64_QEMU
     help
-      Enable the kdriver per-instance serial driver for the NS16550 I/O-port
+      Enable the kdevmanager per-instance serial driver for the NS16550 I/O-port
       (x86 ISA COM) UART.
 
 comment "Filesystem transport drivers"

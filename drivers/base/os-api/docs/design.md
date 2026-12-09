@@ -2,7 +2,7 @@
 
 This no_std crate replaces device-res, not the device model. Hosts implement
 MMIO, IRQ, raw DMA, CPU allocation and monotonic time operations. kdevice owns
-resource inventories and LIFO cleanup; kdriver selects providers and maps errors.
+resource inventories and LIFO cleanup; kdevmanager selects providers and maps errors.
 One driver-os-api-xkernel adapter implements production capabilities.
 
 Modules group each capability's vocabulary, operations and guards. CPU storage

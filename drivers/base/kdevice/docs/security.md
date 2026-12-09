@@ -12,7 +12,7 @@ below.
 ## Trust Model
 
 ```text
-    kdriver (bus enumeration,    kclass / knet / ...
+    kdevmanager (bus enumeration,    kclass / knet / ...
     probe, adoption, remove)         │
          │                           │ subscribe_event
          │ lifecycle APIs            │ query / snapshot
@@ -40,7 +40,7 @@ below.
     kclass (event subscriber)
 ```
 
-- `kdevice` trusts callers (`kdriver`) to implement the `DeviceDriver`
+- `kdevice` trusts callers (`kdevmanager`) to implement the `DeviceDriver`
   trait correctly — in particular that `probe_device` finishes device
   initialization on success and leaks nothing on failure.
 - `kdevice` trusts callers to follow the lock-ordering rules (no registry
@@ -70,7 +70,7 @@ below.
 hardware, firmware, or network input. Its safety boundaries are:
 
 - **Concurrency correctness**: multiple CPUs reach DeviceRegistry /
-  BusInstance / DeviceObject simultaneously through kdriver paths. A lock-
+  BusInstance / DeviceObject simultaneously through kdevmanager paths. A lock-
   ordering violation can deadlock; a CAS logic error can corrupt the
   state machine.
 - **State machine integrity**: `DeviceState` transition correctness
@@ -131,7 +131,7 @@ The unsafe surface is limited to:
      the descriptor binding lock. `claimed` (descriptor + request id) is the
      sole identity of that removed request; takeover clears only the matching
      claim, so a stale worker cannot delete a newer wait.
-   - The fixed drain executor is installed once from `kdriver::init_drivers`
+   - The fixed drain executor is installed once from `kdevmanager::init_drivers`
      after workqueue bring-up and is never shutdown/disabled by device removal.
    → per-object (`bus.devices` → `bus.drivers`; one `DeviceObject` leaf lock:
    `slot`, `relations`, `binding.meta`, or `binding.devres`). The slot and the
@@ -537,7 +537,7 @@ remove-error handling are unchanged.
 
 ## Transport capability lock order (M2-S2)
 
-The virtio-mmio capability table lives in kdriver and is keyed by
+The virtio-mmio capability table lives in kdevmanager and is keyed by
 `(DeviceId, BindingRef)`. Its lock order is `D(function) -> Cap`; the table
 never takes a descriptor, registry, ledger, or deferred lock while held. A
 `TransportLease` register access takes only the capability's

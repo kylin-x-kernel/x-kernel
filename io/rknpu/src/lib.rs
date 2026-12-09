@@ -18,7 +18,7 @@
 //!   the card that serves it, and the dmabuf-backed buffer objects. It
 //!   implements `DeviceFileOps`, so it lives in `io/` rather than under
 //!   `drivers/`, whose crates stay OS-neutral;
-//! * `kdriver`'s `rknpu` driver owns the RK3588 itself and attaches an engine
+//! * `kdevmanager`'s `rknpu` driver owns the RK3588 itself and attaches an engine
 //!   here once its probe has the hardware answering.
 //!
 //! Nothing here is aarch64-specific, and that is deliberate: with no engine

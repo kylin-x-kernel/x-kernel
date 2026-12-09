@@ -50,7 +50,7 @@ Prepare `platforms/kplat-aarch64/qemu_defconfig` and run `make defconfig`, then:
 
 ```sh
 make clippy
-make unittest UNITTEST_CRATE=kcompletion,ktask,kpoll,kirq,kworkng,kworkqueue_ng,kworkerpool_ng,krcu,kdriver,kprocess,ktracing,hwrng,virtio,block,device_res_xkernel XKMAKE_ARGS='--no-net --no-vsock'
+make unittest UNITTEST_CRATE=kcompletion,ktask,kpoll,kirq,kworkng,kworkqueue_ng,kworkerpool_ng,krcu,kdevmanager,kprocess,ktracing,hwrng,virtio,block,device_res_xkernel XKMAKE_ARGS='--no-net --no-vsock'
 ```
 
 ## Recorded results (2026-10-23)

@@ -39,7 +39,7 @@ and MSI-X capability setup (`msix` module).
   substitutes a hard-coded range. `PciIntxRouteKind::Gsi` remains an ACPI
   platform-wide number resolved by the x86 IRQ integration, while `Hwirq` is
   a controller-local DT route. The ACPI `Gsi` producer is assembled in
-  `kdriver`: `bus::acpi_owner` publishes the `_PRT` lookup, and `bus::intx`
+  `kdevmanager`: `bus::acpi_owner` publishes the `_PRT` lookup, and `bus::intx`
   consumes this crate's `interrupt_pin` plus that lookup before mapping the
   route through the provider. `pci` does not create an ACPI context.
 - MSI-X support in `msix`: capability discovery (`find_msix_capability`),
@@ -58,7 +58,7 @@ and MSI-X capability setup (`msix` module).
 ## Non-Responsibilities
 
 - No bus walking or device driver binding: enumerating `DeviceFunction`s
-  and matching drivers belongs to the driver integration layer (`kdriver`).
+  and matching drivers belongs to the driver integration layer (`kdevmanager`).
 - No interrupt controller programming: routes and MSI-X messages describe
   targets; actual controller setup belongs to `kirq` and the irqchip
   drivers.

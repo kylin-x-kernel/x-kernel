@@ -2447,26 +2447,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kdma"
-version = "0.3.0-rc1"
-dependencies = [
- "alloc-engine",
- "kalloc",
- "karch",
- "kbuild_config",
- "khal",
- "kiface-irq-context-api",
- "kiface-mm-api",
- "kiface-task-api",
- "kplat",
- "kspin",
- "log",
- "memaddr",
- "unittest",
-]
-
-[[package]]
-name = "kdriver"
+name = "kdevmanager"
 version = "0.3.0-rc1"
 dependencies = [
  "acpi 0.3.0-rc1",
@@ -2516,6 +2497,25 @@ dependencies = [
  "virtio",
  "vsock",
  "zerocopy",
+]
+
+[[package]]
+name = "kdma"
+version = "0.3.0-rc1"
+dependencies = [
+ "alloc-engine",
+ "kalloc",
+ "karch",
+ "kbuild_config",
+ "khal",
+ "kiface-irq-context-api",
+ "kiface-mm-api",
+ "kiface-task-api",
+ "kplat",
+ "kspin",
+ "log",
+ "memaddr",
+ "unittest",
 ]
 
 [[package]]
@@ -2692,7 +2692,7 @@ dependencies = [
  "kalloc",
  "karch",
  "kbpf",
- "kdriver",
+ "kdevmanager",
  "kexec",
  "kext4",
  "khal",
@@ -3227,7 +3227,7 @@ version = "0.3.0-rc1"
 dependencies = [
  "driver_base",
  "kcpu_id_map",
- "kdriver",
+ "kdevmanager",
  "kerrno",
  "khal",
  "kiface",
@@ -3423,8 +3423,8 @@ dependencies = [
  "kcompletion",
  "kcpu",
  "kcpu_id_map",
+ "kdevmanager",
  "kdma",
- "kdriver",
  "kernel-boot",
  "kerrno",
  "kfinalize",

@@ -72,7 +72,7 @@ Main integration validation on 2026-10-23:
 Kernel regression command:
 
 ```sh
-make unittest UNITTEST_CRATE=kcompletion,ktask,kpoll,kirq,kworkng,kworkqueue_ng,kworkerpool_ng,krcu,kdriver,kprocess,ktracing,hwrng,virtio,block,device_res_xkernel XKMAKE_ARGS='--no-net --no-vsock'
+make unittest UNITTEST_CRATE=kcompletion,ktask,kpoll,kirq,kworkng,kworkqueue_ng,kworkerpool_ng,krcu,kdevmanager,kprocess,ktracing,hwrng,virtio,block,device_res_xkernel XKMAKE_ARGS='--no-net --no-vsock'
 ```
 
 Host/Miri commands use the independent manifest in `../tests/host` from outside

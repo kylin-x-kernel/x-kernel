@@ -13,7 +13,7 @@ documented publish/query/subscribe API.
 ## Trust Model
 
 ```text
-    kdriver (probe success)
+    kdevmanager (probe success)
        │
        │ trusted: parent DeviceObject (bound driver verified),
        │          runtime trait object (driver-constructed)
@@ -39,7 +39,7 @@ documented publish/query/subscribe API.
     knet / fs_boot / input subsystem / ...
 ```
 
-- `kclass` trusts `kdriver` to have finished the driver probe before
+- `kclass` trusts `kdevmanager` to have finished the driver probe before
   calling `publish_<class>()`, with a live descriptor binding and the driver
   match validated by `kdevice`. Publication captures that exact
   `BindingRef` through the `ProbeContext`; the capture alone
@@ -92,7 +92,7 @@ documented publish/query/subscribe API.
 touches hardware or external input directly. Its attack surface comes
 from:
 
-- **kdriver publish input**: the driver-supplied
+- **kdevmanager publish input**: the driver-supplied
   `parent: Arc<DeviceObject>` and `runtime: T`. kclass assumes `parent`
   went through the full `kdevice` probe pipeline — driver matching
   validated, `parent.state` transitions protected by `kdevice` internal
@@ -221,7 +221,7 @@ by a `PageRef` RAII allocation that lives for the kernel lifetime).
 
 | ID | Threat | Impact | Trigger | Existing control |
 |------|----------|----------|----------|----------|
-| T-02 | Event bridge fires before `kdevice` is initialized | High | `ensure_event_bridge` called before `kdevice::init_device_registry` | kdriver runs `init_device_registry` before any `publish_*`; the `ACTIVATION_BRIDGE` lazy init fires at first publish |
+| T-02 | Event bridge fires before `kdevice` is initialized | High | `ensure_event_bridge` called before `kdevice::init_device_registry` | kdevmanager runs `init_device_registry` before any `publish_*`; the `ACTIVATION_BRIDGE` lazy init fires at first publish |
 | T-03 | Publish race loses or duplicates a device | Medium | Concurrent publish of the same device/binding | `SpinNoPreempt` serializes by `PublicationId`; same device siblings are allowed and independently revocable |
 | T-04 | A subscriber callback panics, skipping later subscribers | Medium | One callback panics inside the notification `for` loop | Callbacks run outside `catch_unwind`; currently no unwind protection — subscriber quality is relied upon |
 | T-05 | `with()` on a removed `ClassDevice` reaches freed runtime | Medium | Runtime trait object dropped before `ClassDeviceInner` | All `ClassDeviceInner` fields (including runtime) drop together; `Arc` counting delays drop until all references are gone |

@@ -11,7 +11,7 @@
 //! tree, and re-adjudication happens at the M4 PCI confluence.
 //! The M2 exit-propagation guarantees are NOT exempt and verified not
 //! bypassed: vsock connects through the unified dispatch
-//! (kdriver activate_mmio/activate_pci -> dispatch_virtio_try_new), the
+//! (kdevmanager activate_mmio/activate_pci -> dispatch_virtio_try_new), the
 //! function->transport dependency edge is built BEFORE any kind arm at
 //! `ctx.add_dependency(supplier)` (activate_mmio.rs:46, activate_pci.rs:
 //! 57), so transport removal silences an active vsock exactly like every

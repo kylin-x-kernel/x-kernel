@@ -1,4 +1,4 @@
-# kdriver — Security and Reliability Analysis
+# kdevmanager — Security and Reliability Analysis
 
 ## Scope
 
@@ -19,7 +19,7 @@ Firmware (DT / ACPI) / PCI configuration space
    | Untrusted: physical addresses, IRQ numbers,
    |            compatible strings, PCI vendor:device IDs
    v
-kdriver
+kdevmanager
    +-- Safe boundary
    |   +-- BusManager enumeration dispatch
    |   +-- DriverRegistrar registration
@@ -42,10 +42,10 @@ kdriver
 driver-os-api-xkernel / kirq / khal / kdma / memspace / driver crates
 ```
 
-- `kdriver` trusts `driver-os-api-xkernel` to implement the `driver_os_api` provider contract
+- `kdevmanager` trusts `driver-os-api-xkernel` to implement the `driver_os_api` provider contract
   correctly. Driver-facing devres APIs are exposed through
-  `kdriver::resource::DeviceResourceExt`.
-  `kdriver::resource` explicitly passes `XKernelResourceProvider` and converts
+  `kdevmanager::resource::DeviceResourceExt`.
+  `kdevmanager::resource` explicitly passes `XKernelResourceProvider` and converts
   `ResError` into `DriverError`.
 - `driver-os-api-xkernel` trusts `kirq::try_register_shared()` to validate interrupt
   descriptors, manage action fanout, and provide teardown synchronization.
@@ -68,7 +68,7 @@ driver-os-api-xkernel / kirq / khal / kdma / memspace / driver crates
   preparation neither installs a handler nor activates hardware. This adapter
   does not dispose a shared route after a failed driver probe.
 - Firmware node handles are untrusted only in the sense that the tree they point
-  at is firmware-authored. `kdriver` never fabricates or re-searches a handle:
+  at is firmware-authored. `kdevmanager` never fabricates or re-searches a handle:
   `register_firmware_device` stores the handle already associated by
   `khal::firmware::devices::for_each_compatible` on the descriptor, and probe
   reads the same handle from the `DeviceObject`. The handle is a borrowed
@@ -98,14 +98,14 @@ driver-os-api-xkernel / kirq / khal / kdma / memspace / driver crates
   not itself authorize a mapping, and `None` means no resolved view. An Hwrng
   probe without a drivable view fails by name; the kernel consumer path has no
   fallback backend to silently degrade to.
-- `kdriver` and `driver-os-api-xkernel` trust `memspace::iomap_device` to reject mappings
+- `kdevmanager` and `driver-os-api-xkernel` trust `memspace::iomap_device` to reject mappings
   of invalid physical address ranges.
 - `driver-os-api-xkernel` trusts `kdma::allocate_dma_memory` and
   `kdma::deallocate_dma_memory` to handle matching, valid `(cpu_addr, bus_addr)` pairs.
-- `kdriver` trusts `virtio::identify_mmio_device` and
+- `kdevmanager` trusts `virtio::identify_mmio_device` and
   `virtio::open_mmio_transport` to perform the required volatile-read safety
   checks before accessing MMIO registers.
-- `kdriver` trusts each driver crate (`block::ahci`, `block::sdmmc`, and `net::ixgbe`)
+- `kdevmanager` trusts each driver crate (`block::ahci`, `block::sdmmc`, and `net::ixgbe`)
   to define the safety preconditions of its `new(vaddr)` entry point correctly.
 - External callers in the `kruntime` boot path trust that `init_drivers` runs after
   the platform's `early_driver_init`.
@@ -125,7 +125,7 @@ Arc/Box preparation retains the infallible OOM policy, including BioWait's lazy
 post-submission preparation. Pending requests and DMA retirement remain owned
 by the device queue independently of the caller-side waiter.
 
-`kdriver` is a core kernel crate that processes hardware description data.
+`kdevmanager` is a core kernel crate that processes hardware description data.
 Its attack surface primarily consists of untrusted physical addresses, IRQ numbers,
 and device identities supplied by firmware, together with runtime configuration
 values in PCI BAR registers.
@@ -452,7 +452,7 @@ Invariants:
   existing hotplug-removal debt; they now fail safely instead of aliasing
   registers.
   This exclusivity is scoped to claim participants. `memspace::iomap_device`,
-  `kdriver::iomap_mmio`, `devm_iomap` and drivers that do not call the claim
+  `kdevmanager::iomap_mmio`, `devm_iomap` and drivers that do not call the claim
   contract are not arbitrated, so the claim is not proof of system-wide MMIO
   ownership.
 - `iomap_mmio` takes one mapping reference per successful call, including
@@ -663,7 +663,7 @@ Callers:
     `pci_device_id_to_virtio_type` allowlist. Unknown IDs are registered as generic
     PCI devices without binding a VirtIO driver.
 12. **Firmware-node handle validity:** A `FwNode` is a `Copy` borrow of a backend
-    and a local node id. `kdriver` stores and copies the handle but never
+    and a local node id. `kdevmanager` stores and copies the handle but never
     dereferences backend storage directly. Fallible queries (`property`,
     `mmio_resource`, `irq_spec`, `is_available`, and similar) return a typed
     `FwError` for an unrecognised handle; infallible structural accessors
@@ -704,12 +704,12 @@ Callers:
 | T-10 | The serial driver remaps the stdout UART's MMIO and creates duplicate ownership | Medium | The serial driver calls `devm_iomap` again for the stdout node | Serial probe uses `take_early_port` and `SerialIdent` to adopt the early stdout instance without a second mapping. |
 | T-11 | Incorrect devres release ordering frees resources while a device still uses them | Medium | The driver's remove callback returns without stopping device DMA | Devres LIFO cleanup preserves release ordering; the driver's remove callback is responsible for stopping the device. |
 | T-12 | VirtIO MMIO probe reads unmapped or invalid registers | Medium | Firmware advertises `virtio,mmio` but no VirtIO device exists at the physical address | `identify_mmio_device` checks alignment, minimum size, `MagicValue` and version, reads only read-only header fields, and performs no write; a missing protocol fails the candidate. |
-| T-13 | An unchecked firmware IRQ number is registered on the wrong vector | Medium | `kirq::register` does not validate the IRQ number sufficiently | Depends on the platform IRQ backend and `kirq` descriptor handling; IRQ numbers passed by `kdriver` come from firmware or PCI INTx routing. |
+| T-13 | An unchecked firmware IRQ number is registered on the wrong vector | Medium | `kirq::register` does not validate the IRQ number sufficiently | Depends on the platform IRQ backend and `kirq` descriptor handling; IRQ numbers passed by `kdevmanager` come from firmware or PCI INTx routing. |
 | T-14 | Static platform device addresses such as AHCI_PADDR are misconfigured at compile time | Low | `kbuild_config` constants specify invalid physical addresses | `iomap_first_mmio` validates through `devm_iomap` and `iomap_device`; mapping failure prevents driver activation. |
 | T-15 | Incorrect conversion between devres and kernel IRQ types causes bad IRQ configuration, lost handled results, or unwoken IRQ threads | Medium | The `driver-os-api-xkernel` adapter omits trigger/controller/handled/wake-thread fields | `driver-os-api-xkernel` centralizes `driver_os_api` to `kirq` conversion; device-specific queue routing stays in the driver, and the IRQ core does not depend on devres. |
 | T-16 | VirtIO input is published before its interrupt action is usable | Medium | Input construction succeeds but IRQ registration fails or races publication | `virtio/input.rs` requires an IRQ, registers its devres action first, and calls `publish_input` only after registration succeeds. |
-| T-17 | A stale or forged firmware-node handle lets probe read another device's properties | Medium | A handle is constructed for storage that has been freed, or one backend is confused with another | `FwNode` equality includes the backend pointer and local id; fallible backend queries return `FwError::InvalidNode` for unknown handles (infallible `name`/`parent` accessors return `None`); only boot-static backends are published; `kdriver` copies the handle resolved during discovery and never re-searches by name or compatible. |
-| T-18 | Two enumeration/driver-registration paths bind the same descriptor, producing duplicate devices or a deadlock | Medium | A backend rescans while a probe or another registration scan is in flight | `kdevice` serializes binders on the descriptor's stable binding lock; `kdriver` treats `Busy` (same-task recursion only) and core errors as "leave Pending, log, retry later", and `Skipped` as already bound. |
+| T-17 | A stale or forged firmware-node handle lets probe read another device's properties | Medium | A handle is constructed for storage that has been freed, or one backend is confused with another | `FwNode` equality includes the backend pointer and local id; fallible backend queries return `FwError::InvalidNode` for unknown handles (infallible `name`/`parent` accessors return `None`); only boot-static backends are published; `kdevmanager` copies the handle resolved during discovery and never re-searches by name or compatible. |
+| T-18 | Two enumeration/driver-registration paths bind the same descriptor, producing duplicate devices or a deadlock | Medium | A backend rescans while a probe or another registration scan is in flight | `kdevice` serializes binders on the descriptor's stable binding lock; `kdevmanager` treats `Busy` (same-task recursion only) and core errors as "leave Pending, log, retry later", and `Skipped` as already bound. |
 | T-19 | A VirtIO GPU command waits indefinitely for completion | Medium | Missing route, registration after discovery, or IRQ disabled across the wait | `gpu::activate` registers the shared handler before `DRIVER_OK`. The driver rejects non-sleepable callers and drains commands before PCI INTx is masked. |
 | T-20 | VirtIO vsock unmasks PCI INTx before its handler is live, stalling the shared line | High | Activation arms the line while no action is installed | `virtio/vsock.rs` registers the devres action first and arms INTx only after registration succeeds; a failed registration leaves INTx masked, and the registered handler ignores a foreign line's event. |
 
@@ -725,7 +725,7 @@ Impact levels:
 |----|--------------|-------|--------------|---------------|----------|------------|
 | F-01 | PCI bus enumeration fails | ECAM/MmioCam mapping failure or inaccessible configuration space | All PCI devices unavailable | PCI-dependent functions such as virtio-blk/net/gpu are unavailable | 2 | Log an error and return when `PciBus::new` fails, without blocking platform bus enumeration. |
 | F-02 | Firmware provides no device description | Missing DT/ACPI tables or `has_device_description()` returns `false` | No devices registered through firmware enumeration | Only static devices remain, such as ramdisk and compile-time AHCI/sdmmc | 3 | Static device discovery is independent of firmware; log at info level. |
-| F-03 | One device fails probe | Every matching driver's `probe_device` returns an error | That descriptor stays `Pending`; no runtime object leaks | Other devices on the same bus activate normally; a later probe or driver registration may retry | 4 | `kdevice` rolls each candidate back and requeues; `kdriver` logs the `Unclaimed` outcome and places the descriptor in the unclaimed list, then continues with subsequent devices. |
+| F-03 | One device fails probe | Every matching driver's `probe_device` returns an error | That descriptor stays `Pending`; no runtime object leaks | Other devices on the same bus activate normally; a later probe or driver registration may retry | 4 | `kdevice` rolls each candidate back and requeues; `kdevmanager` logs the `Unclaimed` outcome and places the descriptor in the unclaimed list, then continues with subsequent devices. |
 | F-04 | PCI BAR allocator uninitialized | `pci_bar_allocation_range()` returns `None` and a device has unassigned memory BARs | The PCI device is skipped | One PCI device unavailable | 3 | `configure_pci_device_if_needed` returns `NoMemory`, and the device is skipped. |
 | F-05 | VirtIO MMIO probe finds no matching device | Empty slot (id 0), a different or unknown device id, or a `MagicValue` mismatch | The candidate fails with `Unsupported`/`Io` and the descriptor stays `Pending` | Other platform devices and candidates are unaffected | 4 | The raw id is classified before any transport is constructed; identification is read-only, so a failed candidate cannot reset the device. Log the raw id and continue with the next candidate. |
 | F-06 | IRQ handler registration fails | `kirq` rejects a shared action or its action limit is reached | The device cannot receive interrupts | Block, input, and vsock devices are not published; vsock's polling fallback applies only when no IRQ resource exists, not to a failed registration | 3 | `request_irq` returns `Busy`; partial activation is dropped before probe returns an error. |
@@ -780,7 +780,7 @@ Severity levels:
 
 ## Privacy Analysis
 
-`kdriver` processes firmware device identity information: compatible strings,
+`kdevmanager` processes firmware device identity information: compatible strings,
 ACPI HID/CID, PCI vendor:device IDs, and class/subclass values.
 It also handles hardware resource descriptions such as physical addresses and IRQ numbers.
 Debug/info logs include device names, BDF addresses, physical address ranges, and IRQ
@@ -828,7 +828,7 @@ When modifying this module, verify:
 - New DMA allocation paths use `devm_alloc_coherent` or `kdma::allocate_dma_memory`,
   with matching layouts at `free` time.
 - New IRQ registration passes through the `driver-os-api-xkernel` devres provider into
-  the `kirq` action list, instead of maintaining separate line-local fanout in `kdriver`.
+  the `kirq` action list, instead of maintaining separate line-local fanout in `kdevmanager`.
 - VirtIO input keeps PCI INTx masked until its devres handler is installed,
   masks it again before handler release, and leaves an empty input ISR
   unclaimed. Its input-layer notifier is called only for a queue interrupt;

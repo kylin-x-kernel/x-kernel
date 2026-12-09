@@ -249,7 +249,7 @@ run after unlocking. Snapshot copies retain no lock or borrowed device state.
 
 Counts wrap and elapsed-time totals saturate on overflow. No minimum duration is
 injected to satisfy tests. An uninitialized host clock leaves times at zero;
-production kdriver initializes it before discovery. Merges/discards are absent
+production kdevmanager initializes it before discovery. Merges/discards are absent
 from the current operation model, and sysfs reports their counters as zero.
 The driver still owns truthful completion and eventual completion; statistics
 do not establish durability beyond that existing contract.

@@ -30,12 +30,12 @@ rcu-bench = []
 smp = []
 ipi = ["dep:kipi"]
 
-char = ["kdriver/char", "dep:ktty"]
-display = ["kdriver/display", "dep:fbdevice"]
-input = ["kdriver/input", "dep:inputdev"]
+char = ["kdevmanager/char", "dep:ktty"]
+display = ["kdevmanager/display", "dep:fbdevice"]
+input = ["kdevmanager/input", "dep:inputdev"]
 # Filesystem consumers such as devfs loop need the block host services even
 # when no physical block driver is selected.
-fs = ["kdriver/block", "dep:fs_boot"]
+fs = ["kdevmanager/block", "dep:fs_boot"]
 # 9P runtime glue only. The transport driver is selected at the top level via
 # `kfeat/driver_virtio_9p` (or any future 9P transport driver feature).
 fs9p = [
@@ -44,12 +44,12 @@ fs9p = [
 ]
 fs_cgroup2 = ["fs", "fs_boot/cgroup2"]
 fs_ebpf = ["fs", "fs_boot/ebpf"]
-net = ["kdriver/net", "dep:knet"]
-vsock = ["net", "kdriver/vsock"]
+net = ["kdevmanager/net", "dep:knet"]
+vsock = ["net", "kdevmanager/vsock"]
 vsock_tipc_bridge = []
 
 rtc = []
-# driver-dyn = ["kdriver/dyn"]
+# driver-dyn = ["kdevmanager/dyn"]
 arm-timer-resume-fixup = []
 rootfs-secondary-block = ["fs", "fs_boot/rootfs-secondary-block"]
 watchdog = ["dep:watchdog"]
@@ -78,7 +78,7 @@ kerrno.workspace = true
 fbdevice = { workspace = true, optional = true }
 fs_boot = { workspace = true, optional = true }
 inputdev = { workspace = true, optional = true }
-kdriver.workspace = true
+kdevmanager.workspace = true
 memaddr.workspace = true
 khal.workspace = true
 kirq.workspace = true

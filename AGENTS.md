@@ -64,7 +64,7 @@ ownership boundaries.
   delivery through `kirq::IntrManagerIf`.
 - Keep `device_res` OS-agnostic. The driver framework exposes kernel IRQ
   capability to drivers by adapting devres IRQ resources to `kirq` in
-  `kdriver::resource`; `kirq` must not depend on `device_res`.
+  `kdevmanager::resource`; `kirq` must not depend on `device_res`.
 - Treat `docs/ai/driver-subsystem-boundaries.md` as a hard constraint for
   driver work. Concrete reusable drivers must depend on driver subsystem
   contracts, not host-kernel crates such as `khal`, `kirq`, `memspace`,

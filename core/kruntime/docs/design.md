@@ -351,7 +351,7 @@ its local services and publishing completion. The notification entry enables the
 line, publishes ENABLED, and drains early requests. `SCHED_READY_CPUS` still means
 run-queue registration, not IRQ readiness; static reason bits retain early requests.
 
-`kruntime` is the **runtime orchestration layer** of x-kernel: after platform boot code hands control to the kernel, it is responsible for primary/secondary CPU initialization order, subsystem assembly, and the jump to the system initialization entry (`SystemInitEntry`, provided by the `entry` crate). It implements no concrete device drivers or syscalls; instead it chains `khal`, `memspace`, `ktask`, `kdriver` and others together in fixed phases.
+`kruntime` is the **runtime orchestration layer** of x-kernel: after platform boot code hands control to the kernel, it is responsible for primary/secondary CPU initialization order, subsystem assembly, and the jump to the system initialization entry (`SystemInitEntry`, provided by the `entry` crate). It implements no concrete device drivers or syscalls; instead it chains `khal`, `memspace`, `ktask`, `kdevmanager` and others together in fixed phases.
 
 Target audience: kernel developers who need to understand the boot chain, SMP barriers, or add initialization hooks in this crate.
 
@@ -609,7 +609,7 @@ All are link-time exactly-one single implementations, not runtime registrations.
 |---------|------|
 | `smp` | Secondary CPU startup, `rust_main_secondary`; cross-module SMP configuration is enabled uniformly by `kfeat/smp` |
 | `ipi` | Depends on `kipi`; IPI interrupt handling |
-| `fs` / `fs9p` / `net` / `vsock` / `display` / `input` | Driver and subsystem initialization (via `kdriver`); concrete filesystem features only link their self-registering implementations |
+| `fs` / `fs9p` / `net` / `vsock` / `display` / `input` | Driver and subsystem initialization (via `kdevmanager`); concrete filesystem features only link their self-registering implementations |
 | `rtc` | Prints wall-clock time at boot |
 | `watchdog` / `watchdog_hardlockup` | Watchdog initialization on primary/secondary CPUs; `watchdog_hardlockup` additionally enables NMI-driven hard-lockup detection (`watchdog/nmi`) |
 | `pmu` | PMU overflow interrupt; under the `pmu` feature `kruntime` independently registers overflow dispatch (`khal::pmu::register_overflow_dispatch`), decoupling perf from the watchdog; together with `watchdog_hardlockup`, the PMU line can be promoted to a periodic NMI source |

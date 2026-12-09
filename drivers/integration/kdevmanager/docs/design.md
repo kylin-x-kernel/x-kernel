@@ -1,15 +1,15 @@
-# kdriver — Design
+# kdevmanager — Design
 
 ## Purpose
 
-`kdriver` is x-kernel's device-driver orchestration and host-integration
+`kdevmanager` is x-kernel's device-driver orchestration and host-integration
 crate. It owns bus-backend management, driver registration and matching,
 the full discover → bind → activate pipeline, and devres-lifecycle-based
 resource management (mmio / irq / dma / time). All activated runtime
 devices are ultimately published into the matching typed `kclass`
 registries.
 
-`kdriver` is allowed to touch X-Kernel host APIs, but only as a provider
+`kdevmanager` is allowed to touch X-Kernel host APIs, but only as a provider
 implementation holder, bus discovery backend, or concrete driver glue.
 Reusable concrete drivers must still depend only on driver subsystem
 contracts.
@@ -22,7 +22,7 @@ drivers, or changing device discovery/matching policy.
 The core of the Linux device model separates bus, device, and driver: the
 bus discovers devices, drivers declare the device characteristics they
 support, and the kernel performs matching and binding in between.
-`kdriver` lands that architecture as crate-level abstractions:
+`kdevmanager` lands that architecture as crate-level abstractions:
 
 - bus backends are abstracted behind the `BusBackend` trait, with PCI and
   platform instances;
@@ -38,7 +38,7 @@ support, and the kernel performs matching and binding in between.
 ## Scope
 
 ```text
-drivers/integration/kdriver/
+drivers/integration/kdevmanager/
 ├── Cargo.toml
 ├── docs/
 │   ├── design.md
@@ -94,7 +94,7 @@ drivers/integration/kdriver/
 When `block` is enabled, `HostBlockWaitProvider` implements the block host
 contract: allocation-free context validation before submission and waiter
 preparation only for an incomplete bio. `init_drivers` installs it before
-discovery. `kruntime/fs` explicitly enables `kdriver/block`, so filesystem
+discovery. `kruntime/fs` explicitly enables `kdevmanager/block`, so filesystem
 consumers including devfs loop get this service without a physical block driver.
 HostSignals owns one permanent `kcompletion::Completion`.
 `HostBlockWaiter` uses `ktask::completion::CompletionWait` to retain and
@@ -224,7 +224,7 @@ CPU unplug and forced callback cancellation remain out of scope.
 
 Each device allocates one reclaimer Arc with an embedded stop mutex;
 there is no per-mark allocation or data copy. The driver owns its processing
-budget, kdriver owns device registration and requeue policy, and kirq owns vector
+budget, kdevmanager owns device registration and requeue policy, and kirq owns vector
 placement and daemon wakeup. This adds no completion thread pool and gives no
 priority or real-time guarantee. Request-local waiting remains separately owned
 in block_completion.
@@ -509,7 +509,7 @@ registration fails leaves INTx masked and publishes nothing.
 ### Firmware-node association and test coverage
 
 The node stored on a platform descriptor is the one firmware discovery already
-resolved. `kdriver` does not own the backend: the handle is a copyable borrow
+resolved. `kdevmanager` does not own the backend: the handle is a copyable borrow
 into boot-static firmware storage, and the descriptor and runtime object share
 that borrow. Probe consumes `DeviceObject::firmware_node()` and must not
 re-query the tree by compatible or name; `None` means the device has no
@@ -536,7 +536,7 @@ paths. PCI has no unit-testable enumeration seam in this tree; its explicit
 Platform enumeration passes `FirmwareDevice.irq` straight to the host
 provider's `map_fw_irq`; the provider selects the domain by exact firmware-node
 identity, the controller's translator interprets the cells, and the IRQ core
-owns the resulting descriptor and logical number. kdriver neither decodes
+owns the resulting descriptor and logical number. kdevmanager neither decodes
 cells nor guesses a controller family. Mapping does not configure or enable
 delivery. Domain associations belong to platform/Domain lifetime, not to one
 handler or probe attempt; handler release does not dispose those mappings. No
@@ -561,7 +561,7 @@ only for `DiscoveryOrigin::Acpi`, maps `Gsi` through the provider, and returns
 either the mapped resource or a driver-neutral `kdevice::IntxRouteStatus`
 (`Routed`/`NotConnected`/`Failed`). `bus::pci_backend` attaches the `Irq`
 resource and stores that status on the descriptor; it does not keep a global
-BDF table and does not clear records at enumeration start. The kdriver VirtIO
+BDF table and does not clear records at enumeration start. The kdevmanager VirtIO
 integration converts `PciProbeError::NoInterrupt` to a `DriverError` using the
 device's stored status, so an INTx-only device fails visibly instead of
 polling, while a transport failure is never blamed on INTx. Non-x86 keeps the
@@ -579,10 +579,10 @@ retention.
 `FirmwareDevice` into one `driver_os_api::DmaInfo` and hands it to the device
 core through the `DeviceDescSpec` passed to `EnumerationContext::register_device`
 (or `kdevice::device_desc_add`); descriptors, records, and device objects then
-expose the same immutable view. The composition is the kdriver
+expose the same immutable view. The composition is the kdevmanager
 half of Linux's split: the firmware backend owns DT encoding, the DMA-parent
 relationship, whole-window translation and coherency inheritance; fwnode
-exposes those results as neutral queries; kdriver applies device/bus policy;
+exposes those results as neutral queries; kdevmanager applies device/bus policy;
 and `kdma` still owns allocation, mapping, and synchronization.
 
 The same registration call also carries an optional, driver-neutral
@@ -673,7 +673,7 @@ transports:
    range that a live transport still owns; an overlapping claim fails with
    `ResourceBusy` before any register access. Claim coverage is limited to
    participants of the shared contract: `memspace::iomap_device`,
-   `kdriver::iomap_mmio`, `devm_iomap` and non-VirtIO drivers do not join it,
+   `kdevmanager::iomap_mmio`, `devm_iomap` and non-VirtIO drivers do not join it,
    so this is not system-wide MMIO exclusivity. `virtio::identify_mmio_device`
    then validates the header and returns the raw device id **read-only** —
    it constructs no transport and writes no status register. The raw id is
@@ -746,8 +746,8 @@ no-cache-maintenance backend.
 
 `driver-os-api-xkernel` provides x-kernel's implementation type for the
 `driver-os-api` provider contract; the driver-facing resource API is exposed
-to drivers by `kdriver::resource` as `DeviceResourceExt`.
-`kdriver::resource` holds the static `XKernelResourceProvider` and passes
+to drivers by `kdevmanager::resource` as `DeviceResourceExt`.
+`kdevmanager::resource` holds the static `XKernelResourceProvider` and passes
 it explicitly to `kdevice::device::managed::devm_*_with_provider()`; on release the RAII
 handles return to the same provider that created them:
 
@@ -825,11 +825,11 @@ not allocate from the heap.
 - IRQ action fanout, threaded wake/ONESHOT, token teardown, and
   `in_flight` synchronization are owned by `kirq`; `driver-os-api-xkernel`
   only stores the mapping from devres tokens to `kirq` release calls, and
-  `kdriver` keeps no IRQ core state.
+  `kdevmanager` keeps no IRQ core state.
 - `PCI_BAR_ALLOCATOR` uses `SpinNoPreempt`: BAR allocation happens only in
   process context (enumeration or probe).
 - The `kdevice` shared core's internal locks are managed by the `kdevice`
-  crate itself; `kdriver` never holds them directly.
+  crate itself; `kdevmanager` never holds them directly.
 
 ## Design Decisions
 
@@ -925,7 +925,7 @@ logics.
 driver devres IRQ requests onto `kirq`; `kirq` keeps the shared action
 list per IRQ line and manages devres handler lifetimes via tokens.
 
-**Trade-off**: shared IRQ fanout moved from `kdriver` down into `kirq`,
+**Trade-off**: shared IRQ fanout moved from `kdevmanager` down into `kirq`,
 making IRQ core action state more complex; but:
 
 - shared, oneshot, threaded IRQ, per-action stats, and free/synchronize

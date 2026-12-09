@@ -1157,7 +1157,7 @@ mod tests {
 
         let mut violations = Vec::new();
         collect_test_layout_violations(
-            "drivers/integration/kdriver",
+            "drivers/integration/kdevmanager",
             "ut-tests/block_irq_unittest.rs".as_ref(),
             "#[expect(clippy::expect_used, reason = \"test scenario: setup\")]\nfn helper() {}",
             &mut violations,

@@ -11,7 +11,7 @@ excluded.
 ## Trust Model
 
 ```
-Driver sub-crates (block, net, display, input, vsock, virtio, kdriver)
+Driver sub-crates (block, net, display, input, vsock, virtio, kdevmanager)
    │
    │ safe API: DeviceKind, DriverError, DriverResult, Device
    │

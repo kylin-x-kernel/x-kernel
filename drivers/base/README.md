@@ -25,7 +25,7 @@ These are current dependencies, not an idealized layer diagram:
 
 - `kdevice` depends on `driver_base`, `driver-os-api`, `fwnode`, `kmutex`,
   `kspin`, `lazyinit`, `smallvec` and `log`. It does not depend on `kclass`,
-  `kdriver` or host-kernel implementation crates.
+  `kdevmanager` or host-kernel implementation crates.
 - `kclass` depends on `driver_base`, `kdevice`, `kspin`, `lazyinit`, `log` and
   the class contracts selected by its features. The `virtio-9p` feature also
   depends on `virtio`.
@@ -50,7 +50,7 @@ host-kernel dependency.
   contract plus consumer verification, which is a separate change.
 - `kdevice` still carries the bus matcher implementations. Extracting them needs
   its own consumer and ownership analysis and is not part of the directory move.
-- `kdriver`, the provider crates and the platform discoverers remain outside
+- `kdevmanager`, the provider crates and the platform discoverers remain outside
   this directory. They implement host integration and must not duplicate the
   authoritative binding state owned by `kdevice`.
 

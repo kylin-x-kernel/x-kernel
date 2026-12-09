@@ -5,7 +5,7 @@
 //! Task-context lifecycle tests with real dependency queues and host waiters.
 //!
 //! c3b: the device interrupt is registered inside the shell's `find_vqs`
-//! (during `VirtIoBlkDev::try_new_irq`), not by a separate kdriver
+//! (during `VirtIoBlkDev::try_new_irq`), not by a separate kdevmanager
 //! `request_block_irq` call. These tests therefore build the disk through a
 //! provider-injectable builder so the test `PROVIDER`/`ACTIONS` observe the
 //! registration and its release-on-close exactly where production performs

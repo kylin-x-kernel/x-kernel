@@ -21,7 +21,7 @@ The ABI surface and the RK3588 live in separate places:
   `DeviceFileOps` and depends on the VFS, so it lives in `io/` next to
   `dmabuf` and `drmdevice` rather than under `drivers/`, whose crates stay
   OS-neutral;
-- `kdriver`'s `rknpu` driver owns the hardware — probe, PMU1 power domains, the
+- `kdevmanager`'s `rknpu` driver owns the hardware — probe, PMU1 power domains, the
   job engine and its interrupt lines — and attaches an engine here.
 
 With no engine attached, the card still serves the whole buffer half of the ABI.
