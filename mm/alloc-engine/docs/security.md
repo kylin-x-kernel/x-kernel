@@ -1,4 +1,4 @@
-# alloc-engine: buddy safety and reliability
+# alloc-engine: buddy and slab safety and reliability
 
 ## Trust boundary
 
@@ -77,3 +77,44 @@ zero-filled allocations. Callers must initialize pages before exposing them to
 another protection domain. There is no direct user-pointer, device, DMA, firmware
 parser or syscall interface here; trusted callers translate those inputs into
 owned, mapped memory and validated allocation requests.
+
+## Caller-supplied slab backing
+
+The slab heap owns object/slab bookkeeping without owning a page allocator.
+`SlabHeap::add_slab` is the unsafe admission boundary: complete block alignment,
+class geometry and overflow are checked before writes; mapped exclusive backing,
+disjointness and lifetime remain caller obligations. The header occupies a
+reserved aligned prefix which is never returned as an object.
+
+Non-full and empty memberships use separate
+`intrusive-collections::LinkedListAtomicLink` fields in stable page-resident
+headers. Header counters and freelist heads use `Cell`
+under exclusive heap access; list-held shared references are never cast to
+mutable references. An object freelist link is read only while its
+slot is free and written only after exclusive ownership returns. No metadata
+allocation or whole-list scan occurs on object allocation, return or detachment.
+
+`deallocate` requires a live pointer and its actual class, returned exactly once.
+The class recovers the fully aligned backing block; wrong provenance, layout,
+concurrent access or duplicate returns can corrupt a header. Debug assertions
+are diagnostics, not validation of untrusted pointers. The `ByteAllocator`
+adapter preserves its existing caller-owned pointer/layout contract.
+
+`in_use` counts every object lent outside the central slab, including CPU-cache
+objects. An empty slab is eligible for detachment only after all such ownership
+has returned. `take_empty_slab` removes both list memberships before returning
+the complete block as `VirtAddrRange`; after that no operation accesses the
+detached memory. The range itself is only an address description.
+Only the caller may release it, using exactly the original page block.
+
+All mutation requires exclusive heap access. Shared access only observes
+statistics; the library introduces no lock or independent atomic state protocol.
+The heap may move because every linked descriptor remains in its backing block.
+Drop touches no backing and does not reclaim memory. Destroying backing while
+objects or a heap membership remain live violates admission's lifetime contract.
+
+Tests cover invalid-size rejection before writes, every class's alignment and
+backing return, full-to-non-full transitions, preservation of borrowed payloads,
+and CPU-cached objects preventing premature detachment. Pressure reclaim and CPU
+offline draining remain unsupported; memory retained by bounded CPU caches is
+therefore intentionally not reported as an empty slab.

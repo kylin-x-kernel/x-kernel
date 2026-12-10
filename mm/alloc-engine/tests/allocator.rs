@@ -11,7 +11,10 @@ use std::{
     io::Write,
 };
 
-use alloc_engine::{AllocatorRc, BuddyByteAllocator, SlabByteAllocator, TlsfByteAllocator};
+use alloc_engine::{AllocatorRc, BuddyByteAllocator, TlsfByteAllocator};
+
+#[path = "support/slab.rs"]
+mod slab_support;
 use rand::{Rng, prelude::SliceRandom};
 
 const POOL_SIZE: usize = 1024 * 1024 * 128;
@@ -126,14 +129,12 @@ fn buddy_alloc() {
 
 #[test]
 fn slab_alloc() {
-    run_test(|pool| {
-        let alloc = AllocatorRc::new(SlabByteAllocator::new(), pool);
-        test_alignment(50, &alloc);
-        test_vec(3_000_000, &alloc);
-        test_vec2(30_000, 64, &alloc);
-        test_vec2(7_500, 520, &alloc);
-        test_btree_map(50_000, &alloc);
-    })
+    let alloc = AllocatorRc::from_allocator(slab_support::PageBackedSlab::new());
+    test_alignment(50, &alloc);
+    test_vec(3_000_000, &alloc);
+    test_vec2(30_000, 64, &alloc);
+    test_vec2(7_500, 520, &alloc);
+    test_btree_map(50_000, &alloc);
 }
 
 #[test]
@@ -146,54 +147,4 @@ fn tlsf_alloc() {
         test_vec2(7_500, 520, &alloc);
         test_btree_map(50_000, &alloc);
     })
-}
-
-mod test_impls {
-    use core::{alloc::Layout, ptr::NonNull};
-
-    use alloc_engine::{SlabPoolTrait, SlabTrait};
-
-    fn dummy_virt_to_phys(vaddr: usize) -> usize {
-        vaddr
-    }
-    struct DummySlabPool;
-    impl SlabTrait for DummySlabPool {
-        fn cpu_id(&self) -> usize {
-            0
-        }
-
-        fn page_size(&self) -> usize {
-            4096
-        }
-
-        fn alloc(
-            &self,
-            _layout: Layout,
-        ) -> alloc_engine::AllocResult<alloc_engine::SlabAllocResult> {
-            Err(alloc_engine::AllocError::NoMemory)
-        }
-
-        fn add_slab(&self, _size_class: alloc_engine::SizeClass, _base: usize, _bytes: usize) {}
-
-        fn dealloc_local(
-            &self,
-            _ptr: NonNull<u8>,
-            _layout: Layout,
-        ) -> alloc_engine::SlabDeallocResult {
-            alloc_engine::SlabDeallocResult::Done
-        }
-    }
-    static DUMMY_POOL: DummySlabPool = DummySlabPool;
-    impl SlabPoolTrait for DummySlabPool {
-        fn current_slab(&self) -> &dyn SlabTrait {
-            &DUMMY_POOL
-        }
-
-        fn owner_slab(&self, _cpu_idx: usize) -> &dyn SlabTrait {
-            &DUMMY_POOL
-        }
-    }
-    fn dummy_slab_pool() -> &'static dyn SlabPoolTrait {
-        &DUMMY_POOL
-    }
 }

@@ -2,32 +2,60 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Slab-based memory allocation.
-//!
-//! This module wraps `slab_allocator::Heap` for byte-granularity allocation.
+//! Byte-allocation adapter for caller-supplied slab pages.
 
 use core::{alloc::Layout, ptr::NonNull};
 
-use super::{AllocError, AllocResult, BaseAllocator, ByteAllocator};
-use crate::slab_heap::SlabHeap;
+use memaddr::VirtAddrRange;
 
-/// A byte-granularity memory allocator based on the slab allocator.
+use crate::{AllocError, AllocResult, ByteAllocator, SizeClass, SlabHeap};
+
+/// Small-object allocator with explicit page supply and empty-slab reclamation.
+///
+/// This allocator owns slab/object bookkeeping, not a private page allocator.
+/// Unsupported layouts must be served by the caller's page-allocation path.
 pub struct SlabByteAllocator {
-    heap: Option<SlabHeap>,
+    heap: SlabHeap,
 }
 
 impl SlabByteAllocator {
-    /// Creates a new empty `SlabByteAllocator`.
+    /// Creates empty object caches without allocating backing.
     pub const fn new() -> Self {
-        Self { heap: None }
+        Self {
+            heap: SlabHeap::new(),
+        }
     }
 
-    fn inner_mut(&mut self) -> &mut SlabHeap {
-        self.heap.as_mut().unwrap()
+    /// Registers backing for one size class.
+    ///
+    /// # Errors
+    /// Returns the size, alignment or address-range error from [`SlabHeap::add_slab`].
+    ///
+    /// # Safety
+    /// The caller must satisfy [`SlabHeap::add_slab`]'s exclusive backing,
+    /// mapping, lifetime and synchronization requirements.
+    pub unsafe fn add_slab(
+        &mut self,
+        size_class: SizeClass,
+        base: usize,
+        bytes: usize,
+    ) -> AllocResult {
+        // SAFETY: the caller supplies the backing and lifetime contract of
+        // the underlying heap; exclusive self access serializes registration.
+        unsafe { self.heap.add_slab(size_class, base, bytes) }
     }
 
-    fn inner(&self) -> &SlabHeap {
-        self.heap.as_ref().unwrap()
+    /// Detaches one empty slab whose backing can be returned to the page allocator.
+    ///
+    /// Returns the complete virtual range under [`SlabHeap::take_empty_slab`]'s
+    /// detachment and alignment contract.
+    pub fn take_empty_slab(&mut self) -> Option<VirtAddrRange> {
+        self.heap.take_empty_slab()
+    }
+
+    /// Returns resident backing bytes including slab metadata.
+    pub fn backing_bytes(&self) -> usize {
+        self.heap.backing_bytes()
     }
 }
 
@@ -37,49 +65,32 @@ impl Default for SlabByteAllocator {
     }
 }
 
-impl BaseAllocator for SlabByteAllocator {
-    fn init_region(&mut self, start: usize, size: usize) {
-        // SAFETY: The caller provides a valid backing region at
-        // `[start, start + size)` for constructing the slab heap.
-        self.heap = unsafe { Some(SlabHeap::new(start, size)) };
-    }
-
-    fn add_region(&mut self, start: usize, size: usize) -> AllocResult {
-        // SAFETY: The caller provides a valid backing region at
-        // `[start, start + size)` to extend the slab heap.
-        unsafe { self.inner_mut().add_memory(start, size) }
-    }
-}
-
-// Note: This trait implementation acts as a standard thin wrapper for the slab allocator.
-// The method delegations and unsafe pointer conversions follow idiomatic Rust patterns
-// for memory management APIs, and should not be interpreted as literal duplication.
 impl ByteAllocator for SlabByteAllocator {
     fn allocate(&mut self, layout: Layout) -> AllocResult<NonNull<u8>> {
-        self.inner_mut()
-            .allocate(layout)
-            // SAFETY: `Heap::allocate` only returns non-null allocation
-            // addresses on success.
-            .map(|addr| unsafe { NonNull::new_unchecked(addr as *mut u8) })
-            .map_err(|_| AllocError::NoMemory)
+        let address = self.heap.allocate(layout)?;
+        NonNull::new(address as *mut u8).ok_or(AllocError::InvalidInput)
     }
 
     fn deallocate(&mut self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: `ptr` and `layout` come from a previous successful
-        // allocation from this heap.
-        unsafe { self.inner_mut().deallocate(ptr.as_ptr() as usize, layout) }
+        let Some(size_class) = SizeClass::from_layout(layout) else {
+            debug_assert!(false, "slab allocation must have a supported layout");
+            return;
+        };
+        // SAFETY: ByteAllocator requires the original allocation pointer and
+        // layout, with exclusive ownership returned to this same allocator.
+        unsafe { self.heap.deallocate(ptr.as_ptr() as usize, size_class) };
     }
 
     fn total_bytes(&self) -> usize {
-        self.inner().total_bytes()
+        self.heap.total_bytes()
     }
 
     fn used_bytes(&self) -> usize {
-        self.inner().used_bytes()
+        self.heap.used_bytes()
     }
 
     fn available_bytes(&self) -> usize {
-        self.inner().available_bytes()
+        self.heap.available_bytes()
     }
 }
 

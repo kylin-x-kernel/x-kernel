@@ -63,7 +63,7 @@ detect all wrong-layout frees, double frees, or cross-allocator frees in product
 
 | Boundary | Input | Current handling | Residual risk |
 |------|------|----------|----------|
-| Boot memory | Free regions that `kruntime` filters from the firmware/boot memory description and passes in via `p2v` | The underlying buddy rejects input that is not page-aligned, is too small, exceeds the region-count limit, or overlaps an existing region; the first region establishes the page/byte allocator | Cannot verify whether the address is actually mapped, writable, belongs to free RAM, or conflicts with an owner outside the allocator; endpoint arithmetic still relies on a trusted range |
+| Boot memory | Free regions that `kruntime` filters from the firmware/boot memory description and passes in via `p2v` | The underlying buddy rejects input that is not page-aligned, is too small, exceeds the region-count limit, or overlaps an existing region; the first region establishes page inventory; slabs obtain backing on demand | Cannot verify whether the address is actually mapped, writable, belongs to free RAM, or conflicts with an owner outside the allocator; endpoint arithmetic still relies on a trusted range |
 | Rust kernel callers | `Layout`, raw allocation pointer, page count, alignment, fixed address, `UsageKind` | Allocation returns `Result`; some size computations and summary usage subtraction use checked arithmetic | Some deallocation APIs that look safe still depend on the caller contract, and wrong arguments may cause UB |
 | DMA / devices | Contiguous page count, alignment, virtual-to-physical address translation result | After allocation, checks that the entire physical range is below 4 GiB, and returns it if not | There is no DMA32 zone; a wrong `v2p`, range overflow, or device overreach can still cause erroneous DMA |
 | Tracking/observability | enable/disable, generation range, visitor | Feature-gated, global lock, and recursion guard | Backtraces/addresses may leak the kernel layout; a visitor re-entering the tracking API may deadlock or panic |
@@ -159,8 +159,8 @@ The following conditions must always hold:
    whole 4 KiB page, and its actually managed portion does not overlap existing regions; a tail that is not a whole page is not managed.
 2. At any moment every allocation has exactly one owner: the caller, a per-CPU cache, or the central
    allocator freelist; it cannot be in two states at once.
-3. Once a byte heap backing page is handed to `balloc`, it must not be allocated by `palloc`
-   to any other purpose for its whole lifetime.
+3. Once backing is handed to `balloc`, it must not be allocated by `palloc`
+   to another purpose until region/slab ownership ends and all references are detached.
 4. Page allocation/free use the same start address and page count; byte allocation/free use a layout that maps to
    the same underlying allocation class.
 5. Every address in the PCP denotes a complete, page-aligned, contiguous block of the corresponding `NR_PAGES`; the buddy rounding slack of
@@ -195,7 +195,7 @@ an old plain bool from being left on the wrong CPU after migration or early exit
 and tracking lock; this is a feature-gated diagnostic cost, and
 tracking data must not be used as a normal runtime latency baseline.
 
-The established nested lock order is tracking state (when enabled) → `balloc` → `palloc`. Byte heap growth is
+The established nested lock order is tracking state (when enabled) → `balloc` → `palloc`. Slab page supply and region-heap growth are
 `balloc -> palloc`; no other path may hold `palloc` and then acquire `balloc`. Usage accounting adds no
 lock nesting. Ordinary IRQs are excluded through `SpinNoIrq` or an explicit `IrqSave`; NMI is not supported.
 
@@ -376,3 +376,25 @@ the allocator. MMIO, device memory, shared/DMA-visible buffers and arbitrary C
 buffers are outside the contract. The block size comes from `DCZID_EL0`; if the
 register forbids `DC ZVA` or no complete aligned block fits, the helper falls
 back to `write_bytes` over exactly the requested range.
+
+## Slab backing ownership and return
+
+Slab builds use explicit complete-block page supply rather than handing a large
+region to an internal buddy. `SlabHeap` owns per-slab descriptors, object state
+and non-full/empty lists. Under the central lock, `kalloc` obtains exclusive,
+mapped, writable backing aligned to the class geometry and passes it through
+unsafe `add_slab`; registration failure returns the original block. Unsupported
+sizes/alignments use matching direct page allocation and deallocation paths.
+
+CPU-cached objects remain included in the central borrowed count. A logical
+free into that cache cannot make backing reclaimable. Bounded drains return
+ownership centrally; `take_empty_slab` removes both memberships before returning
+the original block as `VirtAddrRange`. `kalloc` converts its byte size to a page
+count for release. Page release runs without the central lock. Supply preserves
+`balloc -> palloc`, and reverse acquisition remains forbidden. Backing return
+must not repeat RustHeap usage subtraction already recorded for freed objects.
+
+CPU object caches and PCP can still retain bounded free storage without global
+pressure reclaim. Slab capacity excludes headers and padding; backing size is
+tracked separately. This change does not alter physical buddy metadata or the
+page-reference protocol.

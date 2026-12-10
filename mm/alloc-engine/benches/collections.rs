@@ -9,7 +9,10 @@ mod utils;
 
 use std::{alloc::Allocator, collections::BTreeMap, io::Write};
 
-use alloc_engine::{AllocatorRc, BuddyByteAllocator, SlabByteAllocator, TlsfByteAllocator};
+use alloc_engine::{AllocatorRc, BuddyByteAllocator, TlsfByteAllocator};
+
+#[path = "../tests/support/slab.rs"]
+mod slab_support;
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use rand::{RngCore, SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
@@ -91,7 +94,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     bench(
         c,
         "slab",
-        AllocatorRc::new(SlabByteAllocator::new(), pool.as_slice()),
+        AllocatorRc::from_allocator(slab_support::PageBackedSlab::new()),
     );
     bench(
         c,
@@ -102,53 +105,3 @@ fn criterion_benchmark(c: &mut Criterion) {
 
 criterion_group!(benches, criterion_benchmark);
 criterion_main!(benches);
-
-mod bench_impls {
-    use core::{alloc::Layout, ptr::NonNull};
-
-    use alloc_engine::{SlabPoolTrait, SlabTrait};
-
-    fn dummy_virt_to_phys(vaddr: usize) -> usize {
-        vaddr
-    }
-    struct DummySlabPool;
-    impl SlabTrait for DummySlabPool {
-        fn cpu_id(&self) -> usize {
-            0
-        }
-
-        fn page_size(&self) -> usize {
-            4096
-        }
-
-        fn alloc(
-            &self,
-            _layout: Layout,
-        ) -> alloc_engine::AllocResult<alloc_engine::SlabAllocResult> {
-            Err(alloc_engine::AllocError::NoMemory)
-        }
-
-        fn add_slab(&self, _size_class: alloc_engine::SizeClass, _base: usize, _bytes: usize) {}
-
-        fn dealloc_local(
-            &self,
-            _ptr: NonNull<u8>,
-            _layout: Layout,
-        ) -> alloc_engine::SlabDeallocResult {
-            alloc_engine::SlabDeallocResult::Done
-        }
-    }
-    static DUMMY_POOL: DummySlabPool = DummySlabPool;
-    impl SlabPoolTrait for DummySlabPool {
-        fn current_slab(&self) -> &dyn SlabTrait {
-            &DUMMY_POOL
-        }
-
-        fn owner_slab(&self, _cpu_idx: usize) -> &dyn SlabTrait {
-            &DUMMY_POOL
-        }
-    }
-    fn dummy_slab_pool() -> &'static dyn SlabPoolTrait {
-        &DUMMY_POOL
-    }
-}

@@ -2,408 +2,290 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Slab-based byte allocator for kernel heap.
+//! Object caches over caller-supplied slab pages.
 //!
-//! Implements a size-class slab allocator backed by an internal buddy page
-//! allocator. Small allocations (≤ 2048 bytes) are served from fixed-size
-//! slabs; larger allocations fall through to the buddy allocator directly.
-//!
-//! References: Asterinas `heap-allocator/src/allocator.rs`,
-//!             `ax_slab_allocator/src/lib.rs`.
+//! Each slab owns one aligned page block and a fixed-size object freelist.
+//! Non-full lists select slabs without scanning objects or managing a private
+//! page inventory. The caller supplies backing and reclaims detached empty slabs.
 
-use core::alloc::Layout;
+use core::{alloc::Layout, cell::Cell, ptr::NonNull};
 
-use crate::{AllocError, AllocResult, buddy_alloc::BuddyAllocator};
+use intrusive_collections::{LinkedList, LinkedListAtomicLink, UnsafeRef, intrusive_adapter};
+use memaddr::VirtAddrRange;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+use crate::{AllocError, AllocResult, SIZE_CLASS_COUNT, SizeClass};
 
-/// Internal page size used for expanding slabs.
-const PAGE_SIZE: usize = 4096;
+/// Base-page size of backing registered with [`SlabHeap`].
+pub const SLAB_PAGE_SIZE: usize = 4096;
 
-/// Maximum size served by a slab. Larger allocations go to the buddy.
-const MAX_SLAB_SIZE: usize = 2048;
-
-/// Sentinel: freelist is empty.
-const LIST_EMPTY: usize = 0;
-
-// ---------------------------------------------------------------------------
-// Slab — one size class
-// ---------------------------------------------------------------------------
-
-/// One size-class slab.
-struct Slab<const BLK_SIZE: usize> {
-    /// Total number of blocks ever carved out for this slab (for stats).
-    total_blocks: usize,
-    /// Head of the intrusive freelist. `LIST_EMPTY` means empty.
-    free_head: usize,
+struct SlabHeader {
+    non_full_links: LinkedListAtomicLink,
+    empty_links: LinkedListAtomicLink,
+    size_class: SizeClass,
+    free_head: Cell<usize>,
+    capacity: usize,
+    in_use: Cell<usize>,
 }
 
-impl<const BLK_SIZE: usize> Slab<BLK_SIZE> {
-    const fn new() -> Self {
-        Self {
-            total_blocks: 0,
-            free_head: LIST_EMPTY,
-        }
-    }
+// Handles borrow page-resident headers; list ownership never releases backing.
+intrusive_adapter!(NonFullSlab = UnsafeRef<SlabHeader>: SlabHeader {
+    non_full_links => LinkedListAtomicLink
+});
+intrusive_adapter!(EmptySlab = UnsafeRef<SlabHeader>: SlabHeader {
+    empty_links => LinkedListAtomicLink
+});
 
-    fn total_bytes(&self) -> usize {
-        self.total_blocks * BLK_SIZE
-    }
-
-    fn used_blocks(&self) -> usize {
-        let free = self.count_free();
-        self.total_blocks.saturating_sub(free)
-    }
-
-    fn used_bytes(&self) -> usize {
-        self.used_blocks() * BLK_SIZE
-    }
-
-    fn count_free(&self) -> usize {
-        let mut count = 0usize;
-        let mut cur = self.free_head;
-        while cur != LIST_EMPTY {
-            count += 1;
-            // SAFETY: cur is on the slab freelist; each free block
-            // stores its next pointer at offset 0.
-            cur = unsafe { Slab::<BLK_SIZE>::read_next(cur) };
-        }
-        count
-    }
-
-    /// Pop a block from the freelist. Returns `None` if empty.
-    fn pop(&mut self) -> Option<usize> {
-        if self.free_head == LIST_EMPTY {
-            return None;
-        }
-        let addr = self.free_head;
-        // SAFETY: addr was the head of the freelist; its first bytes
-        // store the next free block pointer.
-        self.free_head = unsafe { Self::read_next(addr) };
-        Some(addr)
-    }
-
-    /// Push a block back onto the freelist.
-    fn push(&mut self, addr: usize) {
-        // SAFETY: addr is the freed block; writing the next pointer
-        // into its first bytes is safe — the block is no longer in use.
-        unsafe { Self::write_next(addr, self.free_head) };
-        self.free_head = addr;
-    }
-
-    /// Expand the slab by carving `num_blocks` out of `base`.
-    fn expand_from(&mut self, base: usize, num_blocks: usize) {
-        for i in 0..num_blocks {
-            self.push(base + i * BLK_SIZE);
-        }
-        self.total_blocks += num_blocks;
-    }
-
-    // --- intrusive freelist helpers ---
-
-    /// # Safety
-    ///
-    /// `addr` must address a live free slab block, aligned for `usize`, whose
-    /// first word contains an initialized freelist link. The allocator must
-    /// exclude concurrent writes to that word for this read.
-    unsafe fn read_next(addr: usize) -> usize {
-        // SAFETY: caller guarantees addr points to a free slab block whose
-        // first bytes store the next pointer.
-        unsafe { *(addr as *const usize) }
-    }
-
-    /// # Safety
-    ///
-    /// `addr` must address a live free slab block, aligned for `usize`, with
-    /// at least one writable word and no outstanding user access. The allocator
-    /// must exclusively own that word while installing the new freelist link.
-    unsafe fn write_next(addr: usize, next: usize) {
-        // SAFETY: caller guarantees addr points to a free slab block;
-        // writing the next pointer there is safe.
-        unsafe { (addr as *mut usize).write(next) };
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SlabHeap
-// ---------------------------------------------------------------------------
-
-/// Size-class slab byte allocator.
+/// Fixed-size object caches whose backing is supplied by a page allocator.
 ///
-/// Manages a fixed memory region via an internal buddy page allocator.
-/// Allocations are served from the slab whose block size is the smallest
-/// that fits the request.
+/// Non-full slabs have available objects; full slabs need no list membership.
+/// Empty slabs belong to both lists until reused or detached. Objects lent to a
+/// CPU cache remain in use here until that cache returns them.
+///
+/// Operations require exclusive access and neither allocate metadata nor sleep.
+/// Drop discards bookkeeping without releasing or accessing backing. The caller
+/// must retire objects and detach backing before destroying its storage.
 pub struct SlabHeap {
-    slab_8: Slab<8>,
-    slab_16: Slab<16>,
-    slab_32: Slab<32>,
-    slab_64: Slab<64>,
-    slab_128: Slab<128>,
-    slab_256: Slab<256>,
-    slab_512: Slab<512>,
-    slab_1024: Slab<1024>,
-    slab_2048: Slab<2048>,
-    /// Internal buddy for managing the region and large allocations.
-    buddy: BuddyAllocator<PAGE_SIZE>,
+    non_full_slabs: [LinkedList<NonFullSlab>; SIZE_CLASS_COUNT],
+    empty_slabs: LinkedList<EmptySlab>,
+    capacity_bytes: usize,
+    allocated_bytes: usize,
+    backing_bytes: usize,
 }
 
 impl SlabHeap {
-    // ------------------------------------------------------------------
-    // Construction
-    // ------------------------------------------------------------------
-
-    /// Creates a new heap backed by memory at `[start, start + size)`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure the memory range is valid, not used for
-    /// anything else, and remains accessible for the lifetime of the heap.
-    pub unsafe fn new(start: usize, size: usize) -> Self {
-        let mut heap = Self {
-            slab_8: Slab::new(),
-            slab_16: Slab::new(),
-            slab_32: Slab::new(),
-            slab_64: Slab::new(),
-            slab_128: Slab::new(),
-            slab_256: Slab::new(),
-            slab_512: Slab::new(),
-            slab_1024: Slab::new(),
-            slab_2048: Slab::new(),
-            buddy: BuddyAllocator::new(),
-        };
-        #[expect(
-            clippy::panic,
-            reason = "CG-021-no-panic-on-reachable-failure: TODO(cg): BaseAllocator::init_region \
-                      returns (), so a misaligned or undersized initial region cannot be \
-                      reported; make init_region return AllocResult like add_region and propagate \
-                      the error"
-        )]
-        heap.buddy.init_region(start, size).unwrap_or_else(|e| {
-            panic!(
-                "SlabHeap::new init_region({:#x}, {:#x}) failed: {:?}",
-                start, size, e
-            )
-        });
-        heap
+    /// Creates empty caches without reserving backing pages.
+    pub const fn new() -> Self {
+        Self {
+            non_full_slabs: [const { LinkedList::new(NonFullSlab::NEW) }; SIZE_CLASS_COUNT],
+            empty_slabs: LinkedList::new(EmptySlab::NEW),
+            capacity_bytes: 0,
+            allocated_bytes: 0,
+            backing_bytes: 0,
+        }
     }
 
-    /// Adds more memory to the heap.
+    /// Registers a page block dedicated to one object size class.
     ///
-    /// # Safety
+    /// `bytes` must equal `size_class.slab_pages(SLAB_PAGE_SIZE) * SLAB_PAGE_SIZE`,
+    /// and `base` must be aligned to that complete size:
     ///
-    /// The caller must ensure the memory range is valid and does not
-    /// overlap with existing managed memory.
+    /// | Object size class (bytes) | Required `bytes` and `base` alignment |
+    /// | --- | --- |
+    /// | 8, 16, 32, 64, 128, 256 | 4096 (1 page) |
+    /// | 512, 1024 | 8192 (2 pages) |
+    /// | 2048 | 16384 (4 pages) |
+    ///
+    /// A private header occupies the beginning; the remaining aligned slots
+    /// become objects of this class.
     ///
     /// # Errors
-    ///
-    /// Returns the backing buddy allocator's registration error when the
-    /// range is misaligned, too small, overflows, overlaps managed memory, or
-    /// exceeds the region table.
-    pub unsafe fn add_memory(&mut self, start: usize, size: usize) -> AllocResult {
-        self.buddy.add_region(start, size)
-    }
-
-    // ------------------------------------------------------------------
-    // Allocation
-    // ------------------------------------------------------------------
-
-    /// Allocates memory with the given layout.
-    ///
-    /// Returns the address of the allocated block on success.
-    pub fn allocate(&mut self, layout: Layout) -> Result<usize, AllocError> {
-        let SlabHeap {
-            slab_8,
-            slab_16,
-            slab_32,
-            slab_64,
-            slab_128,
-            slab_256,
-            slab_512,
-            slab_1024,
-            slab_2048,
-            buddy,
-        } = self;
-
-        let class = size_class(layout);
-        match class {
-            SizeClass::Slab8 => slab_alloc::<8>(buddy, slab_8),
-            SizeClass::Slab16 => slab_alloc::<16>(buddy, slab_16),
-            SizeClass::Slab32 => slab_alloc::<32>(buddy, slab_32),
-            SizeClass::Slab64 => slab_alloc::<64>(buddy, slab_64),
-            SizeClass::Slab128 => slab_alloc::<128>(buddy, slab_128),
-            SizeClass::Slab256 => slab_alloc::<256>(buddy, slab_256),
-            SizeClass::Slab512 => slab_alloc::<512>(buddy, slab_512),
-            SizeClass::Slab1024 => slab_alloc::<1024>(buddy, slab_1024),
-            SizeClass::Slab2048 => slab_alloc::<2048>(buddy, slab_2048),
-            SizeClass::Large => {
-                let pages = layout.size().div_ceil(PAGE_SIZE);
-                let align = layout.align().max(PAGE_SIZE);
-                buddy.allocate_pages(pages, align)
-            }
-        }
-    }
-}
-
-/// Allocate from a slab, expanding from the buddy if empty.
-fn slab_alloc<const BLK_SIZE: usize>(
-    buddy: &mut BuddyAllocator<PAGE_SIZE>,
-    slab: &mut Slab<BLK_SIZE>,
-) -> Result<usize, AllocError> {
-    if let Some(addr) = slab.pop() {
-        return Ok(addr);
-    }
-
-    // Expand: allocate enough pages to cover at least one block.
-    let expand_bytes = PAGE_SIZE.max(BLK_SIZE);
-    let expand_pages = expand_bytes.div_ceil(PAGE_SIZE);
-    let base = buddy
-        .allocate_pages(expand_pages, PAGE_SIZE)
-        .map_err(|_| AllocError::NoMemory)?;
-    let num_blocks = (expand_pages * PAGE_SIZE) / BLK_SIZE;
-    slab.expand_from(base, num_blocks);
-    slab.pop().ok_or(AllocError::NoMemory)
-}
-
-impl SlabHeap {
-    // ------------------------------------------------------------------
-    // Deallocation
-    // ------------------------------------------------------------------
-
-    /// Frees a block previously allocated by [`allocate`](Self::allocate).
+    /// Returns [`AllocError::InvalidInput`] for an invalid size, alignment or
+    /// overflowing address range. On failure no backing bytes are modified.
     ///
     /// # Safety
-    ///
-    /// `ptr` must have been returned by a previous call to `allocate`
-    /// with the same `layout`.
-    pub unsafe fn deallocate(&mut self, ptr: usize, layout: Layout) {
-        let SlabHeap {
-            slab_8,
-            slab_16,
-            slab_32,
-            slab_64,
-            slab_128,
-            slab_256,
-            slab_512,
-            slab_1024,
-            slab_2048,
-            buddy,
-        } = self;
+    /// The caller exclusively owns writable backing at `base..base + bytes`,
+    /// within one allocation. It must not overlap another slab or live object.
+    /// Keep it mapped and valid until detached, or until the heap and every
+    /// outstanding object have been retired. Serialize all heap operations.
+    pub unsafe fn add_slab(
+        &mut self,
+        size_class: SizeClass,
+        base: usize,
+        bytes: usize,
+    ) -> AllocResult {
+        let expected_bytes = size_class.slab_pages(SLAB_PAGE_SIZE) * SLAB_PAGE_SIZE;
+        if base == 0
+            || bytes != expected_bytes
+            || !base.is_multiple_of(expected_bytes)
+            || base.checked_add(bytes).is_none()
+        {
+            return Err(AllocError::InvalidInput);
+        }
+        let object_size = size_class.size();
+        let object_offset = size_of::<SlabHeader>().div_ceil(object_size) * object_size;
+        let capacity = (bytes - object_offset) / object_size;
+        let mut free_head = 0;
+        for index in (0..capacity).rev() {
+            let object = base + object_offset + index * object_size;
+            // SAFETY: validated geometry places this aligned word in an
+            // exclusively owned object slot, beyond the slab header.
+            unsafe { (object as *mut usize).write(free_head) };
+            free_head = object;
+        }
+        let header = base as *mut SlabHeader;
+        // SAFETY: page-block alignment satisfies SlabHeader alignment, and
+        // the caller supplies exclusive writable backing for the whole header.
+        unsafe {
+            header.write(SlabHeader {
+                non_full_links: LinkedListAtomicLink::new(),
+                empty_links: LinkedListAtomicLink::new(),
+                size_class,
+                free_head: Cell::new(free_head),
+                capacity,
+                in_use: Cell::new(0),
+            });
+        }
+        // SAFETY: initialized stable backing outlives its list memberships.
+        // This non-owning handle uses only the header's unused non-full link.
+        let non_full = unsafe { UnsafeRef::from_raw(header) };
+        self.non_full_slabs[size_class.index()].push_front(non_full);
+        // SAFETY: the distinct empty link is initialized and unlinked, and the
+        // caller retains backing until both memberships have been detached.
+        let empty = unsafe { UnsafeRef::from_raw(header) };
+        self.empty_slabs.push_back(empty);
+        self.capacity_bytes += capacity * object_size;
+        self.backing_bytes += bytes;
+        Ok(())
+    }
 
-        let class = size_class(layout);
-        match class {
-            SizeClass::Slab8 => slab_8.push(ptr),
-            SizeClass::Slab16 => slab_16.push(ptr),
-            SizeClass::Slab32 => slab_32.push(ptr),
-            SizeClass::Slab64 => slab_64.push(ptr),
-            SizeClass::Slab128 => slab_128.push(ptr),
-            SizeClass::Slab256 => slab_256.push(ptr),
-            SizeClass::Slab512 => slab_512.push(ptr),
-            SizeClass::Slab1024 => slab_1024.push(ptr),
-            SizeClass::Slab2048 => slab_2048.push(ptr),
-            SizeClass::Large => {
-                let pages = layout.size().div_ceil(PAGE_SIZE);
-                buddy.deallocate_pages(ptr, pages);
-            }
+    /// Borrows an object from the smallest class satisfying `layout`.
+    ///
+    /// # Errors
+    /// Returns [`AllocError::InvalidInput`] if no size class supports the layout,
+    /// or [`AllocError::NoMemory`] if that class needs another slab. The caller
+    /// can supply a slab with [`Self::add_slab`] and retry.
+    pub fn allocate(&mut self, layout: Layout) -> AllocResult<usize> {
+        let size_class = SizeClass::from_layout(layout).ok_or(AllocError::InvalidInput)?;
+        let pointer = self.non_full_slabs[size_class.index()]
+            .iter()
+            .next()
+            .map(NonNull::from)
+            .ok_or(AllocError::NoMemory)?;
+        // SAFETY: non-full membership certifies a stable live header. Cells
+        // permit state updates through list-held shared references; exclusive
+        // heap access serializes both state cells and intrusive links.
+        let header = unsafe { pointer.as_ref() };
+        if header.in_use.get() == 0 {
+            // SAFETY: every zero-use slab is also on this heap's empty list;
+            // exclusive access keeps its backing and membership stable.
+            unsafe { self.empty_slabs.cursor_mut_from_ptr(header).remove() };
+        }
+        let object = header.free_head.get();
+        debug_assert_ne!(object, 0);
+        // SAFETY: non-full membership certifies a free, initialized slot whose
+        // first word holds its next link. No user or CPU cache owns this slot.
+        header
+            .free_head
+            .set(unsafe { (object as *const usize).read() });
+        header.in_use.set(header.in_use.get() + 1);
+        self.allocated_bytes += size_class.size();
+        if header.free_head.get() == 0 {
+            // SAFETY: this header is on this class's non-full list. The final
+            // available slot was borrowed, so remove it until an object returns.
+            unsafe {
+                self.non_full_slabs[size_class.index()]
+                    .cursor_mut_from_ptr(header)
+                    .remove()
+            };
+        }
+        Ok(object)
+    }
+
+    /// Returns one object to its owning slab.
+    ///
+    /// # Safety
+    /// `object` must be a live object allocated by this heap from `size_class`,
+    /// with all accesses ended. It must not remain in any CPU cache. Return it
+    /// exactly once, while backing and mappings remain valid.
+    pub unsafe fn deallocate(&mut self, object: usize, size_class: SizeClass) {
+        let bytes = size_class.slab_pages(SLAB_PAGE_SIZE) * SLAB_PAGE_SIZE;
+        let base = object & !(bytes - 1);
+        // SAFETY: the caller supplies a live object of this class. Its backing
+        // was registered with complete-block alignment, so masking recovers its
+        // stable header. Exclusive heap access serializes all header updates.
+        let header = unsafe { &*(base as *const SlabHeader) };
+        debug_assert_eq!(header.size_class, size_class);
+        debug_assert!(header.in_use.get() > 0);
+        let is_full = header.free_head.get() == 0;
+        // SAFETY: ownership of this aligned object has returned exclusively to
+        // the heap, and each class provides at least one writable machine word.
+        unsafe { (object as *mut usize).write(header.free_head.get()) };
+        header.free_head.set(object);
+        header.in_use.set(header.in_use.get() - 1);
+        self.allocated_bytes -= size_class.size();
+        let is_empty = header.in_use.get() == 0;
+        if is_full {
+            // SAFETY: full slabs have no non-full membership. This header has
+            // just gained a free object and remains in live backing.
+            let node = unsafe { UnsafeRef::from_raw(header) };
+            self.non_full_slabs[size_class.index()].push_front(node);
+        }
+        if is_empty {
+            // SAFETY: the last borrowed object was returned, so this slab has
+            // no existing empty membership. The distinct non-full links remain
+            // owned by its class until reuse or detachment.
+            let node = unsafe { UnsafeRef::from_raw(header) };
+            self.empty_slabs.push_back(node);
         }
     }
 
-    // ------------------------------------------------------------------
-    // Statistics
-    // ------------------------------------------------------------------
+    /// Detaches one completely unused slab for return to the page allocator.
+    ///
+    /// Objects held by CPU caches count as borrowed and prevent detachment.
+    /// The returned virtual range spans the complete registered page block;
+    /// its start is aligned to its size, a multiple of [`SLAB_PAGE_SIZE`].
+    /// After this returns, the heap retains no references into the range, and
+    /// the caller may return the block to its page allocator.
+    pub fn take_empty_slab(&mut self) -> Option<VirtAddrRange> {
+        let node = self.empty_slabs.pop_front()?;
+        let header = &*node;
+        debug_assert_eq!(header.in_use.get(), 0);
+        let size_class = header.size_class;
+        let bytes = size_class.slab_pages(SLAB_PAGE_SIZE) * SLAB_PAGE_SIZE;
+        // SAFETY: every empty slab is also on its own class's non-full list;
+        // removal ends the last heap membership before backing is returned.
+        unsafe {
+            self.non_full_slabs[size_class.index()]
+                .cursor_mut_from_ptr(header)
+                .remove()
+        };
+        self.capacity_bytes -= header.capacity * size_class.size();
+        self.backing_bytes -= bytes;
+        let base = header as *const SlabHeader as usize;
+        Some(VirtAddrRange::from_start_size(base.into(), bytes))
+    }
 
-    /// Total managed heap size in bytes.
+    /// Returns total object capacity, excluding headers and alignment padding.
     pub fn total_bytes(&self) -> usize {
-        self.buddy.managed_bytes()
+        self.capacity_bytes
     }
 
-    /// Currently allocated bytes.
+    /// Returns class-rounded bytes borrowed by callers and CPU caches.
     pub fn used_bytes(&self) -> usize {
-        self.slab_8.used_bytes()
-            + self.slab_16.used_bytes()
-            + self.slab_32.used_bytes()
-            + self.slab_64.used_bytes()
-            + self.slab_128.used_bytes()
-            + self.slab_256.used_bytes()
-            + self.slab_512.used_bytes()
-            + self.slab_1024.used_bytes()
-            + self.slab_2048.used_bytes()
-            + self
-                .buddy
-                .allocated_bytes()
-                .saturating_sub(self.slab_total_bytes())
+        self.allocated_bytes
     }
 
-    /// Available bytes.
+    /// Returns bytes available in registered object slots, without a list scan.
     pub fn available_bytes(&self) -> usize {
-        self.total_bytes().saturating_sub(self.used_bytes())
+        self.capacity_bytes - self.allocated_bytes
     }
 
-    fn slab_total_bytes(&self) -> usize {
-        self.slab_8.total_bytes()
-            + self.slab_16.total_bytes()
-            + self.slab_32.total_bytes()
-            + self.slab_64.total_bytes()
-            + self.slab_128.total_bytes()
-            + self.slab_256.total_bytes()
-            + self.slab_512.total_bytes()
-            + self.slab_1024.total_bytes()
-            + self.slab_2048.total_bytes()
+    /// Returns resident backing bytes, including headers and alignment padding.
+    pub fn backing_bytes(&self) -> usize {
+        self.backing_bytes
     }
 }
 
-// ---------------------------------------------------------------------------
-// Size-class routing
-// ---------------------------------------------------------------------------
+// SAFETY: all header/link mutations require &mut SlabHeap, and no header
+// reference escapes an operation. Moving exclusive ownership transfers every
+// non-owning list handle together; backing addresses remain stable and valid.
+unsafe impl Send for SlabHeap {}
 
-enum SizeClass {
-    Slab8,
-    Slab16,
-    Slab32,
-    Slab64,
-    Slab128,
-    Slab256,
-    Slab512,
-    Slab1024,
-    Slab2048,
-    Large,
-}
-
-/// Map a layout to the smallest slab that fits it.
-fn size_class(layout: Layout) -> SizeClass {
-    let size = layout.size();
-    let align = layout.align();
-
-    if size > MAX_SLAB_SIZE || align > MAX_SLAB_SIZE {
-        return SizeClass::Large;
-    }
-
-    if size <= 8 && align <= 8 {
-        SizeClass::Slab8
-    } else if size <= 16 && align <= 16 {
-        SizeClass::Slab16
-    } else if size <= 32 && align <= 32 {
-        SizeClass::Slab32
-    } else if size <= 64 && align <= 64 {
-        SizeClass::Slab64
-    } else if size <= 128 && align <= 128 {
-        SizeClass::Slab128
-    } else if size <= 256 && align <= 256 {
-        SizeClass::Slab256
-    } else if size <= 512 && align <= 512 {
-        SizeClass::Slab512
-    } else if size <= 1024 && align <= 1024 {
-        SizeClass::Slab1024
-    } else if size <= 2048 && align <= 2048 {
-        SizeClass::Slab2048
-    } else {
-        SizeClass::Large
+impl Drop for SlabHeap {
+    fn drop(&mut self) {
+        // Backing lifetime belongs to the caller. Discard non-owning handles
+        // without walking headers or writing into already retired pages.
+        for list in &mut self.non_full_slabs {
+            list.fast_clear();
+        }
+        self.empty_slabs.fast_clear();
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+impl Default for SlabHeap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 unittest::path_mod_test!(tests, "../ut-tests/slab_heap/tests.rs");

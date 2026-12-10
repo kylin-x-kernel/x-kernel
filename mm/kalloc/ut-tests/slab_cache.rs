@@ -145,3 +145,48 @@ fn test_object_cache_batch_and_capacity_bounds() {
     assert_eq!(ObjectCache::<2048>::target_objects(), 4);
     assert_eq!(ObjectCache::<2048>::max_objects(), 7);
 }
+
+#[def_test]
+fn test_cached_objects_keep_slab_backing_live_until_drained() {
+    use alloc_engine::{SLAB_PAGE_SIZE, SizeClass, SlabByteAllocator};
+
+    let backing_layout = Layout::from_size_align(SLAB_PAGE_SIZE, SLAB_PAGE_SIZE).unwrap();
+    // SAFETY: this nonzero page-aligned fixture is exclusively owned below.
+    let backing = NonNull::new(unsafe { alloc::alloc::alloc(backing_layout) }).unwrap();
+    let mut allocator = SlabByteAllocator::new();
+    // SAFETY: the fixture supplies one exclusive aligned page, retained until
+    // every cached object is drained and the slab is explicitly detached.
+    unsafe { allocator.add_slab(SizeClass::Bytes8, backing.as_ptr() as usize, SLAB_PAGE_SIZE) }
+        .unwrap();
+    let mut cache = ObjectCache::<8>::new();
+    let caller = cache.refill(&mut allocator).unwrap();
+    assert!(cache.len > 0);
+    allocator.deallocate(caller, ObjectCache::<8>::canonical_layout());
+    assert_eq!(allocator.used_bytes(), cache.len * 8);
+    assert!(allocator.take_empty_slab().is_none());
+    while let Some(cached) = cache.pop() {
+        allocator.deallocate(cached, ObjectCache::<8>::canonical_layout());
+    }
+    let slab = allocator.take_empty_slab().unwrap();
+    assert_eq!(slab.start.as_usize(), backing.as_ptr() as usize);
+    // SAFETY: detachment ended all slab and object references, including those
+    // previously owned by the object cache; the original layout is unchanged.
+    unsafe { alloc::alloc::dealloc(backing.as_ptr(), backing_layout) };
+}
+
+#[def_test]
+fn test_non_slab_layouts_use_matching_page_allocation_and_release() {
+    let allocator = crate::global_allocator();
+    for (size, alignment) in [(4096, 4096), (17 * 1024, 4096), (32, 8192)] {
+        let layout = Layout::from_size_align(size, alignment).unwrap();
+        let object = allocator.alloc(layout).unwrap();
+        assert!((object.as_ptr() as usize).is_multiple_of(alignment));
+        // SAFETY: this allocation is exclusive and valid for layout.size()
+        // bytes; neither end is published to another CPU or object cache.
+        unsafe { object.as_ptr().write_bytes(0x5a, size) };
+        let last_byte = object.as_ptr().wrapping_add(size - 1);
+        // SAFETY: the final byte is within the live initialized allocation.
+        assert_eq!(unsafe { last_byte.read() }, 0x5a);
+        allocator.dealloc(object, layout);
+    }
+}

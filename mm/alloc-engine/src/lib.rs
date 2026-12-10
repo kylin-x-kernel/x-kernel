@@ -64,7 +64,7 @@ use core::{alloc::Layout, fmt, ptr::NonNull};
 pub use buddy_alloc::{BuddyAllocator, PageFlags, split_to_chunks};
 #[cfg(feature = "kerrno")]
 use kerrno::KError;
-pub use slab_heap::SlabHeap;
+pub use slab_heap::{SLAB_PAGE_SIZE, SlabHeap};
 pub use slab_trait::{
     SIZE_CLASS_COUNT, SLAB_MAX_SIZE, SizeClass, SlabAllocResult, SlabDeallocResult,
     SlabPoolDeallocResult, SlabPoolTrait, SlabTrait,
@@ -132,11 +132,15 @@ pub trait BaseAllocator {
 }
 
 /// Byte-granularity allocator.
-pub trait ByteAllocator: BaseAllocator {
+///
+/// Object allocators may use explicit page supply instead of accepting arbitrary
+/// regions through [`BaseAllocator`].
+pub trait ByteAllocator {
     /// Allocate memory with the given size (in bytes) and alignment.
     fn allocate(&mut self, layout: Layout) -> AllocResult<NonNull<u8>>;
 
-    /// Deallocate memory at the given position, size, and alignment.
+    /// Deallocate a live allocation from this allocator with its original layout.
+    /// The caller must have ended all accesses and return the allocation exactly once.
     fn deallocate(&mut self, ptr: NonNull<u8>, layout: Layout);
 
     /// Returns total memory size in bytes.
@@ -213,15 +217,23 @@ mod allocator_api {
         ptr::NonNull,
     };
 
-    use super::ByteAllocator;
+    use super::{BaseAllocator, ByteAllocator};
 
     /// A byte-allocator wrapped in [`Rc<RefCell>`] that implements [`core::alloc::Allocator`].
     pub struct AllocatorRc<A: ByteAllocator>(Rc<RefCell<A>>);
 
     impl<A: ByteAllocator> AllocatorRc<A> {
         /// Creates a new allocator with the given memory pool.
-        pub fn new(mut inner: A, pool: &mut [u8]) -> Self {
+        pub fn new(mut inner: A, pool: &mut [u8]) -> Self
+        where
+            A: BaseAllocator,
+        {
             inner.init_region(pool.as_mut_ptr() as usize, pool.len());
+            Self::from_allocator(inner)
+        }
+
+        /// Wraps an allocator whose backing is already configured or supplied on demand.
+        pub fn from_allocator(inner: A) -> Self {
             Self(Rc::new(RefCell::new(inner)))
         }
     }

@@ -121,6 +121,7 @@ dependencies = [
  "criterion 0.5.1",
  "intrusive-collections",
  "kerrno",
+ "memaddr",
  "rand",
  "rlsf",
  "unittest",

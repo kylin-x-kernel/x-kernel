@@ -25,6 +25,7 @@ kerrno = ["dep:kerrno"]
 
 [dependencies]
 intrusive-collections.workspace = true
+memaddr.workspace = true
 kerrno = { workspace = true, optional = true }
 rlsf = { version = "0.2", optional = true }
 buddy_system_allocator = { version = "0.10", default-features = false, optional = true }
@@ -43,6 +44,11 @@ required-features = ["full"]
 name = "buddy_stress"
 path = "tests/buddy_stress.rs"
 required-features = ["full"]
+
+[[test]]
+name = "slab_pages"
+path = "tests/slab_pages.rs"
+required-features = ["slab"]
 
 [[bench]]
 name = "collections"

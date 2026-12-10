@@ -2,95 +2,112 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use core::alloc::Layout;
+use core::{alloc::Layout, ptr::NonNull};
 
 use unittest::def_test;
 
 use super::*;
 
-fn make_heap() -> SlabHeap {
-    let mem = alloc::vec![0u8; 128 * PAGE_SIZE];
-    let base = mem.as_ptr() as usize;
-    let size = mem.len();
-    core::mem::forget(mem);
-    // SAFETY: the Vec's backing memory is leaked and remains valid.
-    unsafe { SlabHeap::new(base, size) }
+struct Backing {
+    pointer: NonNull<u8>,
+    layout: Layout,
 }
 
-#[def_test]
-fn test_alloc_dealloc_small() {
-    let mut heap = make_heap();
-    let layout = Layout::from_size_align(64, 8).unwrap();
-    let a1 = heap.allocate(layout).unwrap();
-    let a2 = heap.allocate(layout).unwrap();
-    assert_ne!(a1, a2);
-    // SAFETY: a1 was allocated above with this layout.
-    unsafe { heap.deallocate(a1, layout) };
-    // SAFETY: a2 was allocated above with this layout.
-    unsafe { heap.deallocate(a2, layout) };
-}
-
-#[def_test]
-fn test_reuse_freed_block() {
-    let mut heap = make_heap();
-    let layout = Layout::from_size_align(128, 8).unwrap();
-    let a1 = heap.allocate(layout).unwrap();
-    // SAFETY: a1 was allocated above with this layout.
-    unsafe { heap.deallocate(a1, layout) };
-    let a2 = heap.allocate(layout).unwrap();
-    assert_eq!(a1, a2); // Should reuse the freed block.
-}
-
-#[def_test]
-fn test_large_alloc() {
-    let mut heap = make_heap();
-    let layout = Layout::from_size_align(8192, 8).unwrap();
-    let addr = heap.allocate(layout).unwrap();
-    assert!(addr.is_multiple_of(PAGE_SIZE));
-    // SAFETY: addr was allocated above with this layout.
-    unsafe { heap.deallocate(addr, layout) };
-}
-
-#[def_test]
-fn test_many_allocs() {
-    let mut heap = make_heap();
-    let mut addrs = alloc::vec::Vec::new();
-    for _ in 0..100 {
-        let layout = Layout::from_size_align(64, 8).unwrap();
-        addrs.push(heap.allocate(layout).unwrap());
+impl Backing {
+    fn new(size_class: SizeClass) -> Self {
+        let bytes = size_class.slab_pages(SLAB_PAGE_SIZE) * SLAB_PAGE_SIZE;
+        let layout = Layout::from_size_align(bytes, bytes).unwrap();
+        // SAFETY: nonzero aligned backing remains owned by this fixture until
+        // the nested slab and all its borrowed objects have been retired.
+        let pointer = NonNull::new(unsafe { alloc::alloc::alloc(layout) }).unwrap();
+        Self { pointer, layout }
     }
-    for &addr in addrs.iter() {
-        let layout = Layout::from_size_align(64, 8).unwrap();
-        // SAFETY: each addr was allocated above with this layout.
-        unsafe { heap.deallocate(addr, layout) };
+
+    fn add_to(&self, heap: &mut SlabHeap, size_class: SizeClass) {
+        // SAFETY: the fixture is registered once, owns exclusive aligned
+        // backing, and outlives the heap and every returned object.
+        unsafe {
+            heap.add_slab(
+                size_class,
+                self.pointer.as_ptr() as usize,
+                self.layout.size(),
+            )
+        }
+        .unwrap();
+    }
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        // SAFETY: the nested heap and its objects retire before this fixture;
+        // the original pointer/layout pair owns the complete allocation.
+        unsafe { alloc::alloc::dealloc(self.pointer.as_ptr(), self.layout) };
     }
 }
 
 #[def_test]
-fn test_mixed_sizes() {
-    let mut heap = make_heap();
-    let l64 = Layout::from_size_align(64, 8).unwrap();
-    let l256 = Layout::from_size_align(256, 8).unwrap();
-    let l1024 = Layout::from_size_align(1024, 8).unwrap();
-
-    let a64 = heap.allocate(l64).unwrap();
-    let a256 = heap.allocate(l256).unwrap();
-    let a1024 = heap.allocate(l1024).unwrap();
-
-    // SAFETY: a256 was allocated above with l256.
-    unsafe { heap.deallocate(a256, l256) };
-    // SAFETY: a64 was allocated above with l64.
-    unsafe { heap.deallocate(a64, l64) };
-    // SAFETY: a1024 was allocated above with l1024.
-    unsafe { heap.deallocate(a1024, l1024) };
-
-    // Should be able to re-allocate.
-    let _ = heap.allocate(l1024).unwrap();
+fn test_slab_needs_explicit_backing() {
+    let mut heap = SlabHeap::new();
+    let layout = Layout::from_size_align(64, 64).unwrap();
+    assert_eq!(heap.allocate(layout), Err(AllocError::NoMemory));
+    assert_eq!(heap.total_bytes(), 0);
+    assert_eq!(heap.backing_bytes(), 0);
 }
 
 #[def_test]
-fn test_stats() {
-    let heap = make_heap();
-    assert!(heap.total_bytes() > 0);
-    assert!(heap.available_bytes() > 0);
+fn test_slab_reuses_slots_and_detaches_pages_for_every_class() {
+    for size_class in SizeClass::ALL {
+        let backing = Backing::new(size_class);
+        let mut heap = SlabHeap::new();
+        backing.add_to(&mut heap, size_class);
+        let layout = Layout::from_size_align(size_class.size(), size_class.size()).unwrap();
+        let first = heap.allocate(layout).unwrap();
+        assert!(first.is_multiple_of(size_class.size()));
+        assert!(heap.take_empty_slab().is_none());
+        // SAFETY: first is this heap's live object of the declared class.
+        unsafe { heap.deallocate(first, size_class) };
+        assert_eq!(heap.allocate(layout).unwrap(), first);
+        // SAFETY: the reallocated slot is exclusively returned exactly once.
+        unsafe { heap.deallocate(first, size_class) };
+        let slab = heap.take_empty_slab().unwrap();
+        assert_eq!(slab.start.as_usize(), backing.pointer.as_ptr() as usize);
+        assert_eq!(slab.size(), backing.layout.size());
+        assert_eq!(heap.total_bytes(), 0);
+        assert_eq!(heap.used_bytes(), 0);
+        assert!(heap.take_empty_slab().is_none());
+    }
+}
+
+#[def_test]
+fn test_full_slab_becomes_non_full_on_free() {
+    let size_class = SizeClass::Bytes256;
+    let backing = Backing::new(size_class);
+    let mut heap = SlabHeap::new();
+    backing.add_to(&mut heap, size_class);
+    let layout = Layout::from_size_align(256, 256).unwrap();
+    let capacity = heap.total_bytes() / 256;
+    let mut objects = alloc::vec::Vec::new();
+    for _ in 0..capacity {
+        objects.push(heap.allocate(layout).unwrap());
+    }
+    assert_eq!(heap.allocate(layout), Err(AllocError::NoMemory));
+    let returned = objects.pop().unwrap();
+    // SAFETY: the last live slot is exclusively returned once.
+    unsafe { heap.deallocate(returned, size_class) };
+    assert_eq!(heap.allocate(layout).unwrap(), returned);
+    objects.push(returned);
+    for object in objects {
+        // SAFETY: every remaining object is live and returned exactly once.
+        unsafe { heap.deallocate(object, size_class) };
+    }
+    assert!(heap.take_empty_slab().is_some());
+}
+
+#[def_test]
+fn test_non_slab_layout_is_left_to_the_page_allocator() {
+    let mut heap = SlabHeap::new();
+    let large = Layout::from_size_align(8192, 4096).unwrap();
+    let aligned = Layout::from_size_align(32, 8192).unwrap();
+    assert_eq!(heap.allocate(large), Err(AllocError::InvalidInput));
+    assert_eq!(heap.allocate(aligned), Err(AllocError::InvalidInput));
 }

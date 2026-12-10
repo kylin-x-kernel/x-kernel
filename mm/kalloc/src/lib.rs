@@ -36,8 +36,8 @@ use memaddr::PAGE_SIZE_4K;
 use strum::VariantArray;
 const MIN_HEAP_SIZE: usize = 0x8000; // 32 K
 
-/// Keep medium-sized buffers in the byte heap so they can reuse memory already
-/// transferred from the page allocator instead of requiring a new high-order block.
+/// Region-based byte heaps retain medium buffers in their managed regions.
+#[cfg(not(feature = "slab"))]
 const LARGE_ALLOC_THRESHOLD_BYTES: usize = 1024 * 1024;
 
 fn pages_to_bytes(num_pages: usize) -> usize {
@@ -291,7 +291,8 @@ impl fmt::Debug for Usages {
 /// Slab builds add a per-CPU object cache in front of the byte allocator.
 pub struct GlobalAllocator {
     balloc: SpinNoIrq<DefaultByteAllocator>,
-    /// Whether the byte allocator already owns a bootstrap heap region.
+    /// Whether the region-based byte allocator owns a bootstrap heap region.
+    #[cfg(not(feature = "slab"))]
     heap_ready: AtomicBool,
     /// Whether the page allocator has at least one usable memory region.
     page_ready: AtomicBool,
@@ -309,6 +310,7 @@ impl GlobalAllocator {
     pub const fn new() -> Self {
         Self {
             balloc: SpinNoIrq::new(DefaultByteAllocator::new()),
+            #[cfg(not(feature = "slab"))]
             heap_ready: AtomicBool::new(false),
             page_ready: AtomicBool::new(false),
             palloc: SpinNoIrq::new(BuddyPageAllocator::new()),
@@ -328,23 +330,24 @@ impl GlobalAllocator {
         }
     }
 
-    /// Initializes the allocator with the given region.
+    /// Initializes page inventory from a mapped, exclusive memory region.
     ///
-    /// This is the legacy "initialize both page allocator and byte allocator"
-    /// entry used by paths that already have a stable runtime memory region.
+    /// Region-based byte heaps also acquire their bootstrap backing here. Slab
+    /// caches remain empty until their first object allocation requests pages.
     pub fn init(&self, va: usize, size: usize) {
         assert!(size > MIN_HEAP_SIZE);
         self.init_or_extend_page_allocator(va, size)
             .expect("failed to initialize page allocator");
+        #[cfg(not(feature = "slab"))]
         self.bootstrap_heap_if_needed()
             .expect("failed to initialize heap memory");
     }
 
     /// Initialize or extend only the backing page allocator.
     ///
-    /// The byte allocator is bootstrapped lazily when memory is later added or
-    /// a byte allocation needs it. `va..va + size` must be a mapped, writable,
-    /// exclusive region that does not overlap an existing allocator region.
+    /// Slabs acquire backing on demand; region-based byte heaps bootstrap when
+    /// memory is later added or a byte allocation needs it. `va..va + size` must
+    /// be mapped, writable, exclusive and disjoint from registered regions.
     pub fn init_page_allocator(&self, va: usize, size: usize) {
         self.init_or_extend_page_allocator(va, size)
             .expect("failed to initialize page allocator");
@@ -361,41 +364,41 @@ impl GlobalAllocator {
     pub fn add_memory(&self, va: usize, size: usize) -> AllocResult {
         self.init_or_extend_page_allocator(va, size)?;
 
+        #[cfg(not(feature = "slab"))]
         if !self.heap_ready.load(Ordering::Acquire) {
             self.bootstrap_heap_if_needed()?;
         }
         Ok(())
     }
 
-    /// Allocate arbitrary number of bytes. Returns the left bound of the
-    /// allocated region.
+    /// Allocates bytes through the configured heap strategy.
     ///
-    /// It firstly tries to allocate from the byte allocator. If there is no
-    /// memory, it asks the page allocator for more memory and adds it to the
-    /// byte allocator.
-    ///
-    /// Large allocations (over `LARGE_ALLOC_THRESHOLD_BYTES`) bypass the byte allocator
-    /// to avoid fragmenting the slab heap and are served directly from the
-    /// page allocator.
+    /// Slab builds serve supported size classes through object caches and send
+    /// all other layouts directly to the page allocator. Region-based byte heaps
+    /// retain their existing growth policy and large-allocation threshold.
     pub fn alloc(&self, layout: Layout) -> AllocResult<NonNull<u8>> {
-        // Large allocations: go directly to the page allocator.
-        if layout.size() > LARGE_ALLOC_THRESHOLD_BYTES {
-            return self.large_alloc(layout);
-        }
-
         #[cfg(feature = "slab")]
-        if let Some(size_class) = alloc_engine::SizeClass::from_layout(layout) {
+        {
+            let Some(size_class) = alloc_engine::SizeClass::from_layout(layout) else {
+                return self.large_alloc(layout);
+            };
             let object = self.alloc_from_percpu_slab(size_class)?;
             self.record_usage_alloc(UsageKind::RustHeap, layout.size());
-            return Ok(object);
+            Ok(object)
         }
-
-        let object = self.alloc_from_byte_allocator(layout)?;
-        self.record_usage_alloc(UsageKind::RustHeap, layout.size());
-        Ok(object)
+        #[cfg(not(feature = "slab"))]
+        {
+            if layout.size() > LARGE_ALLOC_THRESHOLD_BYTES {
+                return self.large_alloc(layout);
+            }
+            let object = self.alloc_from_byte_allocator(layout)?;
+            self.record_usage_alloc(UsageKind::RustHeap, layout.size());
+            Ok(object)
+        }
     }
 
-    /// Allocate through the globally locked byte allocator.
+    /// Allocate through the globally locked region-based byte allocator.
+    #[cfg(not(feature = "slab"))]
     fn alloc_from_byte_allocator(&self, layout: Layout) -> AllocResult<NonNull<u8>> {
         let mut balloc = self.balloc.lock();
         loop {
@@ -421,28 +424,46 @@ impl GlobalAllocator {
             return Ok(object);
         }
 
-        let class_size = size_class.size();
-        let layout = Layout::from_size_align(class_size, class_size)
-            .expect("slab size classes must be powers of two");
         let mut balloc = self.balloc.lock();
         loop {
-            if self.heap_ready.load(Ordering::Acquire) {
-                // SAFETY: `balloc` is the exclusively locked central slab
-                // allocator, `local_owner` protects this CPU's cache, and no
-                // object provenance is consumed by refill.
-                let refilled =
-                    unsafe { slab_cache::refill_cache(&mut local_owner, size_class, &mut *balloc) };
-                if let Ok(object) = refilled {
-                    return Ok(object);
-                }
+            // SAFETY: balloc is this singleton's central slab allocator,
+            // local_owner excludes same-CPU cache re-entry, and refill borrows
+            // only live objects while keeping cached ones allocated centrally.
+            let refilled =
+                unsafe { slab_cache::refill_cache(&mut local_owner, size_class, &mut *balloc) };
+            if let Ok(object) = refilled {
+                return Ok(object);
             }
 
-            self.grow_byte_allocator(&mut balloc, layout)?;
+            let pages = size_class.slab_pages(PAGE_SIZE_4K);
+            let bytes = pages * PAGE_SIZE_4K;
+            let base = self.alloc_pages(pages, bytes, UsageKind::RustHeap)?;
+            // SAFETY: the page allocator supplies exclusive, permanently mapped
+            // backing aligned to the complete slab block. The central lock
+            // serializes registration and all later slab/object transitions.
+            if let Err(error) = unsafe { balloc.add_slab(size_class, base, bytes) } {
+                self.release_pages_to_inventory(base, pages);
+                return Err(error);
+            }
+        }
+    }
+
+    /// Returns detached empty slabs after releasing the central slab lock.
+    #[cfg(feature = "slab")]
+    fn release_empty_slabs(&self) {
+        loop {
+            let Some(slab) = self.balloc.lock().take_empty_slab() else {
+                return;
+            };
+            // Object-cache ownership has already returned to the central slab.
+            // Detachment removed every list reference before page reuse.
+            self.release_pages_to_inventory(slab.start.as_usize(), slab.size() / PAGE_SIZE_4K);
         }
     }
 
     /// Add one region to the byte allocator, reducing the request under
     /// pressure until the minimum useful region size is reached.
+    #[cfg(not(feature = "slab"))]
     fn grow_byte_allocator(
         &self,
         balloc: &mut DefaultByteAllocator,
@@ -522,33 +543,37 @@ impl GlobalAllocator {
     ///
     /// [`alloc`]: GlobalAllocator::alloc
     pub fn dealloc(&self, ptr: NonNull<u8>, layout: Layout) {
-        // Large allocations bypassed the byte allocator.
-        if layout.size() > LARGE_ALLOC_THRESHOLD_BYTES {
-            let pages = layout.size().div_ceil(PAGE_SIZE_4K);
-            // dealloc_pages handles usages tracking internally.
-            self.dealloc_pages(ptr.as_ptr() as usize, pages, UsageKind::RustHeap);
-        } else {
-            self.record_usage_dealloc(UsageKind::RustHeap, layout.size());
-
-            #[cfg(feature = "slab")]
+        #[cfg(feature = "slab")]
+        {
             if let Some(size_class) = alloc_engine::SizeClass::from_layout(layout) {
+                self.record_usage_dealloc(UsageKind::RustHeap, layout.size());
                 let mut local_owner = AllocLocalOwner::acquire();
-                // SAFETY: every eligible allocation is obtained from the
-                // central allocator with this class's canonical layout. Local
-                // IRQs stay disabled until the cache operation completes.
+                // SAFETY: this object was allocated with the class's canonical
+                // layout. The owner excludes local cache access until transfer.
                 if unsafe { slab_cache::try_free(&mut local_owner, size_class, ptr) } {
                     return;
                 }
-
                 let mut balloc = self.balloc.lock();
-                // SAFETY: the pointer has the canonical class provenance
-                // described above, local IRQs remain disabled, and `balloc`
-                // is the exclusively locked central allocator.
+                // SAFETY: this originating allocator and the current CPU cache
+                // exclusively own all objects drained with the canonical layout.
                 unsafe { slab_cache::drain_cache(&mut local_owner, size_class, &mut *balloc, ptr) };
-                return;
+                drop(balloc);
+                drop(local_owner);
+                self.release_empty_slabs();
+            } else {
+                let pages = layout.size().div_ceil(PAGE_SIZE_4K);
+                self.dealloc_pages(ptr.as_ptr() as usize, pages, UsageKind::RustHeap);
             }
-
-            self.balloc.lock().deallocate(ptr, layout);
+        }
+        #[cfg(not(feature = "slab"))]
+        {
+            if layout.size() > LARGE_ALLOC_THRESHOLD_BYTES {
+                let pages = layout.size().div_ceil(PAGE_SIZE_4K);
+                self.dealloc_pages(ptr.as_ptr() as usize, pages, UsageKind::RustHeap);
+            } else {
+                self.record_usage_dealloc(UsageKind::RustHeap, layout.size());
+                self.balloc.lock().deallocate(ptr, layout);
+            }
         }
     }
 
@@ -735,6 +760,7 @@ impl GlobalAllocator {
         Ok(())
     }
 
+    #[cfg(not(feature = "slab"))]
     fn bootstrap_heap_if_needed(&self) -> AllocResult {
         if self.heap_ready.load(Ordering::Acquire) {
             return Ok(());

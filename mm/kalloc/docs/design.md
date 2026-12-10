@@ -30,7 +30,8 @@ alignment, DMA address restrictions and multi-CPU hot paths, so `kalloc` uses a 
 two levels, pages and slab objects:
 
 - `BuddyPageAllocator<4096>` is the final owner of all ordinary memory regions;
-- the byte allocator selected by Kconfig manages heap regions obtained from the page allocator;
+- under the slab configuration, the central slab allocator manages slab pages and object state;
+- buddy/TLSF byte allocators manage heap regions obtained from the page allocator;
 - the page-level PCP caches commonly used contiguous blocks of 1–4 pages;
 - under the slab configuration, the per-CPU object cache caches objects of 8–2048 bytes.
 
@@ -113,7 +114,7 @@ Other optional capabilities:
               v                                               v
  SpinNoIrq<DefaultByteAllocator>                 SpinNoIrq<BuddyPageAllocator>
               |                                               ^
-              | heap growth                                   |
+              | slab backing / region growth                 |
               +-----------------------------------------------+
 
 Other paths:
@@ -134,65 +135,52 @@ The main state of `GlobalAllocator` is:
 |------|----------|------|
 | `balloc` | `SpinNoIrq` | The central byte allocator of the current configuration |
 | `palloc` | `SpinNoIrq` | 4 KiB page buddy |
-| `heap_ready` | `AtomicBool` | Whether the byte allocator has obtained its first heap region |
+| `heap_ready` (non-slab) | `AtomicBool` | Whether the region byte heap has obtained its first backing |
 | `page_ready` | `AtomicBool` | Whether the page allocator has obtained at least one region |
 | per-CPU usage counters | Two cumulative atomics per CPU, per `UsageKind` | caller-live diagnostic counters |
 
 ## Initialization State
 
-The allocator has only one-way state transitions and does not support runtime teardown:
+Every configuration first publishes `PageReady`, transferring the boot RAM
+inventory to the public page allocator. Slab caches start without backing and
+acquire a block only when a class first needs objects. Slab builds have no
+`heap_ready` state or reserved bootstrap heap. Buddy/TLSF heaps retain their
+32 KiB minimum bootstrap and transition to `HeapReady`.
 
-```text
-Empty
-  |
-  | init_page_allocator(), or the first phase of global_init()
-  v
-PageReady
-  |
-  | bootstrap_heap_if_needed(), first byte allocation,
-  | or the second phase of global_init()
-  v
-HeapReady
-
-PageReady / HeapReady -- add_memory() --> extends palloc; from PageReady it also bootstraps the byte heap (-> HeapReady)
-```
-
-The actual boot path is executed by `kruntime` in the following order:
-
-1. Initialize the per-CPU storage of the primary CPU;
-2. Initialize the memory map and enumerate the regions marked `FREE`;
-3. The first region initializes the page allocator through `global_init()`, and at least
-   `MIN_HEAP_SIZE` (32 KiB) is taken from it as the first byte heap;
-4. Subsequent regions are added to the page allocator through `global_add_memory()`;
-5. Each AP installs its own per-CPU register before entering ordinary kernel code.
-
-`init_page_allocator()` supports a path that publishes only the page allocator and establishes the byte heap lazily later.
-`page_ready` and `heap_ready` publish state with Release/Acquire; the addition of memory regions and allocator
-metadata mutation are still serialized by the corresponding locks. The initialization calls themselves rely on the boot flow executing serially.
+Boot initializes primary CPU storage, mappings and physical page metadata before
+handing remaining free regions to the allocator. `global_add_memory()` extends
+the same page inventory; each AP installs its per-CPU register before ordinary
+kernel code. Ready atomics publish state with Release/Acquire, allocator locks
+serialize mutations, and region initialization remains a serialized boot action.
 
 ## Core Algorithm Flow
 
 ### Rust heap / byte allocation
 
-`GlobalAllocator::alloc(layout)` routes in the following order:
+Slab builds route layouts accepted by `SizeClass::from_layout()` through the
+current CPU's 8–2048-byte object cache. Larger sizes or alignments go directly
+to the public page allocator, with usage accounted by page count. Allocation
+and deallocation use the same layout classification, including small requests
+with alignment beyond the largest class.
 
-1. When `layout.size() > LARGE_ALLOC_THRESHOLD_BYTES` (currently 1 MiB), page
-   allocation is performed directly, to avoid very large objects fragmenting the byte heap; usage is counted by the actual number of pages. Smaller mid-sized
-   buffers stay in the byte heap, to reuse backing memory that has already been transferred from the page allocator and to reduce
-   pressure on high-order contiguous blocks of the global buddy.
-2. Under the slab configuration, if `SizeClass::from_layout()` accepts the layout, the slab object cache of the current CPU
-   is accessed first.
-3. Other small requests go to the `DefaultByteAllocator` protected by `balloc`.
-4. When the central byte allocator cannot satisfy the request, a new region is obtained from `palloc`, added to the byte heap,
-   and the request is retried.
+The central `SlabByteAllocator` owns page-resident slab descriptors, per-slab
+object freelists, class non-full lists and an empty-slab reclaim list. If CPU
+cache refill needs more objects, `kalloc` obtains the class's complete aligned
+page block and registers it with `add_slab` under the central lock. Slab state
+and page lifetime belong to the slab allocator; `kalloc` supplies page allocation
+and synchronization, without recursively allocating Rust bookkeeping.
 
-The first establishment of the byte heap uses at least 32 KiB. Subsequent growth requests take the current total heap size and this layout into account,
-and choose a power-of-two size; when page allocation fails, the size is halved step by step until one page or the
-smallest region that can hold the layout. Backing regions already obtained by the byte heap are not proactively returned to the page allocator.
+A free first transfers ownership to the current CPU cache. A bounded drain
+returns objects to the central slab; a slab becomes empty only after every
+borrowed object has returned. `kalloc` drops the central lock and local owner,
+detaches empty slabs through `take_empty_slab`, and returns complete blocks to
+the public page inventory. CPU-cached objects remain allocated centrally and
+prevent premature backing reclamation.
 
-Deallocation must carry the pointer and layout of the original allocation. Large objects over 1 MiB are returned to the page
-allocator; slab-cache-eligible objects first go into the current CPU cache; other objects are returned to the central byte
-allocator.
+Buddy/TLSF builds retain their region-based byte heaps: requests over 1 MiB go
+directly to pages; smaller requests use the central byte heap. Bootstrap uses
+at least 32 KiB; growth chooses a power-of-two region and progressively reduces
+it on allocation failure. Those region heaps do not proactively return backing.
 
 ### Contiguous-page allocation
 
@@ -257,6 +245,8 @@ each call the central allocator at most 32 times.
 | 1024 | 8 | 15 |
 | 2048 | 4 | 7 |
 
+A slab descriptor counts all borrowed objects, including those retained in CPU
+caches. Only returning those objects through drain can make the slab empty.
 Objects in the cache are still regarded as allocated by the central `SlabByteAllocator`. This ownership choice avoids
 modifying the central freelist on every fast-path free, but it means that the central `used_bytes()` includes objects that the caller has already
 freed into the per-CPU cache.
@@ -356,12 +346,15 @@ and this crate no longer needs to maintain its correctness and performance.
 | Global page buddy | `SpinNoIrq` | Page slow path, DMA and address-specified requests are serialized |
 | Current CPU PCP | local IRQ off + current-CPU access | Remote mutation is not allowed |
 | Current CPU slab cache | local IRQ off + current-CPU access | A cache hit does not take the `balloc` lock |
-| `page_ready` / `heap_ready` | Acquire/Release atomics | Publish the initialization state; the initialization flow still requires serialization |
+| `page_ready` / non-slab `heap_ready` | Acquire/Release atomics | Publish the initialization state; the initialization flow still requires serialization |
 | Each usage | current-CPU cumulative atomics; free Release / snapshot Acquire | Supports cross-CPU free, provides diagnostic values only |
 | tracking state | `SpinNoIrq` + per-CPU recursion guard | `tracking` feature only |
 
-When the byte heap grows, it is allowed to enter page allocation while holding `balloc`, forming the lock order `balloc -> palloc`. No other path may acquire `balloc` while holding `palloc`; bootstrap releases the page lock first,
-and then initializes the byte allocator. Usage accounting introduces no additional allocator lock order.
+Slab page supply and region-heap growth may enter page allocation while holding
+`balloc`, preserving the lock order `balloc -> palloc`. No path may acquire
+`balloc` while holding `palloc`. Empty slabs are detached before page release,
+which runs without the central lock. Region bootstrap releases the page lock
+before initializing its byte allocator. Usage adds no allocator lock order.
 
 ## Design decisions
 
@@ -395,7 +388,8 @@ immediate check on the deallocation hot path to a check performed when `usages()
 - `GLOBAL_ALLOCATOR`, the central allocator, per-CPU caches, and tracking state have static lifetime
   and are not dropped before shutdown.
 - Boot memory regions added to the page allocator are transferred to `kalloc` permanently; removing a region is not supported.
-- Heap regions the byte allocator obtains from the page allocator are not returned as a whole at runtime.
+- Empty slab backing can return to public page inventory after all object ownership and list membership end.
+- Buddy/TLSF heap regions are not returned as a whole at runtime.
 - PCP and slab caches return memory in batches when they reach their respective watermarks, but there is no shutdown, CPU-offline, or global
   pressure flush.
 - Raw page API callers explicitly pair deallocation; PageRef performs final
@@ -511,3 +505,17 @@ global `alloc_zeroed` path and exact zeroed page allocation. On AArch64 it may
 use `DC ZVA` when the requested range contains a complete aligned cache block;
 the unaligned prefix and tail use bounded byte stores. The helper never widens
 stores beyond the caller's allocation.
+
+## Slab page supply and reclamation
+
+Slab caches have no private buddy or page inventory. Each class has fixed
+1/2/4-page geometry, a header outside the aligned object slots, and non-full/empty
+membership managed by the slab allocator. `kalloc` translates an object shortage
+into a public page request and returns detached empty slabs after releasing the
+central lock. Detachment yields a `VirtAddrRange`; its start and byte size
+determine the original page block to return. `used_bytes` includes CPU-cached objects; usable object capacity
+excludes headers and padding. Full backing size is tracked separately.
+
+This stage retains bounded per-CPU object caches. Per-node partial lists,
+CPU-local current slabs, pressure-driven CPU-cache draining, variable-order
+fallback and descriptors stored in physical PageMeta are later extensions.
