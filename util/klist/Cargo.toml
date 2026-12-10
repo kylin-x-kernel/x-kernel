@@ -1,0 +1,19 @@
+[package]
+name = "klist"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "System-wide intrusive-list base: one name, two shapes"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords = ["linked-list", "roster", "no-std"]
+categories = ["no-std", "os"]
+
+[dependencies]
+intrusive-collections.workspace = true
+kspin.workspace = true
+
+[lints]
+workspace = true

@@ -4,6 +4,7 @@ members = [
     "arch/kcpu_slot",
     "util/kxarray",
     "util/krcu-list",
+    "util/klist",
     "util/kiface/crates/task-api",
     "util/kiface/crates/mm-api",
     "util/kiface/crates/logging-api",

@@ -2987,6 +2987,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "klist"
+version = "0.3.0-rc1"
+dependencies = [
+ "intrusive-collections",
+ "kspin",
+]
+
+[[package]]
 name = "klockstat"
 version = "0.3.0-rc1"
 dependencies = [
