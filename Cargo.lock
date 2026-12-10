@@ -2325,6 +2325,14 @@ name = "kbuild_config"
 version = "0.3.0-rc1"
 
 [[package]]
+name = "kbus"
+version = "0.3.0-rc1"
+dependencies = [
+ "intrusive-collections",
+ "kspin",
+]
+
+[[package]]
 name = "kcgroup"
 version = "0.3.0-rc1"
 dependencies = [
@@ -2518,6 +2526,10 @@ dependencies = [
  "memaddr",
  "unittest",
 ]
+
+[[package]]
+name = "kdriver"
+version = "0.3.0-rc1"
 
 [[package]]
 name = "keccak"

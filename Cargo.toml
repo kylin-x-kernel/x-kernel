@@ -14,6 +14,8 @@ members = [
     "util/kiface/crates/power-api",
     "util/kiface/crates/task-wait-api",
     "core/kpm",
+    "drivers/base/kbus",
+    "drivers/base/kdriver",
     "drivers/base/pci",
     "drivers/firmware/fwnode",
     # kernel entry
