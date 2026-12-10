@@ -54,9 +54,10 @@ Load only the files relevant to the change:
 - `error-handling-and-logging.md`
 - `performance-and-resources.md`
 - `git-and-testing.md`
+- `unit-test-authoring.md`
 - `assembly.md`
 
-Treat `git-and-testing.md` and `assembly.md`
+Treat `git-and-testing.md`, `unit-test-authoring.md` and `assembly.md`
 as extension topics.
 For ordinary Rust code changes,
 the core topic files above them are the primary path.
