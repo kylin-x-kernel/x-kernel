@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Resident page identities and the reference-state protocol used by page owners.
+//! Resident page identities, buddy-head membership and page-owner references.
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
@@ -40,7 +40,8 @@ pub enum UsageKind {
 /// Identity survives allocation and release of its page contents. Optional
 /// lifetime references coexist with raw allocator protocols. Head offsets and
 /// allocation order describe the current reference-owned group. Neither lookup nor
-/// an Unreferenced snapshot grants ownership. Representation remains private.
+/// a buddy-head or Unreferenced snapshot grants ownership. Representation remains
+/// private.
 pub struct PageMeta {
     references: AtomicUsize,
     user_mappings: AtomicUsize,
@@ -49,14 +50,15 @@ pub struct PageMeta {
     /// 65535 tail pages, which exceeds the allocator's supported order.
     head_offset_pages: AtomicU16,
     usage_kind: AtomicU8,
-    /// Allocation order in the low 7 bits; bit 7 is the permanent flag.
+    /// Reference order in bits 0..=5, buddy head in bit 6, permanent in bit 7.
     allocation_order_and_flags: AtomicU8,
     /// Owning memory cgroup. The full 32-bit id is retained so a valid cgroup
     /// cannot alias the root or another live cgroup.
     memcg: AtomicU32,
 }
 
-const ALLOCATION_ORDER_MASK: u8 = (1 << 7) - 1;
+const ALLOCATION_ORDER_MASK: u8 = (1 << 6) - 1;
+const BUDDY_FREE_HEAD_FLAG: u8 = 1 << 6;
 const PERMANENT_FLAG: u8 = 1 << 7;
 
 impl PageMeta {
@@ -108,6 +110,36 @@ impl PageMeta {
         self.allocation_order_and_flags.load(Ordering::Relaxed) & PERMANENT_FLAG != 0
     }
 
+    /// Reports whether the owning physical-page buddy has marked this page as a free head.
+    ///
+    /// The owning buddy's lock must remain held when using this flag to access an
+    /// in-page free node. An unlocked observation grants no ownership or content
+    /// access. Interior free pages and pages held outside this buddy are not
+    /// marked. The free block's order remains in the allocator's free node.
+    pub fn is_buddy_free_head(&self) -> bool {
+        self.allocation_order_and_flags.load(Ordering::Relaxed) & BUDDY_FREE_HEAD_FLAG != 0
+    }
+
+    /// Records physical buddy free-head membership without changing reference geometry.
+    ///
+    /// # Safety
+    /// The caller must hold the owning physical buddy's lock or have exclusive
+    /// access during initialization or teardown. Setting the flag requires an
+    /// exclusively owned, non-permanent free block with no reference holders;
+    /// initialize and link its free node before setting it. Clear the flag before
+    /// exposing the block to another owner or invalidating its free node. Restore
+    /// consistency between the flag and free list before releasing exclusive access.
+    pub unsafe fn set_buddy_free_head(&self, is_free_head: bool) {
+        let state = self.allocation_order_and_flags.load(Ordering::Relaxed);
+        let state = if is_free_head {
+            state | BUDDY_FREE_HEAD_FLAG
+        } else {
+            state & !BUDDY_FREE_HEAD_FLAG
+        };
+        self.allocation_order_and_flags
+            .store(state, Ordering::Relaxed);
+    }
+
     /// Records the memory cgroup that owns this page's charge.
     ///
     /// The allocator's exclusive ownership of a fresh page serializes this
@@ -126,12 +158,16 @@ impl PageMeta {
         self.allocation_order_and_flags.load(Ordering::Relaxed) & ALLOCATION_ORDER_MASK
     }
 
-    /// Records the allocation order. Callers own exclusivity of the head page.
-    pub fn set_allocation_order(&self, order: u8) {
+    /// Records the reference allocation order, preserving buddy and permanent flags.
+    ///
+    /// Callers own exclusivity of the head page and exclude buddy state changes.
+    /// The order must fit in six bits; it is not the order of a free buddy block.
+    pub(crate) fn set_allocation_order(&self, order: u8) {
         debug_assert!(order <= ALLOCATION_ORDER_MASK);
-        let flags = self.allocation_order_and_flags.load(Ordering::Relaxed) & PERMANENT_FLAG;
+        let flags =
+            self.allocation_order_and_flags.load(Ordering::Relaxed) & !ALLOCATION_ORDER_MASK;
         self.allocation_order_and_flags
-            .store(flags | order, Ordering::Relaxed);
+            .store(flags | (order & ALLOCATION_ORDER_MASK), Ordering::Relaxed);
     }
 
     /// Returns the allocation class recorded for this page incarnation.
@@ -213,8 +249,8 @@ impl PageMeta {
     /// Starts reference tracking for one exclusively allocated base page.
     ///
     /// # Errors
-    /// Returns InvalidState if reference tracking or a permanent reservation
-    /// already exists. The counter is unchanged on failure.
+    /// Returns InvalidState if buddy membership, reference tracking or a permanent
+    /// reservation already exists. The counter is unchanged on failure.
     ///
     /// # Safety
     /// The caller exclusively owns a newly allocated page described by self,
@@ -243,8 +279,9 @@ impl PageMeta {
         // and the Release count reset in finish_retirement. These Acquire loads
         // do not acquire ownership or form an atomic snapshot. The caller owns
         // exclusive unpublished backing, so no geometry writer can race the
-        // Relaxed order check after inventory handoff.
+        // Relaxed order and buddy-head checks after inventory handoff.
         !self.is_permanent()
+            && !self.is_buddy_free_head()
             && self.head_offset_pages.load(Ordering::Acquire) == 0
             && self.references.load(Ordering::Acquire) == 0
             && self.allocation_order() == 0

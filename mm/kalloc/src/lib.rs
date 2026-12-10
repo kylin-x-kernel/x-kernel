@@ -50,6 +50,7 @@ fn kernel_virt_to_phys(vaddr: usize) -> usize {
     v2p(vaddr)
 }
 
+unittest::path_mod_test!(mod buddy_metadata_tests, "../ut-tests/buddy_metadata.rs");
 mod page;
 mod pcp;
 #[cfg(feature = "slab")]
@@ -307,6 +308,8 @@ impl Default for GlobalAllocator {
 
 impl GlobalAllocator {
     /// Creates an empty [`GlobalAllocator`].
+    ///
+    /// Region registration requires boot-published resident page metadata.
     pub const fn new() -> Self {
         Self {
             balloc: SpinNoIrq::new(DefaultByteAllocator::new()),
@@ -789,7 +792,8 @@ impl GlobalAllocator {
 
     /// Returns the total number of allocatable pages managed by the page allocator.
     ///
-    /// The total excludes allocator metadata such as the buddy free-head bitmap.
+    /// Metadata backing is reserved before registration. The buddy does not
+    /// reserve additional pages from the supplied inventory.
     pub fn total_pages(&self) -> usize {
         self.palloc.lock().total_pages()
     }

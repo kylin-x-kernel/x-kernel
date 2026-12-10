@@ -2,7 +2,7 @@
 
 ## Test Probe Boundary
 
-The audit scope includes guest fixtures in `ut-tests/lib.rs`, `ut-tests/pcp.rs`,
+The audit scope includes guest fixtures in `ut-tests/lib.rs`, `ut-tests/pcp.rs`, `ut-tests/buddy_metadata.rs`,
 `ut-tests/slab_cache.rs`, and `ut-tests/tracking.rs`, mounted in their original
 modules under `cfg(unittest)`. The slab and tracking feature gates are unchanged;
 test extraction does not change allocation ownership or unsafe invariants.
@@ -55,6 +55,11 @@ boot memory map / kernel callers / C components / DMA users
    NMIs do not enter the allocator.
 5. The DMA caller hands the returned DMA range only to devices permitted to access that region, and the upper layer handles page attributes,
    share/unshare, and device synchronization.
+6. For the global physical buddy, boot publishes kernel-lifetime resident PageMeta
+   coverage before region registration. Its direct mapping gives distinct,
+   contiguous PFNs for those virtual pages. Each registered inventory exclusively owns its
+   head flags in the single boot-published table. No nested inventory may alias
+   another allocator's registered physical pages.
 
 `kalloc` does not verify whether an arbitrary address actually belongs to some allocator, and does not keep per-allocation metadata sufficient to
 detect all wrong-layout frees, double frees, or cross-allocator frees in production.
@@ -151,6 +156,25 @@ Main operations: obtain a shared reference to the per-CPU usage slot through `kc
 
 Relied-on invariants: while the current-CPU area is resolved, `NoPreempt` pins the executing CPU; an unpublished area is skipped (early-boot accounting is dropped, and `usage_snapshot()` skips it) rather than assumed initialized; `usage_snapshot()` iterates CPU indexes below `kbuild_config::NR_CPUS`; areas are published monotonically and never unpublished; all concurrent access goes through atomic fields and shared references, and the runtime does not concurrently reset per-CPU areas.
 
+### U-06: Physical buddy registration and resident metadata
+
+The unsafe boundary is `BuddyAllocator::add_region` in `alloc-engine`;
+`BuddyPageAllocator::add_region` supplies the validated direct mapping. All
+metadata queries resolve through the single boot-published PageMeta service. No `kalloc` callback or metadata provider is
+installed. Missing boot metadata returns `NotInitialized`. The buddy rejects
+uncovered, permanent, referenced or already-marked pages before writes.
+
+The owning `palloc` lock serializes direct PageMeta accesses with node/list
+changes. Node publication precedes flag setting, and removal clears flags before
+reuse. Flags certify heads only; order is read from the mapped free node after
+membership validation. All inventory arithmetic uses PA, not mapping addresses.
+PageMeta reference geometry and buddy flags share a byte, so allocator ownership
+must exclude reference writers as well as concurrent buddy operations.
+
+Boot publication makes metadata backing permanently resident. Allocators and
+regions retain no table reference or override. Reset/drop clears flags without
+reading or writing payload, and does not affect the global table's lifetime.
+
 ## Memory Safety Invariants
 
 The following conditions must always hold:
@@ -174,6 +198,9 @@ The following conditions must always hold:
    Content permissions and business byte lengths require separate contracts.
 9. A usage slot is updated only through atomic shared access; the per-CPU area must not be
    re-initialized while accounting is running.
+10. A PageMeta buddy-head bit corresponds only to a node on the global physical
+    buddy's free list. PCP entries and heap backing retain clear outer bits;
+    every node/list/flag transition stays within one `palloc` critical section.
 11. usage/tracking metadata is diagnostic information only and must not be used to replace allocator provenance or
     ownership judgments.
 
@@ -183,6 +210,7 @@ The following conditions must always hold:
 |----------|----------|----------------|
 | `DefaultByteAllocator` | `balloc: SpinNoIrq<_>` | NMI reentrancy, incorrect raw pointer/layout |
 | `BuddyPageAllocator` | `palloc: SpinNoIrq<_>` | NMI reentrancy, incorrect region/page contract |
+| PageMeta central buddy-head flags | Same `palloc` critical section as free-list mutation | Unlocked snapshots grant no node access; nested/local allocator membership is independent |
 | PCP | local IRQ off + current-CPU storage | NMI, CPU offline/remote inspection |
 | slab object cache | local IRQ off + current-CPU storage | NMI, CPU offline/remote inspection |
 | ready flags | Release store / Acquire load | High-level protocol errors from concurrent duplicate initialization |
@@ -206,7 +234,7 @@ concurrent `global_init()` / `add_memory()` calls into a safe region initializat
 
 | ID | Threat description | Impact level | Trigger condition | Mitigation |
 |------|----------|----------|----------|----------|
-| T-01 | An invalid, overlapping or reserved memory region is added to the allocator | High | boot memory classification, `p2v` or a caller argument is wrong | `kruntime` passes only regions marked `FREE`; the underlying buddy checks page alignment, minimum size and internal region overlap. Mapping validity, external ownership and endpoint ranges are still guaranteed by the boot boundary |
+| T-01 | An invalid, overlapping or reserved memory region is added to the allocator | High | boot memory classification, `p2v` or a caller argument is wrong | Boot supplies only remaining `FREE` RAM after PageMeta reservation; buddy checks geometry/overlap, and the global adapter validates every descriptor and clear bit before any writes. Mapping validity and exclusive raw ownership remain boot obligations |
 | T-02 | Wrong layout, page count, double free or cross-allocator free corrupts a freelist | High | A kernel caller violates the allocation/deallocation pairing | API rustdoc and RAII `PageRef` constrain normal paths; aggregate usage underflow detects some accounting errors. Immediate, complete provenance validation is absent, so the residual risk remains high. |
 | T-03 | A slab intrusive link is written out of bounds, inserted twice or modified concurrently | High | stale alias, wrong size class, double free, NMI reentry | The canonical layout, the compile-time link-size check, the local IRQ guard and the central lock protect the normal path; NMI and forged pointers are explicitly unsupported |
 | T-04 | The PCP stores a wrong page address or page count, then allocates twice or merges wrongly | High | The caller frees with a wrong `num_pages`, or the CPU-local concurrency constraint is broken | The fixed 1–4 page cache types and `split_to_chunks` keep the internal bookkeeping; input provenance is still guaranteed by the caller |
@@ -241,6 +269,9 @@ concurrent `global_init()` / `add_memory()` calls into a safe region initializat
   layout and central heap state and then calls `handle_alloc_error()`.
 - `global_init()`, `init_page_allocator()`, and some internal invariants use assert/expect; boot or
   allocator metadata errors are handled fail-fast, and the kernel does not attempt to keep running after such errors.
+- Global buddy registration rejects missing or conflicting resident metadata
+  before writing any head bit or free node; it does not fall back to a bitmap
+  when validation fails. Existing inventory is unchanged by a rejected add.
 - PCP and slab refill accept partial progress, to avoid discarding blocks/objects already obtained
   just because the batch target was not reached.
 - When the DMA32 check fails, the unqualified allocation is first returned to the buddy, and then an error is returned.
@@ -254,6 +285,10 @@ concurrent `global_init()` / `add_memory()` calls into a safe region initializat
 `total_pages()` reads the managed capacity only under the global page-allocator lock. It does not take the byte-heap lock,
 and it neither publishes nor releases pages. Using it for upper-layer filesystem quota does not constitute a physical-memory reservation; actual allocations
 can still fail, and the capacity value must not be treated as remaining memory or as an admission guarantee.
+PageMeta backing is deducted before the global buddy receives inventory; this
+buddy adds no second bitmap reservation. Guest metadata tests compare managed
+capacity with that handoff and check that allocated pages and free-block
+interiors retain clear head bits under the page-allocator lock.
 
 ## Privacy Analysis
 

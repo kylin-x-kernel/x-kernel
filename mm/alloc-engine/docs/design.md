@@ -2,7 +2,7 @@
 
 ## Test Layout
 
-Private allocator guest cases live in `ut-tests/` and are mounted with
+Byte-allocator and slab guest cases live in `ut-tests/` and are mounted with
 `unittest::path_mod_test!`, retaining allocator feature gates. Host integration
 tests remain in `tests/`; run `cargo test -p alloc-engine --features full
 --tests`. The guest runner does not replace these host stress tests.
@@ -29,60 +29,69 @@ TLB invalidation, page pinning and VMA/object lifetimes belong to higher MM laye
 
 ## State and representation
 
-Each `Region` owns per-order `intrusive_collections::LinkedList<FreeNodeAdapter>`
-lists and a `FreeHeadBitmap`. List elements are `UnsafeRef<FreeNode>` handles that
-own no storage; the free chunk itself holds the node. A set bit identifies an
-initialized free-block **head**, whose header carries its order and intrusive
-link. Allocated pages and interior pages of a free block have clear bits. Header contents alone never establish membership.
-Allocated backing may contain another allocator's metadata or arbitrary payload;
-its outer buddy head bit remains clear throughout that ownership interval.
+Each `Region` records physical bounds, a writable virtual mapping, free-page
+counts and per-order intrusive lists. It stores no metadata-table reference. Physical byte
+addresses drive alignment, splitting, buddy XOR and fixed-address allocation.
+Only conversion to/from a `FreeNode` pointer uses the region's virtual mapping.
+The mapping need not share the physical range's buddy-block alignment.
 
-Up to four machine words of bits are stored inline. Larger regions reserve a
-page-rounded prefix for one bit per registered page, before publishing any free
-blocks. There is no recursive heap allocation. With 4 KiB pages, a 1 GiB region
-reserves 32 KiB. `total_pages`, free/used counts and byte statistics exclude this
-prefix. Region-overlap checks include it; allocations cannot return it.
+List elements are non-owning `UnsafeRef<FreeNode>` handles. The free block holds
+its order and intrusive link. `Region::is_free` directly queries the head page's
+`PageMeta::is_buddy_free_head()` before reading that node's order. Allocated
+pages and interior pages of a free block have clear head flags. Node payload
+alone never establishes membership.
+
+There is no private bitmap, alternate head-storage backend or metadata callback
+provider. `add_region` requires the boot-published global table, validates every
+physical base page's coverage and unreferenced/clear state, and then publishes free
+nodes.
+All registered pages are allocatable; PageMeta backing is reserved separately
+before inventory handoff. Every query uses the global `page_meta::lookup` API.
+
+`BuddyPageAllocator` preserves the existing caller-facing linear-map address
+interface. It checks that a registration is a contiguous direct mapping,
+converts API inputs to PA, and converts allocation results back to VA.
+`new()` only constructs empty inventory; registration requires global metadata
+to be published first. No allocator or region selects or retains another table.
 
 ## Operations and complexity
 
-- Allocation removes a free block, clears its head bit and returns unused halves
-  through `push_free`. Each newly free half gets initialized links before its bit
-  is published.
-- Deallocation computes the buddy address at each order. `Region::is_free` checks
-  range, alignment and the bitmap before reading the header's order.
-  `remove_free` directly unlinks a matching buddy and clears its bit. At most
-  `MAX_ORDER` buddy probes are needed, regardless of the free-list lengths.
-- Fixed-address allocation checks aligned ancestors through the same membership
-  check and uses `split_towards` to return each unselected half exactly once.
-- Requests whose alignment exceeds their rounded allocation size retain the
-  existing list search. Region selection is bounded by `MAX_REGIONS`.
+- Allocation removes a free block, clears its head flag and returns unused
+  halves through `push_free`; nodes are initialized and linked before marking.
+- Deallocation computes physical buddies. A matching PageMeta head flag and
+  node order permit direct unlinking; at most one probe per order is needed.
+- Fixed-address allocation checks physical aligned ancestors and returns each
+  unselected half once through `split_towards`.
+- Requests with alignment larger than block size retain the per-order list
+  search. Region selection remains bounded by `MAX_REGIONS`.
+- Registration and retirement scan resident metadata. Neither adds a payload
+  scan or free-list scan to ordinary coalescing.
 
 ## Concurrency and lifecycle
 
-The implementation does not sleep, perform I/O or require a current task. It
-can initialize during early boot without a working heap, provided the supplied
-memory is already mapped. IRQ-context use depends on the caller's IRQ-safe
-serialization; concurrent or reentrant access to one instance is not permitted.
+The algorithm allocates no bookkeeping, sleeps nowhere and requires no current
+task. Its caller serializes operations, using the existing allocator lock for
+shared kernel inventory. The unsafe registration boundary carries exclusive
+physical ownership and the validity/lifetime of the writable mapping. Metadata
+coverage does not prove backing ownership or mapping correctness.
 
-All changes require exclusive allocator access. `kalloc` supplies its existing
-allocator lock; this implementation introduces neither a new lock nor a new
-cross-CPU ownership protocol. Intrusive nodes stay at their free chunk addresses
-until removal, and no reference to a node escapes an allocator operation.
+The boot-published directory and its backing remain resident for the kernel
+lifetime, independently of allocator construction or teardown. Reset/drop clears
+remaining head flags and uses `fast_clear` to forget list roots, without reading
+or writing free-page contents. It does not release backing. Raw allocations
+must retire before their backing or mapping is destroyed.
 
-A returned allocation may overwrite the old header after its bit has been
-cleared. `reset` and dropping the allocator discard bookkeeping; they do not
-release backing storage. Retiring a `Region` clears only its list headers
-(`Region::drop` calls `fast_clear` on each list); it never writes into caller
-memory, so a region can be retired after its pages have been handed back. The owner must first retire every allocation and then
-reclaim the original region, including its reserved bitmap prefix.
+## Validation
 
-## Verification
-
-Unit tests cover sequential, reverse and fixed-random frees, preservation of
-live page contents, recovery of maximal coalesced blocks, inline and reserved
-bitmaps, overlapping registration, non-power-of-two region edges, alignment,
-fixed-address splitting and reset. Timing and scaling measurements belong in
-external benchmarks, not timing assertions in unit tests.
+Host stress covers small/large and non-power-of-two regions, allocation/free
+permutations, fixed addresses, multiple regions and reset/re-registration.
+Host test binaries each publish one process-global PageMeta table and reserve
+disjoint synthetic physical ranges. They check full capacity, head/interior
+state, mixed-order coalescing, forged foreign payload isolation,
+rejection before mutation and teardown after payload poisoning. A mapping with
+one-page virtual displacement verifies that physical block alignment controls
+the algorithm. Pure buddy cases live in `tests/buddy_alloc.rs`; guest tests
+exercise the real global buddy and page-cache adapter without nested inventories.
 
 ## Slab page ownership and representation
 

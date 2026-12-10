@@ -83,3 +83,65 @@ fn memory_cgroup_ownership_is_stamped_and_taken_once() {
     assert_eq!(meta.memcg(), 0);
     assert_eq!(meta.take_memcg(), 0);
 }
+
+#[def_test]
+fn buddy_head_flag_preserves_order_and_descriptor_layout() {
+    let mut meta = PageMeta::new();
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(core::mem::size_of::<PageMeta>(), 24);
+    assert!(!meta.is_buddy_free_head());
+
+    meta.set_allocation_order(63);
+    // SAFETY: this isolated fixture models serialized free-head publication;
+    // there is no backing storage, free-list reader or reference owner.
+    unsafe { meta.set_buddy_free_head(true) };
+    assert!(meta.is_buddy_free_head());
+    assert_eq!(meta.allocation_order(), 63);
+    assert!(!meta.is_permanent());
+    assert_eq!(meta.reference_state(), ReferenceState::Unreferenced);
+
+    meta.set_allocation_order(20);
+    assert!(meta.is_buddy_free_head());
+    // SAFETY: the isolated fixture exclusively owns the modeled head and clears
+    // membership before modeling permanent reservation of the same descriptor.
+    unsafe { meta.set_buddy_free_head(false) };
+    assert!(!meta.is_buddy_free_head());
+    assert_eq!(meta.allocation_order(), 20);
+    meta.mark_permanent();
+    meta.set_allocation_order(63);
+    assert!(meta.is_permanent());
+    assert!(!meta.is_buddy_free_head());
+    assert_eq!(meta.allocation_order(), 63);
+}
+
+#[def_test]
+fn order_zero_buddy_head_requires_inventory_handoff_before_reference_admission() {
+    let meta = PageMeta::new();
+    // SAFETY: this isolated fixture models a central buddy head with exclusive
+    // access, no physical backing, no external readers and no reference owners.
+    unsafe { meta.set_buddy_free_head(true) };
+    assert_eq!(meta.allocation_order(), 0);
+    // SAFETY: the negative fixture has no actual storage users; admission must
+    // reject modeled buddy membership without starting a reference lifetime.
+    let result = unsafe { meta.claim_reference(UsageKind::Global) };
+    assert_eq!(result, Err(PageMetaError::InvalidState));
+    assert!(meta.is_buddy_free_head());
+    assert_eq!(meta.reference_state(), ReferenceState::Unreferenced);
+
+    // SAFETY: models the owning buddy removing the head before allocation;
+    // no free-list reader or competing metadata writer exists in this fixture.
+    unsafe { meta.set_buddy_free_head(false) };
+    // SAFETY: the fixture now models exclusive unpublished allocated backing.
+    unsafe { meta.claim_reference(UsageKind::Global) }.unwrap();
+    assert!(!meta.is_buddy_free_head());
+    assert_eq!(
+        meta.reference_state(),
+        ReferenceState::Referenced { references: 1 }
+    );
+    // SAFETY: consumes the fixture's only hold after all modeled use ends.
+    assert!(unsafe { meta.release_reference() });
+    // SAFETY: the true result above selected the unique retiring owner.
+    unsafe { meta.finish_retirement() };
+    assert!(!meta.is_buddy_free_head());
+    assert_eq!(meta.reference_state(), ReferenceState::Unreferenced);
+}

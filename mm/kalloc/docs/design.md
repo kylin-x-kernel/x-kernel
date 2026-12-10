@@ -60,6 +60,7 @@ mm/kalloc/
 │   └── tracking.rs     # Optional allocation tracking
 ├── ut-tests/
 │   ├── lib.rs
+│   ├── buddy_metadata.rs
 │   ├── pcp.rs
 │   ├── slab_cache.rs
 │   └── tracking.rs
@@ -138,6 +139,19 @@ The main state of `GlobalAllocator` is:
 | `heap_ready` (non-slab) | `AtomicBool` | Whether the region byte heap has obtained its first backing |
 | `page_ready` | `AtomicBool` | Whether the page allocator has obtained at least one region |
 | per-CPU usage counters | Two cumulative atomics per CPU, per `UsageKind` | caller-live diagnostic counters |
+
+The physical buddy reads and writes head flags through the boot-published global
+PageMeta service. Neither allocators nor regions store metadata-table references. `BuddyPageAllocator` converts the existing direct-map
+address interface to physical addresses at its boundary; it performs no callback
+routing. Order and links remain in the mapped free block. Physical bounds and
+alignment govern allocation, fixed addresses and coalescing.
+
+`GlobalAllocator::new()` constructs empty inventory. Region registration is
+permitted only after boot publishes the global PageMeta table. No constructor
+injects another table, no metadata lifetime parameter propagates into allocator
+types, and no private bitmap is retained. The `palloc` lock serializes node/list/flag changes. PCP entries
+have clear buddy-head flags until drained; reference admission and buddy ownership
+remain separate phases of the packed PageMeta byte.
 
 ## Initialization State
 
@@ -294,8 +308,9 @@ DMA and general kernel page allocation accounting.
 
 `used_bytes()` / `available_bytes()` present the view of the central byte allocator; `total_pages()` /
 `used_pages()` / `available_pages()` present the view of the global buddy. `total_pages()` returns the total
-number of allocatable pages under management (used plus free, excluding allocator metadata), for upper layers such as tmpfs to choose a default capacity;
-it is not the current free amount, and reading it neither reserves memory nor changes growth, allocation or reclaim policy. Byte heap backing, PCP blocks and per-CPU
+number of allocatable pages under management (used plus free), for upper layers such as tmpfs to choose a default capacity;
+boot has already removed PageMeta backing, and the global buddy reserves no additional bitmap pages.
+It is not the current free amount, and reading it neither reserves memory nor changes growth, allocation or reclaim policy. Byte heap backing, PCP blocks and per-CPU
 slab objects cause the expected differences between these central views and caller-live usage.
 
 ### Allocation tracking
@@ -519,3 +534,12 @@ excludes headers and padding. Full backing size is tracked separately.
 This stage retains bounded per-CPU object caches. Per-node partial lists,
 CPU-local current slabs, pressure-driven CPU-cache draining, variable-order
 fallback and descriptors stored in physical PageMeta are later extensions.
+
+## Global metadata test boundary
+
+Guest PCP refill and rounding checks borrow only the locked global buddy and
+return every page before releasing the lock. They do not construct nested page
+inventories. The former local-inventory exhaustion fixtures and runtime
+local-table/local-allocator handoff fixture are removed rather than adding a
+metadata override or exhausting kernel-global inventory for a test. Pure buddy
+algorithm cases run in the host process with one published table.

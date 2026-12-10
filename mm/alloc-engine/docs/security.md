@@ -2,81 +2,70 @@
 
 ## Trust boundary
 
-This allocator is an internal kernel mechanism. Callers must provide exclusively
-owned, writable, page-aligned memory with a stable mapping, and keep it alive
-until allocations and allocator bookkeeping are retired. The legacy integer
-address APIs do not establish these ownership or mapping facts themselves.
-Higher layers also ensure that stale translations or pinned users cannot access
-pages returned for reuse. These external obligations remain unchanged.
+`BuddyAllocator` manages exclusively owned physical inventory with caller-supplied
+writable mappings and resident PageMeta. Registration is unsafe: the caller
+establishes physical ownership, a one-to-one contiguous mapping and backing
+lifetime. Metadata identity comes only from the immutable boot-published global table,
+which remains resident through every allocator's lifetime.
+`BuddyPageAllocator` converts the kernel's linear-map interface at its boundary;
+physical addresses determine region bounds, order alignment and buddy pairing.
 
 ## Unsafe operations and invariants
 
-`add_region` checks alignment, minimum page size, address-range overflow and
-region overlap before initializing a reserved bitmap prefix. Bitmap word access
-uses indices derived from usable pages; storage is sized for all registered
-pages and is never returned by allocation.
+Registration validates geometry, physical and mapped overlap, complete resident
+coverage, unreferenced state and clear head flags before writing nodes or flags.
+No bitmap prefix is reserved. The global table's coverage remains stable,
+so an admitted physical page's descriptor lookup cannot legitimately fail.
 
-`push_free` initializes a `FreeNode` in an exclusively owned free chunk and links
-it before setting its head bit. `is_free` rejects an unset bit before reading a
-candidate header. `remove_free` only receives nodes from the matching list or a
-successful bitmap-and-order check. List removal and bit clearing complete before
-storage is returned or merged. `UnsafeRef` owns no storage and has no `Drop`, so
-list operations can never free or move a chunk; page alignment and the minimum
-page-size check satisfy the node layout requirements.
+A set PageMeta flag certifies a linked free **head**, not every free page and
+not a particular order. `is_free` checks bounds and that flag before reading the
+mapped node's order. Caller payload, including a nested allocator's real node,
+cannot certify membership for the destination page. Separate inventories must
+own disjoint physical ranges; nesting over another buddy's registered physical
+pages would alias the same global head flags and is outside the contract.
 
-`Region::drop` calls `fast_clear` on every list instead of letting
-`LinkedList::drop` walk them. A clearing drop stores an unlink marker into each
-node, and those nodes live in caller memory that may already be reused or
-re-registered by another allocator instance; the marker would then sit in a
-block that a live bitmap still certifies, and a later removal would follow it as
-a node pointer. Retiring a region therefore touches only the allocator's own
-list headers. This crate also calls no allocating API of `intrusive-collections`
-(its workspace `alloc` feature is unused here), keeping the allocator free of
-recursive heap allocation.
+`push_free` initializes and links before marking. `remove_free` and `pop_free`
+unlink and clear membership before reuse. Existing exclusive allocator access
+serializes flag/list changes; PageMeta's Relaxed packed-byte accesses rely on
+that ownership phase, including exclusion of reference-geometry writers.
 
-All these transitions require `&mut` allocator access. Kernel callers serialize
-shared instances using their existing allocator locks. The bitmap is not an
-independent atomic cache and must never be updated outside this protocol.
+Reset/drop scans only the global resident metadata to clear remaining heads, then forgets list roots with `fast_clear`. It neither follows free-node
+payload nor stores unlink markers into retired pages. Boot publication guarantees metadata backing remains valid permanently;
+allocator reset/drop neither owns nor releases that storage.
 
 ## Threats and risk status
 
 | ID | Risk | Concrete control | Status |
 | --- | --- | --- | --- |
-| A-01 | Live page bytes are interpreted as links | `Region::is_free` checks the out-of-band head bitmap before accessing `FreeNode`; live-payload permutation tests exercise this boundary | Mitigated within the caller ownership contract |
-| A-02 | Bitmap pages are allocated or registered again | Allocation starts after the reserved prefix; overlap checks start at `region_start`; reserved-prefix test checks both paths | Mitigated |
-| A-03 | A node is removed from the wrong order/list | Order is read only after bitmap validation; all removal paths use `remove_free` or `pop_free`; coalescing and fixed-address tests verify recoverable capacity | Mitigated |
-| A-04 | Coalescing time grows with fragmented free-list length | At most one indexed membership check and direct unlink per order; no free-list traversal in `deallocate_pages` | Mitigated |
-| A-05 | Double free, wrong allocation size, premature reuse or invalid backing pointer | Caller ownership, matching allocation/free sizes and higher-layer reuse completion are required; debug assertions detect some internal violations | External dependency; not fully detected by this API |
-| A-07 | Retiring a region writes unlink markers into memory another allocator already owns | `Region::drop` calls `fast_clear`, which drops list headers only and performs no node stores | Mitigated |
-| A-06 | Concurrent list/bitmap updates diverge | Exclusive allocator access and `kalloc` locking serialize the full operation | External synchronization required |
+| A-01 | Live payload is interpreted as a free node | Direct PageMeta head check precedes the mapped order read; payload and foreign-header tests | Mitigated within caller ownership |
+| A-02 | Metadata storage enters inventory | PageMeta marks its backing permanent; full registration validation rejects it | Mitigated |
+| A-03 | Wrong-order unlink | Node order is checked only after head validation; split/coalescing tests conserve capacity | Mitigated |
+| A-04 | Merge time depends on list length | One descriptor check and direct unlink per order | Mitigated |
+| A-05 | Double free, wrong size or premature reuse | Caller ownership and matching release remain required | Not fully detected |
+| A-06 | Flag and list updates diverge | Exclusive allocator access serializes the complete operation | External synchronization required |
+| A-07 | Teardown accesses reused payload | Metadata-only cleanup and list `fast_clear`; poisoned-payload reset/drop tests | Mitigated |
+| A-08 | Inventories overlap or metadata dies early | One permanent global table; exclusive disjoint physical registration; foreign-header tests | Physical backing ownership remains a caller contract |
 
 ## Failure and resource handling
 
-| Failure mode | Cause and effect | Handling |
-| --- | --- | --- |
-| Registration rejected | Misalignment, invalid range or overlap prevents adding capacity | `add_region` returns `InvalidInput` or `MemoryOverlap` (or `NoMemory` when all `MAX_REGIONS` slots are used) before initializing metadata |
-| Allocation exhausted | No suitable block remains; a higher-layer request cannot proceed | Allocation returns `NoMemory`; the caller selects retry or OOM policy |
-| Ownership or bookkeeping corrupted | Double free or an external overwrite can corrupt lists and allow overlapping allocations | Debug assertions and permutation/forged-header tests detect regressions; there is no recovery from arbitrary kernel memory corruption |
+Invalid geometry, overlap, missing metadata, permanent/referenced descriptors or
+occupied head flags reject the entire registration before any mutation. The
+linear-map adapter reports `NotInitialized` when no table is available. Exhaustion
+returns `NoMemory`; failed allocations do not publish partial results.
 
-Invalid registration and overlaps return `AllocError` before writing new bitmap
-storage. Allocation exhaustion returns `NoMemory`; no partial allocation is
-published. Metadata reservation reduces allocatable capacity and may alter the
-largest available block. Freeing does not scrub old payload: initialization and
-confidentiality before reuse remain the caller's responsibility.
-
-Backing memory is not freed by `reset` or Drop. Test fixtures explicitly retire
-the nested allocator before releasing backing allocations with their original
-layouts. Audits must check every new split/removal path for synchronized head-bit,
-list and free-page-count updates, and every metadata access for region bounds.
+The allocator neither scrubs released pages nor releases backing on reset/drop.
+Callers retire outstanding allocations and metadata users before storage reuse.
+Host and guest tests retain payload preservation, overlap and exact-capacity
+checks, with separate mappings to expose accidental VA-based arithmetic. Pure buddy
+cases run on the host; guest page-cache checks use the global locked inventory
+and return all borrowed pages. No production metadata override is added for tests.
 
 ## Privacy and external interfaces
 
-Freed chunks may contain prior kernel or user payload. The allocator writes only
-its free headers and private bitmap; it neither logs payload nor guarantees
-zero-filled allocations. Callers must initialize pages before exposing them to
-another protection domain. There is no direct user-pointer, device, DMA, firmware
-parser or syscall interface here; trusted callers translate those inputs into
-owned, mapped memory and validated allocation requests.
+The allocator writes free-node headers and selected PageMeta flags. It does not
+log payload or guarantee zeroed allocations. Higher layers initialize memory
+before exposing it to another protection domain. No direct user-pointer, device,
+firmware parser or syscall boundary is introduced.
 
 ## Caller-supplied slab backing
 

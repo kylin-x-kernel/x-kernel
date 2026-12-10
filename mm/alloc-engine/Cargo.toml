@@ -12,7 +12,7 @@ repository.workspace = true
 default = []
 full = ["buddy-page", "tlsf", "slab", "buddy", "allocator_api"]
 
-buddy-page = []
+buddy-page = ["dep:kaddr_layout"]
 
 tlsf = ["dep:rlsf"]
 slab = []
@@ -26,6 +26,8 @@ kerrno = ["dep:kerrno"]
 [dependencies]
 intrusive-collections.workspace = true
 memaddr.workspace = true
+page-meta.workspace = true
+kaddr_layout = { workspace = true, optional = true }
 kerrno = { workspace = true, optional = true }
 rlsf = { version = "0.2", optional = true }
 buddy_system_allocator = { version = "0.10", default-features = false, optional = true }
@@ -41,6 +43,11 @@ path = "tests/allocator.rs"
 required-features = ["full"]
 
 [[test]]
+name = "buddy_alloc"
+path = "tests/buddy_alloc.rs"
+required-features = ["full"]
+
+[[test]]
 name = "buddy_stress"
 path = "tests/buddy_stress.rs"
 required-features = ["full"]
@@ -49,6 +56,11 @@ required-features = ["full"]
 name = "slab_pages"
 path = "tests/slab_pages.rs"
 required-features = ["slab"]
+
+[[test]]
+name = "buddy_metadata"
+path = "tests/buddy_metadata.rs"
+required-features = ["full"]
 
 [[bench]]
 name = "collections"

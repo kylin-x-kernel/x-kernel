@@ -7,17 +7,17 @@ and deducts the metadata backing region, then returns a PageMetaTable. After the
 non-empty ranges in the list are handed to the allocator. Physical ranges reuse memaddr::PhysAddrRange; no separate inventory type is wrapped around it.
 
 PageMeta records the permanent reservation of this service's backing storage,
-an optional allocation-head reference count, head/tail geometry, and the
-allocation round's UsageKind.
+central buddy free-head membership, an optional allocation-head reference count,
+head/tail geometry, and the allocation round's UsageKind.
 The class preserves original allocation accounting, not actual page type, current
-users, content permissions or reclaimability. Metadata does not track allocator
-inventory. Lookup grants no ownership, content access or release authority.
+users, content permissions or reclaimability. Metadata does not own allocator
+inventory or free lists. Lookup grants no ownership, content access or release authority.
 Current input covers only RAM marked FREE by HAL.
 
 ## Architecture and Responsibilities
 
 - `src/lib.rs`: errors, public initialization and identity queries, and global publication.
-- `src/page.rs`: PageMeta, head counter, tail offset, allocation order and reference-state
+- `src/page.rs`: PageMeta, central buddy-head flag, head counter, tail offset, allocation order and reference-state
   transitions. It defines no RAII holder and does not return inventory.
 - `src/page/group.rs`: independent-range admission/clone/validation and compound
   group admission/resolution, retirement and exclusive split.
@@ -39,7 +39,7 @@ kruntime holds the physical range list
 ```
 
 The initial state and permanent flag of PageMeta are defined by shared methods. The backend computes the storage requirement, organizes the
-index and returns stable borrows; it does not decide the global publication policy and has no knowledge of the allocator's bitmap or free lists.
+index and returns stable borrows; it does not decide the global publication policy and has no knowledge of allocator free lists.
 The caller's mapping callback receives only the complete backing region actually requested by the backend, and does not require all descriptor page contents to have an existing
 kernel mapping. The descriptor of a metadata page and the physical page content it describes are different objects.
 
@@ -58,7 +58,8 @@ kernel mapping. The descriptor of a metadata page and the physical page content 
    no metadata-storage count.
 5. kruntime publishes serially, then initializes the allocator with the first non-empty range in ascending PA order and hands over the subsequent non-empty ranges in turn,
    preserving buddy's low-address-first allocation order and preventing DMA32 requests from first hitting high-address RAM.
-   Empty entries must be skipped; the allocator deducts its own internal metadata itself. The metadata overhead in the boot log is computed transiently as
+   Empty entries must be skipped. The central page buddy uses resident head flags;
+   private arena allocators may still deduct their own internal metadata. The metadata overhead in the boot log is computed transiently as
    the number of covered pages minus the number of pages remaining before handoff, and is not persistent state of the table.
 
 On error, no metadata table is published. The input slice may already have been normalized when an error occurs; if a future backend reserves multiple times, earlier
@@ -84,15 +85,38 @@ The mapping callback must also be valid in that context. After initialization an
 visibility; shared lookup does not allocate, wait, take locks or write descriptors.
 
 The metadata table is movable, and descriptor addresses do not change. The metadata table does not return the original RAM on Drop. The caller keeps the backing region and mappings until the metadata table and all
-borrows are destroyed; after global publication they must remain valid permanently. Local tests first destroy the metadata table, allocator
-and borrows, then reclaim the fixture. Lookups after publication are independent of the current task or any particular allocator instance.
+borrows are destroyed; after global publication they must remain valid permanently. Local PageMeta-only tests first destroy the table and its
+borrows, then reclaim the fixture. Physical buddy tests publish a process-global
+table with process-lifetime backing. Lookups after publication are independent of the current task or any particular allocator instance.
 
 kalloc raw release relies on the original allocation ownership contract rather
 than checking every page's references or permanent flag. Callers must not return
-reference-owned or permanent pages as raw allocations. This service neither
-synchronizes buddy bitmap reservations nor detects raw-protocol double frees.
+reference-owned or permanent pages as raw allocations. This service does not
+detect raw-protocol double frees or acquire allocator inventory ownership.
 A permanent flag of false does not mean the page can be allocated or released.
 
+## Central buddy free-head membership
+
+One flag identifies a free-block head published by the central physical-page
+buddy. It replaces that allocator's separate head bitmap; block order and
+intrusive links remain in the free block's `FreeNode`. Interior free pages are
+unmarked. A zero reference count still cannot identify free inventory: raw
+allocations, PCP entries and heap backing also have no lifetime references.
+
+The allocator holds its existing lock across free-list and flag changes, or
+owns exclusive access during initialization and teardown. It initializes and
+links the node before setting the flag, and clears the flag before handing the
+block to another owner or overwriting its node. Relaxed flag access relies on
+that allocator serialization; a lockless flag read is only a snapshot. The flag
+does not publish page contents or replace the reference-state protocol.
+
+The physical buddy accesses these methods through the global `lookup(pfn)`
+interface. Boot publishes one physical identity table for the kernel lifetime.
+No callback provider or private bitmap is involved. Allocators do not inject or retain table instances. Distinct
+inventories must not register overlapping physical identities and alias their
+single global buddy-head state.
+Reference admission rejects a marked head, including an order-zero head, and
+inventory handoff clears membership before admitting new references.
 
 ## Memory-cgroup attribution
 
@@ -177,10 +201,12 @@ shared/mapped references to children.
 ## Layout and holder boundary
 
 `PageMeta` keeps separate atomic counts for lifetime references and present user
-mappings. The allocation shape uses a 16-bit relative head offset and an 8-bit
-order and flags field. Usage kind and memory-cgroup ownership have their own
-fields. A 64-bit descriptor occupies 24 bytes, an increase of 2 MiB per GiB
-of tracked RAM. Boot storage is reserved from the actual type size.
+mappings. The allocation shape uses a 16-bit relative head offset. Its packed
+byte assigns six bits to reference allocation order, bit 6 to central buddy
+free-head membership and bit 7 to permanent reservation. Buddy order remains
+outside this byte. Usage kind and memory-cgroup ownership have their own fields.
+A 64-bit descriptor remains 24 bytes; the new flag adds no per-page storage.
+Boot storage is reserved from the actual type size.
 
 The user mapping count belongs to each base frame, including the tails of a
 compound allocation. Page-table owners account for their committed leaf
@@ -191,15 +217,15 @@ retirement batch. A concurrent reader observes a per-frame estimate.
 kalloc::PageRef stores the first descriptor and selected page count. It uses
 one independent hold per selected page or one compound hold. Its range length
 is handle-specific; the selected PFN and compound head PFN can differ. RAII ownership, raw transfers,
-usage totals and returning inventory belong to kalloc. page-meta owns only
-identity, geometry and reference transitions; it has no reclaim callback, direct
-mapping dependency or allocator instance pointer. Dependencies remain
-kalloc -> page-meta. global_table borrows the immutable published directory and
+usage totals and returning inventory belong to kalloc. page-meta owns
+identity, the buddy-head flag, geometry and reference transitions; it has no reclaim callback, direct
+mapping dependency or allocator instance pointer. Dependencies include
+alloc-engine -> page-meta and kalloc -> page-meta; page-meta has no allocator dependency. global_table borrows the immutable published directory and
 grants no ownership.
 
 ReferenceState is a best-effort diagnostic with Tail and Splitting states,
 not a coherent role/count snapshot. Unreferenced does not mean free: heap,
-PCP, bitmap and raw users can own storage outside the reference protocol.
+PCP and raw users can own storage outside the reference protocol.
 is_permanent remains a separate bool set before publication; it excludes this
 service's metadata backing for the kernel lifetime and has no unreserve API.
 UsageKind retains diagnostic allocation accounting, not actual page type or
@@ -211,3 +237,6 @@ coverage/permanent/geometry rejection before any claimed prefix. Range tests
 force a later reference overflow and verify complete prefix rollback, plus exact
 range coverage failure with unchanged descriptors. Existing
 counter-overflow and reservation tests continue to cover the low-level protocol.
+Page tests also verify that packed buddy membership preserves allocation order
+and permanent state, that a marked order-zero head rejects reference admission,
+and that clearing membership permits a complete new reference lifetime.

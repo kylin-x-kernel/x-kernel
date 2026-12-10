@@ -29,6 +29,11 @@ on the machine.
   derived from the last segment and does not depend on a separately stored count; all descriptor indexes and the array size were validated at construction.
 - segment mark_permanent_range: first validate the complete physical range, then call PageMeta::mark_permanent exclusively;
   it does not run concurrently with any shared descriptor borrow.
+- PageMeta::set_buddy_free_head: the owning physical buddy owns the described free block
+  and serializes the complete node/list/flag transition with its allocator lock
+  or exclusive initialization/teardown access. Set only after node publication;
+  clear before another owner can overwrite the free node. Independent inventories
+  must use disjoint physical ranges in the single boot-published table.
 - Table's unsafe Send/Sync: moving the table does not move its backing storage.
   Shared reference state uses atomic updates; permanent marking requires exclusive
   access before publication.
@@ -62,9 +67,9 @@ boot stops, with no partial retry.
 
 Metadata backing never enters ordinary free inventory. kalloc raw release does
 not scan each page's references or permanent flag; callers must own the original
-allocation's release right. This service does not validate provenance, detect
-raw-protocol double frees, or record allocator bitmap/heap/PCP ownership in
-metadata. It parses no user input, retains no user-page contents and writes no
+allocation's release right. This service does not validate provenance or detect
+raw-protocol double frees. It records central buddy free heads, but not interior
+free pages or heap/PCP ownership. It parses no user input, retains no user-page contents and writes no
 persistent data.
 
 Audit focus: whether in-place list deduction and metadata coverage are distinguished; whether the mapping targets only the actual backing region and is large enough;
@@ -78,7 +83,7 @@ PageMeta fields are private. PageMetaTable::claim_reference_range and
 claim_reference_group accept only
 exclusive unpublished inventory and validates every descriptor before acquiring
 any initial holds. Independent ranges keep order/offset zero on every member;
-explicit compounds publish their first head hold only after membership setup. A permanent page, physical hole, nonzero count or existing tail/order
+explicit compounds publish their first head hold only after membership setup. A permanent page, marked buddy head, physical hole, nonzero count or existing tail/order
 prevents admission. Ordinary error paths do not claim a prefix. The immutable
 published directory and caller-owned backing establish descriptor lifetime.
 
@@ -118,6 +123,13 @@ Metadata occupies 24 bytes on 64-bit targets by a compile-time assertion.
 Mapping counts and lifetime counts use separate atomic fields. Mapping count
 updates require a leaf change with live backing and grant no right to read or
 release that backing. The permanent flag is immutable after publication.
+Central buddy-head membership occupies a separate bit in the packed
+order/flags byte, preserving the 24-byte layout and the other flags. All writers
+of that byte require the owning allocator's serialization or exclusive page
+ownership. Relaxed flag atomics do not make node access safe without that lock,
+and a zero count or false head flag cannot establish inventory ownership. The
+six-bit reference order is separate from the free-node order and covers all
+supported compound allocations.
 All UsageKind values come from typed admission; split preserves the original
 class and final accounting remains allocator-owned. Group admission, retirement
 and splitting touch every backing descriptor, so IRQ callers must bound their

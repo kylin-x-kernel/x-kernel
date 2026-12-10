@@ -9,7 +9,8 @@
 //! metadata storage geometry are private implementation choices. Neither page
 //! allocation nor page-content access is granted by descriptor lookup.
 //! [`PageMeta`] exposes the reference-state protocol to allocator-owned holders.
-//! This crate stores head/tail geometry, the head counter and original class; allocation,
+//! This crate stores central buddy free-head membership, reference head/tail
+//! geometry, the head counter and original class; allocation,
 //! RAII ownership and final storage release belong to the owning allocator.
 #![no_std]
 

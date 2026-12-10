@@ -2,7 +2,6 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc_engine::BaseAllocator;
 use unittest::def_test;
 
 use super::*;
@@ -57,68 +56,43 @@ fn test_constants_reasonable() {
     assert!(C4 >= 2);
 }
 
-#[def_test]
-fn test_refill_fills_cache() {
-    let mut palloc = BuddyPageAllocator::<PAGE_SIZE_4K>::new();
-    let heap = alloc::vec![0u8; 64 * PAGE_SIZE_4K];
-    let base = heap.as_ptr() as usize;
-    palloc.add_region(base, heap.len()).unwrap();
-    core::mem::forget(heap);
-
-    let mut cache = PerCpuPages::<1, 12>::new();
-    let addr = cache.refill(&mut palloc).unwrap();
-    assert!((base..base + 64 * PAGE_SIZE_4K).contains(&addr));
-    assert_eq!(cache.len(), 7); // COUNT * 2/3 blocks, minus the one returned
-    assert_eq!(palloc.used_pages(), 8);
+fn release_cache<const NR_PAGES: usize, const COUNT: usize>(
+    cache: &mut PerCpuPages<NR_PAGES, COUNT>,
+    palloc: &mut BuddyPageAllocator<PAGE_SIZE_4K>,
+    first: usize,
+) {
+    let mut next = Some(first);
+    while let Some(address) = next {
+        for (base, order) in split_to_chunks::<PAGE_SIZE_4K>(address, NR_PAGES * PAGE_SIZE_4K) {
+            palloc.deallocate_pages(base, 1 << order);
+        }
+        next = cache.try_pop();
+    }
 }
 
 #[def_test]
-fn test_refill_partial_when_buddy_short() {
-    let mut palloc = BuddyPageAllocator::<PAGE_SIZE_4K>::new();
-    let heap = alloc::vec![0u8; 3 * PAGE_SIZE_4K];
-    let base = heap.as_ptr() as usize;
-    palloc.add_region(base, heap.len()).unwrap();
-    core::mem::forget(heap);
-
+fn test_refill_fills_cache() {
+    let mut palloc = crate::global_allocator().palloc.lock();
+    let before = palloc.available_pages();
     let mut cache = PerCpuPages::<1, 12>::new();
-    let addr = cache.refill(&mut palloc).unwrap();
-    assert!((base..base + 3 * PAGE_SIZE_4K).contains(&addr));
-    assert_eq!(cache.len(), 2); // 3 of 8 blocks obtained, 1 returned
-    assert_eq!(palloc.used_pages(), 3);
+    let address = cache.refill(&mut palloc).unwrap();
+    assert!(address.is_multiple_of(PAGE_SIZE_4K));
+    assert_eq!(cache.len(), 7);
+    assert_eq!(before - palloc.available_pages(), 8);
+    release_cache(&mut cache, &mut palloc, address);
+    assert_eq!(palloc.available_pages(), before);
 }
 
 #[def_test]
 fn test_refill_returns_rounding_slack() {
-    // NR_PAGES=3 is not a power of two: the buddy hands out an order-2
-    // (4-page) chunk per block. The extra page must be returned so a
-    // cached block occupies exactly 3 pages and drain's split_to_chunks
-    // bookkeeping stays balanced.
-    let mut palloc = BuddyPageAllocator::<PAGE_SIZE_4K>::new();
-    let heap = alloc::vec![0u8; 64 * PAGE_SIZE_4K];
-    let base = heap.as_ptr() as usize;
-    palloc.add_region(base, heap.len()).unwrap();
-    core::mem::forget(heap);
-
+    let mut palloc = crate::global_allocator().palloc.lock();
+    let before = palloc.available_pages();
     let mut cache = PerCpuPages::<3, 6>::new();
-    let addr = cache.refill(&mut palloc).unwrap();
-    assert!((base..base + 64 * PAGE_SIZE_4K).contains(&addr));
-    // nr_to_alloc = 4 blocks × 3 pages; 16 pages would mean the
-    // rounding slack leaked.
-    assert_eq!(palloc.used_pages(), 12);
+    let address = cache.refill(&mut palloc).unwrap();
+    // Four three-page blocks retain twelve pages, including the returned one;
+    // the rounded buddy request's surplus must already be back in inventory.
+    assert_eq!(before - palloc.available_pages(), 12);
     assert_eq!(cache.len(), 3);
-}
-
-#[def_test]
-fn test_refill_fails_when_nothing_available() {
-    let mut palloc = BuddyPageAllocator::<PAGE_SIZE_4K>::new();
-    let heap = alloc::vec![0u8; PAGE_SIZE_4K];
-    let base = heap.as_ptr() as usize;
-    palloc.add_region(base, heap.len()).unwrap();
-    core::mem::forget(heap);
-    let taken = palloc.allocate_pages(1, PAGE_SIZE_4K).unwrap();
-
-    let mut cache = PerCpuPages::<1, 12>::new();
-    assert!(cache.refill(&mut palloc).is_err());
-    assert_eq!(cache.len(), 0);
-    palloc.deallocate_pages(taken, 1);
+    release_cache(&mut cache, &mut palloc, address);
+    assert_eq!(palloc.available_pages(), before);
 }

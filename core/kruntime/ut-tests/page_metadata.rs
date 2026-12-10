@@ -3,65 +3,10 @@
 // See LICENSES for license details.
 
 use alloc::vec::Vec;
-use core::ptr::NonNull;
-use kalloc_types::KBox;
 
-use kalloc::{GlobalAllocator, UsageKind, alloc_page_ref, alloc_pages_exact_ref};
-use memaddr::{PAGE_SIZE_4K as PAGE, PhysAddr, PhysAddrRange};
+use kalloc::{UsageKind, alloc_page_ref, alloc_pages_exact_ref};
+use memaddr::PAGE_SIZE_4K as PAGE;
 use unittest::def_test;
-
-#[def_test]
-fn prepared_inventory_works_with_existing_allocator_interfaces() {
-    let storage = alloc_pages_exact_ref(256, PAGE, UsageKind::Global).unwrap();
-    let pa = storage.phys_addr();
-    let va = khal::mem::p2v(pa);
-    let mut free = [
-        PhysAddrRange::from_start_size(pa, 64 * PAGE),
-        PhysAddrRange::from_start_size(pa + 128 * PAGE, 64 * PAGE),
-    ];
-    // SAFETY: this unpublished PageRef retains both exclusive mapped ranges.
-    // It is declared first and outlives the table, allocator and allocations.
-    let table = unsafe {
-        page_meta::init(&mut free, |backing| {
-            NonNull::new(khal::mem::p2v(backing.start).as_mut_ptr())
-                .ok_or(page_meta::PageMetaError::InvalidRange)
-        })
-    }
-    .unwrap();
-    let allocator = KBox::new_nowait(GlobalAllocator::new()).unwrap();
-    let first = free.as_slice()[0];
-    allocator.init_page_allocator(khal::mem::p2v(first.start).as_usize(), first.size());
-    for r in &free.as_slice()[1..] {
-        if !r.is_empty() {
-            allocator
-                .add_memory(khal::mem::p2v(r.start).as_usize(), r.size())
-                .unwrap();
-        }
-    }
-    // Exercise inventory handoff using eight-page blocks: this fixture owns
-    // a private allocator, while the PCP caches belong to the global allocator.
-    const BLOCK_PAGES: usize = 8;
-    let mut allocated = Vec::new();
-    while let Ok(addr) = allocator.alloc_pages(BLOCK_PAGES, PAGE, UsageKind::Global) {
-        let paddr = PhysAddr::from_usize(pa.as_usize() + (addr - va.as_usize()));
-        for pfn in paddr.as_usize() / PAGE..paddr.as_usize() / PAGE + BLOCK_PAGES {
-            assert!(!table.lookup(pfn).unwrap().is_permanent());
-        }
-        assert!(
-            free.iter().any(
-                |r| r.contains_range(PhysAddrRange::from_start_size(paddr, BLOCK_PAGES * PAGE))
-            )
-        );
-        assert!(!allocated.contains(&addr));
-        allocated.push(addr);
-    }
-    assert!(!allocated.is_empty());
-    let exhausted = allocator.used_pages();
-    for addr in allocated {
-        allocator.dealloc_pages(addr, BLOCK_PAGES, UsageKind::Global);
-    }
-    assert!(allocator.used_pages() < exhausted);
-}
 
 #[def_test]
 fn boot_publishes_page_metadata_independently_of_allocator_instances() {

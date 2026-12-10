@@ -19,58 +19,20 @@
 //! assertions out. Sequences use fixed xorshift seeds, so a failure is
 //! reproducible without a debugger.
 //!
-//! Coverage spans both free-head bitmap modes (inline for regions of at most
-//! `INLINE_BITMAP_WORDS * WORD_BITS` pages, reserved prefix above that),
+//! Coverage spans resident metadata over both small and large regions,
 //! non-power-of-two region sizes, fixed-address allocation through
 //! `allocate_pages_at`, several regions in one allocator, and repeated
 //! `init_region`/`reset` re-initialization.
 
-use std::{
-    alloc::{Layout, alloc_zeroed, dealloc},
-    collections::BTreeMap,
-};
+use std::collections::BTreeMap;
 
 use alloc_engine::BuddyAllocator;
 
-const PAGE: usize = 4096;
+#[path = "support/buddy.rs"]
+mod support;
+use support::{PAGE, TestMemory as BackingStorage};
 
-/// Regions of at most this many pages keep their bitmap inline.
-const INLINE_BITMAP_PAGES: usize = 4 * usize::BITS as usize;
-
-/// Page-aligned, exclusively owned backing storage for one allocator region.
-struct BackingStorage {
-    ptr: *mut u8,
-    layout: Layout,
-}
-
-impl BackingStorage {
-    fn new(pages: usize) -> Self {
-        let layout =
-            Layout::from_size_align(pages * PAGE, pages.next_power_of_two() * PAGE).unwrap();
-        // SAFETY: The layout has nonzero size and a power-of-two alignment.
-        // The allocation stays owned by this fixture until `Drop`.
-        let ptr = unsafe { alloc_zeroed(layout) };
-        assert!(!ptr.is_null(), "host backing allocation failed");
-        Self { ptr, layout }
-    }
-
-    fn base(&self) -> usize {
-        self.ptr as usize
-    }
-
-    fn size(&self) -> usize {
-        self.layout.size()
-    }
-}
-
-impl Drop for BackingStorage {
-    fn drop(&mut self) {
-        // SAFETY: The nested allocator and every block taken from it are
-        // retired before this unique allocation is released with the layout it
-        // was created from.
-        unsafe { dealloc(self.ptr, self.layout) };
-    }
-}
+const SMALL_REGION_PAGES: usize = 256;
 
 /// Deterministic xorshift source so failures replay exactly.
 struct XorShift(u64);
@@ -153,18 +115,6 @@ impl LiveBlocks {
     }
 }
 
-/// Pages reserved for the free-head bitmap of a region of `region_pages`.
-///
-/// Mirrors the reservation rule in `add_region`; the caller asserts the
-/// resulting usable page count so a rule change fails loudly here.
-fn reserved_bitmap_pages(region_pages: usize) -> usize {
-    if region_pages <= INLINE_BITMAP_PAGES {
-        0
-    } else {
-        region_pages.div_ceil(8).div_ceil(PAGE)
-    }
-}
-
 /// Largest power-of-two block that has an aligned slot inside the window.
 fn largest_aligned_block(heap_base: usize, heap_end: usize, usable_pages: usize) -> usize {
     let mut pages = 1usize << (usize::BITS as usize - 1 - usable_pages.leading_zeros() as usize);
@@ -179,22 +129,16 @@ fn largest_aligned_block(heap_base: usize, heap_end: usize, usable_pages: usize)
     }
 }
 
-/// Runs `rounds` of randomized allocate / allocate-at / free sequences.
 fn stress(region_pages: usize, rounds: usize, seed: u64, label: &str) {
     let storage = BackingStorage::new(region_pages);
-    let mut allocator = BuddyAllocator::<PAGE>::new();
-    allocator
-        .init_region(storage.base(), storage.size())
-        .unwrap();
+    let mut allocator = storage.allocator();
 
     let usable_pages = allocator.free_pages();
-    let reserved = reserved_bitmap_pages(region_pages);
     assert_eq!(
-        usable_pages,
-        region_pages - reserved,
-        "{label}: usable page count does not match the documented reservation"
+        usable_pages, region_pages,
+        "{label}: registered physical pages were lost"
     );
-    let heap_base = storage.base() + reserved * PAGE;
+    let heap_base = storage.base();
     let heap_end = heap_base + usable_pages * PAGE;
     let biggest = largest_aligned_block(heap_base, heap_end, usable_pages);
 
@@ -219,7 +163,9 @@ fn stress(region_pages: usize, rounds: usize, seed: u64, label: &str) {
                         // SAFETY: The block is exclusively owned by this test
                         // and at least one page long; the payload proves that
                         // later header reads cannot come from stale content.
-                        unsafe { std::ptr::write_bytes(addr as *mut u8, 0xA5, PAGE) };
+                        unsafe {
+                            std::ptr::write_bytes(storage.mapping_at(addr).as_mut_ptr(), 0xA5, PAGE)
+                        };
                         live.insert(addr, pages, &context);
                     }
                 }
@@ -271,22 +217,22 @@ fn stress(region_pages: usize, rounds: usize, seed: u64, label: &str) {
 }
 
 #[test]
-fn inline_bitmap_regions_survive_randomized_stress() {
-    stress(INLINE_BITMAP_PAGES, 12, 0x1234_5678, "inline-256");
-    stress(64, 8, 0x0F1E_2D3C, "inline-64");
+fn small_regions_survive_randomized_stress() {
+    stress(SMALL_REGION_PAGES, 12, 0x1234_5678, "small-256");
+    stress(64, 8, 0x0F1E_2D3C, "small-64");
 }
 
 #[test]
-fn reserved_bitmap_regions_survive_randomized_stress() {
-    stress(4096, 8, 0x9E37_79B9, "reserved-4096");
-    stress(1024, 8, 0xDEAD_BEEF, "reserved-1024");
+fn large_regions_survive_randomized_stress() {
+    stress(4096, 8, 0x9E37_79B9, "large-4096");
+    stress(1024, 8, 0xDEAD_BEEF, "large-1024");
 }
 
 #[test]
 fn non_power_of_two_regions_survive_randomized_stress() {
-    stress(1000, 6, 0xCAFE_F00D, "reserved-1000");
-    stress(4095, 4, 0x0BAD_C0DE, "reserved-4095");
-    stress(257, 6, 0x51ED_2701, "reserved-257");
+    stress(1000, 6, 0xCAFE_F00D, "large-1000");
+    stress(4095, 4, 0x0BAD_C0DE, "large-4095");
+    stress(257, 6, 0x51ED_2701, "large-257");
 }
 
 /// Every region size down to a single page must stay fully allocatable.
@@ -295,13 +241,10 @@ fn small_regions_stay_fully_allocatable() {
     for pages in [1usize, 2, 3, 7, 8, 17, 64, 255, 256, 257] {
         let storage = BackingStorage::new(pages);
         let mut allocator = BuddyAllocator::<PAGE>::new();
-        allocator
-            .init_region(storage.base(), storage.size())
-            .unwrap();
+        storage.initialize(&mut allocator).unwrap();
         let usable_pages = allocator.free_pages();
         assert_eq!(
-            usable_pages,
-            pages - reserved_bitmap_pages(pages),
+            usable_pages, pages,
             "{pages}-page region reports {usable_pages} usable pages"
         );
 
@@ -334,17 +277,12 @@ fn multiple_regions_and_reinit_conserve_capacity() {
     let third = BackingStorage::new(64);
     let mut allocator = BuddyAllocator::<PAGE>::new();
     for storage in [&first, &second, &third] {
-        allocator
-            .add_region(storage.base(), storage.size())
-            .unwrap();
+        storage.register(&mut allocator).unwrap();
     }
     let total = allocator.free_pages();
     assert_eq!(
         total,
-        [512usize, 1024, 64]
-            .iter()
-            .map(|&pages| pages - reserved_bitmap_pages(pages))
-            .sum(),
+        [512usize, 1024, 64].iter().copied().sum::<usize>(),
         "three regions do not add up to the expected usable capacity"
     );
 
@@ -393,7 +331,7 @@ fn multiple_regions_and_reinit_conserve_capacity() {
     // `init_region` resets and rebuilds the region set; the allocator must stay
     // usable across repeated re-initialization.
     for round in 0..5 {
-        allocator.init_region(second.base(), second.size()).unwrap();
+        second.initialize(&mut allocator).unwrap();
         let usable_pages = allocator.free_pages();
         let mut addrs = Vec::new();
         while let Ok(addr) = allocator.allocate_pages(1, PAGE) {

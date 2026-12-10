@@ -2,85 +2,47 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use core::ptr::NonNull;
+extern crate alloc;
 
-use unittest::def_test;
+use alloc_engine::{AllocError, BuddyAllocator, split_to_chunks};
 
-use super::*;
+#[path = "support/buddy.rs"]
+mod support;
+use support::{PAGE, TestMemory as TestHeap};
 
-const PAGE: usize = 4096;
-
-struct TestHeap {
-    ptr: NonNull<u8>,
-    layout: core::alloc::Layout,
-}
-
-impl TestHeap {
-    fn new(pages: usize) -> Self {
-        let layout = core::alloc::Layout::from_size_align(
-            pages * PAGE,
-            pages.next_power_of_two() * PAGE,
-        )
-        .unwrap();
-        // SAFETY: layout has nonzero size and power-of-two alignment. The
-        // returned storage remains owned by this fixture until Drop.
-        let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) }).unwrap();
-        Self { ptr, layout }
-    }
-
-    fn base(&self) -> usize {
-        self.ptr.as_ptr() as usize
-    }
-
-    fn size(&self) -> usize {
-        self.layout.size()
-    }
-}
-
-impl Drop for TestHeap {
-    fn drop(&mut self) {
-        // SAFETY: Tests discard the nested buddy and its allocations before
-        // dropping this unique backing allocation with its original layout.
-        unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
-}
-
-fn make_alloc() -> (TestHeap, BuddyAllocator<PAGE>) {
-    let heap = TestHeap::new(256);
-    let mut buddy = BuddyAllocator::new();
-    buddy.init_region(heap.base(), heap.size()).unwrap();
-    (heap, buddy)
-}
-
-#[def_test]
+#[test]
 fn test_init_and_stats() {
-    let (_heap, b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let b = heap.allocator();
     assert_eq!(b.total_pages(), 256);
     assert_eq!(b.free_pages(), 256);
     assert_eq!(b.used_pages(), 0);
 }
 
-#[def_test]
+#[test]
 fn test_alloc_one_page() {
-    let (_heap, mut b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let mut b = heap.allocator();
     let addr = b.allocate_pages(1, PAGE).unwrap();
     assert!(addr.is_multiple_of(PAGE));
     assert_eq!(b.used_pages(), 1);
     assert_eq!(b.free_pages(), 255);
 }
 
-#[def_test]
+#[test]
 fn test_alloc_dealloc_one_page() {
-    let (_heap, mut b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let mut b = heap.allocator();
     let addr = b.allocate_pages(1, PAGE).unwrap();
     b.deallocate_pages(addr, 1);
     assert_eq!(b.free_pages(), 256);
     assert_eq!(b.used_pages(), 0);
 }
 
-#[def_test]
+#[test]
 fn test_alloc_multi_page() {
-    let (_heap, mut b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let mut b = heap.allocator();
     let addr = b.allocate_pages(4, PAGE).unwrap(); // order 2
     assert!(addr.is_multiple_of(PAGE));
     assert_eq!(b.used_pages(), 4);
@@ -88,9 +50,10 @@ fn test_alloc_multi_page() {
     assert_eq!(b.free_pages(), 256);
 }
 
-#[def_test]
+#[test]
 fn test_alloc_exhaust_then_free() {
-    let (_heap, mut b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let mut b = heap.allocator();
     let mut addrs = alloc::vec::Vec::new();
     // Allocate 256 single pages.
     for _ in 0..256 {
@@ -105,9 +68,10 @@ fn test_alloc_exhaust_then_free() {
     assert_eq!(b.free_pages(), 256);
 }
 
-#[def_test]
+#[test]
 fn test_merge_on_dealloc() {
-    let (_heap, mut b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let mut b = heap.allocator();
     // Allocate 8 single pages (order 0), then free them — they should
     // merge into larger blocks.
     let mut addrs = alloc::vec::Vec::new();
@@ -123,51 +87,52 @@ fn test_merge_on_dealloc() {
     assert_eq!(b.free_pages(), 256);
 }
 
-#[def_test]
+#[test]
 fn test_alloc_large_order() {
-    let (_heap, mut b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let mut b = heap.allocator();
     let addr = b.allocate_pages(64, PAGE).unwrap(); // order 6
     assert_eq!(b.used_pages(), 64);
     b.deallocate_pages(addr, 64);
     assert_eq!(b.free_pages(), 256);
 }
 
-#[def_test]
+#[test]
 fn test_add_region() {
     let heap1 = TestHeap::new(32);
     let heap2 = TestHeap::new(64);
     let mut b = BuddyAllocator::<PAGE>::new();
-    b.init_region(heap1.base(), heap1.size()).unwrap();
-    b.add_region(heap2.base(), heap2.size()).unwrap();
+    heap1.initialize(&mut b).unwrap();
+    heap2.register(&mut b).unwrap();
     assert_eq!(b.total_pages(), 96);
     assert_eq!(b.free_pages(), 96);
 }
 
-#[def_test]
+#[test]
 fn test_overlap_rejected() {
     let heap = TestHeap::new(64);
     let mut b = BuddyAllocator::<PAGE>::new();
-    b.init_region(heap.base(), heap.size()).unwrap();
+    heap.initialize(&mut b).unwrap();
     assert_eq!(
-        b.add_region(heap.base(), 32 * PAGE),
+        heap.register_range(&mut b, heap.base(), 32 * PAGE),
         Err(AllocError::MemoryOverlap)
     );
 }
 
-#[def_test]
+#[test]
 fn test_free_permutations_preserve_live_pages_and_fully_coalesce() {
     for pages in [256, 1024] {
         let heap = TestHeap::new(pages);
         for permutation in 0..3 {
             let mut b = BuddyAllocator::<PAGE>::new();
-            b.init_region(heap.base(), heap.size()).unwrap();
+            heap.initialize(&mut b).unwrap();
             let total = b.total_pages();
             let mut addrs = alloc::vec::Vec::new();
             for _ in 0..total {
                 let addr = b.allocate_pages(1, PAGE).unwrap();
                 // SAFETY: The allocation is exclusive and one page long.
                 // Arbitrary payload must never be read as free-list links.
-                unsafe { core::ptr::write_bytes(addr as *mut u8, 0xa5, PAGE) };
+                unsafe { core::ptr::write_bytes(heap.mapping_at(addr).as_mut_ptr(), 0xa5, PAGE) };
                 addrs.push(addr);
             }
             addrs.sort_unstable();
@@ -189,10 +154,10 @@ fn test_free_permutations_preserve_live_pages_and_fully_coalesce() {
             for (index, addr) in addrs.into_iter().enumerate() {
                 // SAFETY: This page has not yet been freed. Other frees must
                 // neither merge it nor overwrite its live payload.
-                let first = unsafe { *(addr as *const u8) };
+                let first = unsafe { *(heap.mapping_at(addr).as_ptr()) };
                 // SAFETY: This is the last initialized byte of the same live
                 // page; the allocation has not yet been returned to b.
-                let last = unsafe { *((addr + PAGE - 1) as *const u8) };
+                let last = unsafe { *(heap.mapping_at(addr + PAGE - 1).as_ptr()) };
                 assert_eq!(first, 0xa5);
                 assert_eq!(last, 0xa5);
                 b.deallocate_pages(addr, 1);
@@ -213,21 +178,25 @@ fn test_free_permutations_preserve_live_pages_and_fully_coalesce() {
     }
 }
 
-#[def_test]
+#[test]
 fn test_allocated_buddy_cannot_forge_free_membership() {
-    let (_heap, mut b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let mut b = heap.allocator();
     let live = b.allocate_pages(1, PAGE).unwrap();
     let released = b.allocate_pages(1, PAGE).unwrap();
     assert_eq!(live ^ PAGE, released);
-    // SAFETY: This still-allocated page belongs exclusively to the test.
-    // Even a well-formed header with a matching order is caller payload,
-    // not evidence that the page belongs to an allocator free list.
+    let foreign = TestHeap::new(1);
+    let foreign_allocator = foreign.allocator();
+    // SAFETY: copy a real free-node header from a disjoint inventory into this
+    // still-live page. Its global PageMeta flag must continue to reject it.
     unsafe {
-        (live as *mut FreeNode).write(FreeNode {
-            link: LinkedListAtomicLink::new(),
-            order: 0,
-        });
+        core::ptr::copy_nonoverlapping(
+            foreign.mapping().as_ptr(),
+            heap.mapping_at(live).as_mut_ptr(),
+            PAGE,
+        );
     }
+    drop(foreign_allocator);
     b.deallocate_pages(released, 1);
     assert_eq!(b.free_pages(), 255);
     assert!(b.allocate_pages_at(live, 2, PAGE).is_err());
@@ -237,48 +206,49 @@ fn test_allocated_buddy_cannot_forge_free_membership() {
     assert_eq!(b.free_pages(), 256);
 }
 
-#[def_test]
-fn test_bitmap_storage_is_reserved_and_overlap_checked() {
+#[test]
+fn test_all_pages_are_available_and_overlap_checked() {
     let heap = TestHeap::new(1024);
     let mut b = BuddyAllocator::<PAGE>::new();
-    b.init_region(heap.base(), heap.size()).unwrap();
-    assert_eq!(b.total_pages(), 1023);
-    assert_eq!(b.free_pages(), 1023);
-    assert!(b.allocate_pages_at(heap.base(), 1, PAGE).is_err());
+    heap.initialize(&mut b).unwrap();
+    assert_eq!(b.total_pages(), 1024);
+    assert_eq!(b.free_pages(), 1024);
+    assert_eq!(b.allocate_pages_at(heap.base(), 1, PAGE), Ok(heap.base()));
+    b.deallocate_pages(heap.base(), 1);
     assert_eq!(
-        b.add_region(heap.base(), PAGE),
+        heap.register_range(&mut b, heap.base(), PAGE),
         Err(AllocError::MemoryOverlap)
     );
     let mut addrs = alloc::vec::Vec::new();
     while let Ok(addr) = b.allocate_pages(1, PAGE) {
-        assert!(addr >= heap.base() + PAGE);
+        assert!(addr >= heap.base());
         addrs.push(addr);
     }
-    assert_eq!(addrs.len(), 1023);
+    assert_eq!(addrs.len(), 1024);
     for addr in addrs {
         b.deallocate_pages(addr, 1);
     }
     b.reset();
-    b.add_region(heap.base(), heap.size()).unwrap();
-    assert_eq!(b.free_pages(), 1023);
+    heap.register(&mut b).unwrap();
+    assert_eq!(b.free_pages(), 1024);
 }
 
-#[def_test]
-fn test_single_page_region_keeps_inline_metadata() {
+#[test]
+fn test_single_page_region_uses_resident_metadata() {
     let heap = TestHeap::new(1);
     let mut b = BuddyAllocator::<PAGE>::new();
-    b.init_region(heap.base(), heap.size()).unwrap();
+    heap.initialize(&mut b).unwrap();
     assert_eq!(b.allocate_pages(1, PAGE), Ok(heap.base()));
     assert_eq!(b.free_pages(), 0);
     b.deallocate_pages(heap.base(), 1);
     assert_eq!(b.free_pages(), 1);
 }
 
-#[def_test]
+#[test]
 fn test_alloc_at_preserves_each_unselected_page_once() {
     let heap = TestHeap::new(64);
     let mut b = BuddyAllocator::<PAGE>::new();
-    b.init_region(heap.base(), heap.size()).unwrap();
+    heap.initialize(&mut b).unwrap();
     let target = heap.base() + 20 * PAGE;
     assert_eq!(b.allocate_pages_at(target, 4, PAGE), Ok(target));
     assert_eq!(b.free_pages(), 60);
@@ -299,11 +269,12 @@ fn test_alloc_at_preserves_each_unselected_page_once() {
     b.deallocate_pages(heap.base(), 64);
 }
 
-#[def_test]
+#[test]
 fn test_alignment_and_region_edges_preserve_free_chunks() {
     let heap = TestHeap::new(64);
     let mut b = BuddyAllocator::<PAGE>::new();
-    b.init_region(heap.base() + PAGE, 62 * PAGE).unwrap();
+    heap.register_range(&mut b, heap.base() + PAGE, 62 * PAGE)
+        .unwrap();
     assert!(b.allocate_pages_at(heap.base() + PAGE, 4, PAGE).is_err());
     assert_eq!(b.free_pages(), 62);
     let aligned = b.allocate_pages(1, 16 * PAGE).unwrap();
@@ -321,21 +292,21 @@ fn test_alignment_and_region_edges_preserve_free_chunks() {
     assert_eq!(b.free_pages(), 62);
 }
 
-#[def_test]
+#[test]
 fn test_split_to_chunks_empty() {
     // zero size returns no chunks.
     let chunks: alloc::vec::Vec<_> = split_to_chunks::<PAGE>(0x1000, 0).collect();
     assert!(chunks.is_empty());
 }
 
-#[def_test]
+#[test]
 fn test_split_to_chunks_power_of_two() {
     // A 4-page range at a 4-page-aligned address yields a single order-2 chunk.
     let chunks: alloc::vec::Vec<_> = split_to_chunks::<PAGE>(0x0, 4 * PAGE).collect();
     assert_eq!(chunks, alloc::vec![(0x0, 2)]);
 }
 
-#[def_test]
+#[test]
 fn test_split_to_chunks_non_power_of_two() {
     // 3 pages starting at 0x3000 (page 3):
     // addr 0x3000, size 0x3000.
@@ -350,7 +321,7 @@ fn test_split_to_chunks_non_power_of_two() {
     assert_eq!(chunks, alloc::vec![(0x3000, 0), (0x4000, 1)]);
 }
 
-#[def_test]
+#[test]
 fn test_split_to_chunks_six_pages_unaligned() {
     // 6 pages starting at page 7 (addr 0x7000):
     // max_ord(0x7000) = 12-12 = 0, pages=6→max_by_size=2
@@ -364,11 +335,12 @@ fn test_split_to_chunks_six_pages_unaligned() {
     assert_eq!(chunks, alloc::vec![(0x7000, 0), (0x8000, 2), (0xC000, 0)]);
 }
 
-#[def_test]
+#[test]
 fn test_split_to_chunks_recombine_after_alloc() {
     // Allocate 3 pages, free them via split_to_chunks, then re-allocate.
     // The buddy should merge chunks back so that a 3-page request succeeds.
-    let (_heap, mut b) = make_alloc();
+    let heap = TestHeap::new(256);
+    let mut b = heap.allocator();
     let addr = b.allocate_pages(3, PAGE).unwrap();
     // Decompose the 3-page range and return each chunk.
     let chunks: alloc::vec::Vec<_> = split_to_chunks::<PAGE>(addr, 3 * PAGE).collect();
