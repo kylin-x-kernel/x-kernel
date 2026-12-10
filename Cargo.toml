@@ -15,6 +15,7 @@ members = [
     "util/kiface/crates/task-wait-api",
     "core/kpm",
     "drivers/base/kbus",
+    "drivers/base/kdevice",
     "drivers/base/kdriver",
     "drivers/base/pci",
     "drivers/firmware/fwnode",
@@ -281,6 +282,7 @@ virtio = { path = "drivers/devices/virtio" }
 # Internal: driver adapters and integration
 driver_os_api_xkernel = { path = "drivers/adapters/xkernel/provider", package = "driver-os-api-xkernel" }
 kdevmanager = { path = "drivers/integration/kdevmanager" }
+kdevice = { path = "drivers/base/kdevice" }
 kdevice_uevent = { path = "drivers/integration/kdevice-uevent", package = "kdevice-uevent" }
 
 # Internal: platform, firmware, and host driver support

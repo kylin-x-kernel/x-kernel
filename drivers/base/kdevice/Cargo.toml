@@ -1,0 +1,15 @@
+[package]
+name = "kdevice"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Device object model"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

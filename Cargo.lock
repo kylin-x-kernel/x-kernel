@@ -1377,6 +1377,7 @@ dependencies = [
  "fwnode",
  "intrusive-collections",
  "kalloc-types",
+ "kdevice",
  "kerrno",
  "kmutex",
  "kspin",
@@ -2446,6 +2447,10 @@ dependencies = [
  "kspin",
  "unittest",
 ]
+
+[[package]]
+name = "kdevice"
+version = "0.3.0-rc1"
 
 [[package]]
 name = "kdevice-uevent"
