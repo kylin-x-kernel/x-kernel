@@ -2331,8 +2331,11 @@ version = "0.3.0-rc1"
 name = "kbus"
 version = "0.3.0-rc1"
 dependencies = [
+ "kida",
  "klist",
+ "kmutex",
  "kspin",
+ "log",
 ]
 
 [[package]]
@@ -4010,6 +4013,7 @@ dependencies = [
  "kalloc-types",
  "karch",
  "kbuild_config",
+ "kbus",
  "kcpu_id_map",
  "kerrno",
  "khal",

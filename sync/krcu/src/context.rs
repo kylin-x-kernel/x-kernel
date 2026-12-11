@@ -92,7 +92,9 @@ pub(crate) fn request_reader_cleanup(current: &crate::host::CurrentReader<'_>) {
     // Preserve the caller's deferred exit: our temporary pin must not itself
     // trigger cleanup while restoring IRQ/preemption state. No IPI/controller
     // lock is acquired here; the active GP's timed pass delivers the kick.
-    with_preempt_check_deferred(|| drop(guard));
+    with_preempt_check_deferred(|| {
+        let _guard = guard;
+    });
 }
 
 /// Consumes local cleanup demand without completing a CPU observation.
@@ -183,7 +185,9 @@ fn check_reader_cleanup() {
             }
             // IRQ restoration may request work. The enclosing scheduler checkpoint
             // will inspect it; suppress only recursive checks during this release.
-            with_preempt_check_deferred(|| drop(guard));
+            with_preempt_check_deferred(|| {
+                let _guard = guard;
+            });
         }
     });
 }

@@ -1537,18 +1537,12 @@ mod tests_marks_t1;
 #[path = "../tests/host/cursor_r1.rs"]
 mod tests_cursor_r1;
 
-#[cfg(test)]
-#[path = "../tests/host/marks_r5.rs"]
-mod tests_marks_r5;
-
-#[cfg(test)]
-#[path = "../tests/host/value_t2.rs"]
-mod tests_value_t2;
-
+// Host-lane negative-control pins (expected-panic auditor traps). Named
+// away from the cfg(unittest) mirrors so both mounts coexist.
 #[cfg(test)]
 #[path = "../tests/host/alloc_t3.rs"]
-mod tests_alloc_t3;
+mod tests_alloc_t3_negctl;
 
 #[cfg(test)]
 #[path = "../tests/host/usermark_t3.rs"]
-mod tests_usermark_t3;
+mod tests_usermark_t3_negctl;

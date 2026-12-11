@@ -428,6 +428,7 @@ fn root_growth_preserves_an_existing_payload_borrow() {
     // tier, so the owner-entry contract refuses align-1 dangling pointers
     // at runtime; this fixture documents that by using a compliant type.
     #[repr(align(4))]
+    #[derive(Debug, PartialEq, Eq)]
     struct AlignedZst;
     let units = XArray::<KBox<AlignedZst>>::new();
     for key in [0, 64, usize::MAX] {

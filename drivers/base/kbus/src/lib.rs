@@ -24,7 +24,28 @@
 //!    (registration takes and returns nothing but the protocol handle, so
 //!    no upstream type can leak in — if a consumer seems to require one,
 //!    that is a stop-and-rule point, not a license to widen the leaf).
-//! 3. The `BusDevice` / `BusDriver` protocols themselves, with minimal
+//! 3. Naming (the model-name waterfall, split as Linux splits it:
+//!    `dev_set_name` BEFORE `device_add`):
+//!    `settle_model_name(device, Option<name>)` runs the waterfall
+//!    outside any roster lock — the override shape (PCI BDF strings,
+//!    firmware node names) is used verbatim; otherwise the bus's
+//!    fallback rule composes from its private ordinal pool (a `kida`,
+//!    the counterpart of `dev->id`; refused compositions return their
+//!    ordinal at once, while numbers settled for admitted objects return
+//!    when the object-unregistration chain lands — the deliberate
+//!    half-boundary, not a leak); neither, and the settlement is refused
+//!    (`RegisterError::NoName`, the `-EINVAL` arm — settlement fails
+//!    closed; roster admission is the separate, infallible idempotent
+//!    step, and the object's name-bearing field lands with the caller
+//!    that consumes this result). An empty name is `InvalidName` (a
+//!    parameter bug). The settled string belongs to the registration
+//!    path (the object's field from admission on); `register_device`
+//!    then links the handle and keeps NO name copy — one authority,
+//!    no roster double-entry. **Display name** (`BusDevice::name`,
+//!    type-level, static) and **model name** (per-bus unique instance
+//!    name) are two different words by ruling: nothing in this crate
+//!    uses the bare word for both.
+//! 4. The `BusDevice` / `BusDriver` protocols themselves, with minimal
 //!    method sets derived from their actual consumers (match dispatch,
 //!    removal walk, power transition, logging).
 //!
@@ -33,12 +54,23 @@
 //! are inside the allowed perimeter.
 //!
 //! Linux counterpart (PRINCIPLES P11): `struct bus_type` callbacks
-//! (drivers/base/bus.c:941 bus_register — type registration) plus the
+//! (`bus_register()` in drivers/base/bus.c — type registration) plus the
 //! per-bus device list; NOT a like-for-like: this repo's `BusInstance` is a
 //! multi-instance object (one child bus per PCI-to-PCI bridge) where Linux
 //! has a single `bus_type` instance per bus kind. The two-word ruling
 //! stands: `bus_register` = type registration, `bus_instance_add` =
 //! instance birth (difference documented in the P2 family).
+//! 5. Same-slot self-check: `find_device` / `find_driver` walk the bus's
+//!    own roster with a caller predicate and return a pinned handle
+//!    (Linux `pci_get_slot()` / `bus_find_device()` — search lives on the
+//!    bus, not in a global table). The walk deliberately continues past the
+//!    first match to COUNT duplicates: coordinate uniqueness becomes
+//!    gate-enforced only with the object move, so during the transition a
+//!    second match is a ghost worth naming — extra hits log one
+//!    `duplicate slot match: kept X, also Y` warning while the call still
+//!    returns the first. This is kbus's sole use of the `log` tool (same
+//!    allowed tier as kspin/klist); the planned global-lookup retirement
+//!    enters through these ports: locate the bus instance, then find.
 
 #![no_std]
 #![deny(missing_docs)]
@@ -49,4 +81,4 @@ mod instance;
 mod proto;
 
 pub use instance::BusInstance;
-pub use proto::{BusDevice, BusDriver};
+pub use proto::{BusDevice, BusDriver, BusNaming, RegisterError};

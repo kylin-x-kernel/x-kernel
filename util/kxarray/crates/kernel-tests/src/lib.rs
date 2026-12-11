@@ -24,3 +24,8 @@ unittest::path_mod_test!(tests_migration, "../ut-tests/migration.rs");
 unittest::path_mod_test!(tests_retirement, "../ut-tests/retirement.rs");
 #[cfg(target_os = "none")]
 unittest::path_mod_test!(tests_kida, "../../../../kida/ut-tests/kida_contract.rs");
+#[cfg(target_os = "none")]
+unittest::path_mod_test!(
+    tests_kbus,
+    "../../../../../drivers/base/kbus/ut-tests/kbus_inventory.rs"
+);
