@@ -29,20 +29,22 @@
 //!    initialization complete before the list lock is taken; the critical
 //!    section only links or unlinks. This is what keeps interrupt-reachable
 //!    list operations honest (a `SpinNoIrq`-style guard must not guard an
-//!    allocator call) — precedent: the deferred-probe queue header
-//!    (`drivers/base/drvcore/src/lifecycle/deferred.rs:6-8`).
+//!    allocator call) — precedent: the module header of the
+//!    deferred-probe queues
+//!    (`drivers/base/drvcore/src/lifecycle/deferred.rs`).
 //! 2. **Validate before removing.** Every liveness judgement (pointer
 //!    matches, link is currently part of this list) must be read under the
 //!    same lock that later removes the node; a pointer captured outside the
 //!    lock never re-enters one as a trusted cursor. Precedent: the walk
-//!    re-anchor check (`drivers/base/kbus/src/instance.rs:219-225`).
+//!    re-anchor check in this base's own `KWalk::next` (shape ②).
 //! 3. **The SAFETY note has three fixed parts.** For every `Adapter`
 //!    implementation or `container_of` use, the note states (a) the
 //!    precondition the backend contract supplies (live, initialized node;
 //!    uniquely linked), (b) which lock serializes access, and (c) why the
 //!    two directions line out (`offset_of!` forward, `container_of!`
-//!    backward over the exact same field). Template:
-//!    `drivers/base/drvcore/src/lifecycle/deferred.rs:66-104`.
+//!    backward over the exact same field). Template: the hand-written
+//!    `RequestAdapter` in
+//!    `drivers/base/drvcore/src/lifecycle/deferred.rs`.
 //!
 //! Nodes reached through these types are raw intrusions: sharing a node
 //! across two threads without an external lock is UB regardless of which

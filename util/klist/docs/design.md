@@ -72,8 +72,8 @@ KList<T: ?Sized + Send + Sync, G: BaseGuard = NoPreempt>
 ```
 
 Public surface (root re-exports): the `KList` type with `new`, `insert`,
-`remove`, `walk`, `count` and its `Default` impl, and the `KWalk`
-iterator type implementing `Iterator<Item = Arc<T>>`.
+`remove`, `find`, `walk`, `count` and its `Default` impl, and the
+`KWalk` iterator type implementing `Iterator<Item = Arc<T>>`.
 
 Protocol properties, each pinned by a group in `tests/klist_contract.rs`:
 
@@ -92,6 +92,12 @@ Protocol properties, each pinned by a group in `tests/klist_contract.rs`:
   by its `Arc`, and releases the old anchor outside the lock; an
   unlinked node dies only when roster and walk have both let go while
   yielded handles keep the value alive (group 5);
+- **find-by-predicate** — `find` runs the scan on the walk protocol:
+  the predicate is evaluated OUTSIDE the lock on value-level clones,
+  the scan stops at the first link-order hit, and the returned handle
+  is that pinned clone (never an index to re-lookup); a concurrent
+  remove can still take the value right after, the same openness every
+  walk step has (group 10);
 - **count coherence** — `count` shares the list's critical section
   (group 6);
 - **thread shape** — `KList` is `Send + Sync` by the roster proof;
@@ -111,9 +117,11 @@ a different type, not this one with another parameter.
 
 - `intrusive-collections.workspace = true` — the backend. The workspace
   root declares it in `[workspace.dependencies]`; this crate is the
-  designated sole member-level holder (12-10 ruling), while pre-migration
-  consumers (kbus, drvcore, kirq, and the batch-2/3 crates) still declare
-  it directly until their batches retire those uses;
+  designated sole member-level holder (12-10 ruling): the first consumer,
+  kbus, already runs on this base and declares no backend dependency of
+  its own, while the remaining pre-migration holders (drvcore, kirq, and
+  the batch-2/3 crates) still declare it directly until their batches
+  retire those uses;
 - `kspin.workspace = true` — `SpinLock`, `BaseGuard`, `NoPreempt`,
   `NoPreemptIrqSave`;
 - no features; `#![no_std]` with `extern crate alloc`;
@@ -138,16 +146,16 @@ Cargo.toml                    backend + kspin (the designated sole holder,
 src/lib.rs                    head notes, root re-export list
 src/link.rs                   shape ① re-exports + discipline template
 src/list.rs                   shape ② roster (pin, KList, KWalk)
-tests/klist_contract.rs       nine host-lane contract groups
+tests/klist_contract.rs       ten host-lane contract groups
 docs/design.md / docs/security.md
 ```
 
 ## Migration and open ledgers
 
-Batch plan: batch 1 migrates the bus rosters in
-`drivers/base/kbus/src/instance.rs` (scheduled after the upstream ruling
-on bus-listing identity lands); batch 2 migrates `drvcore` deferred +
-`kirq` to shape ①; batch 3 covers the core domain crate by crate. The check-deps
+Batch plan: batch 1 (landed) migrated the bus rosters — kbus now depends
+on this crate instead of the backend (`drivers/base/kbus/src/instance.rs`
+is a pure facade); batch 2 migrates `drvcore` deferred + `kirq` to shape
+①; batch 3 covers the core domain crate by crate. The check-deps
 rule 4 (backend-root bans for every other crate, with a ratcheting
 exemption list) is a scripted-knife TODO — this crate ships no build-
 file enforcement itself. `KList::is_empty` is deliberately unshipped

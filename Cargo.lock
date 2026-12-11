@@ -2331,7 +2331,7 @@ version = "0.3.0-rc1"
 name = "kbus"
 version = "0.3.0-rc1"
 dependencies = [
- "intrusive-collections",
+ "klist",
  "kspin",
 ]
 

@@ -112,15 +112,18 @@ Group 1 listing, group 2 (threat 2), group 3 (record-before-death),
 group 4 (identity), group 5 (threat 1, full refcount sequence),
 group 6 (threat 5), group 7 (threat 3), groups 8-9 (instantiation axes
 with their honest host-lane scope; the guard-threading axis is carried
-by the compile-time coercion, which fails the KERNEL build if broken).
-`make host-tests` runs all nine; a kernel-lane UT mirror is scheduled
-with batch 1 (first real consumer).
+by the compile-time coercion, which fails the KERNEL build if broken),
+group 10 (`find`: first-hit-wins scan returning the pinned handle — its
+predicate-runs-outside-the-lock property is structural, the scan IS the
+walk). `make host-tests` runs all ten; a kernel-lane UT mirror arrives
+with the first kernel consumer.
 
 ## Residual and follow-ups
 
-- No kernel consumer exists yet, so kernel-lane runtime coverage of
-  klist arrives with batch 1; until then the crate is exercised on the
-  host lane and compiled (incl. the coercion) for the kernel targets.
+- The first consumer (kbus) rides the host lane, so kernel-lane runtime
+  coverage of klist arrives when a kernel-linked consumer lands; until
+  then the crate is exercised on the host lane and compiled (incl. the
+  coercion) for the kernel targets.
 - Check-deps rule 4 (backend-root machine enforcement) is a separate
   scripted-knife task; its absence is tracked in the reorg ledger, not
   silently assumed.

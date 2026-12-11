@@ -58,9 +58,10 @@ struct Roster<T: ?Sized> {
 // Cell-based list links are never touched by two threads at once.
 // Everything reachable out of a node is send-shareable by contract: the
 // value is an `Arc<T>` and `KList` bounds `T: Send + Sync`. This is the
-// same argument the bus rosters state (drivers/base/kbus/src/instance.rs
-// 58-64) and the deferred-probe adapter states for its nodes. The
-// compile-time pin lives in the host suite.
+// same argument the bus rosters carried before sinking into this base,
+// and the deferred-probe adapter states for its nodes
+// (drivers/base/drvcore/src/lifecycle/deferred.rs). The compile-time
+// pin lives in the host suite.
 //
 // SAFETY: see the proof above.
 unsafe impl<T: ?Sized + Send + Sync> Send for Roster<T> {}
@@ -153,6 +154,21 @@ impl<T: ?Sized + Send + Sync, G: BaseGuard> KList<T, G> {
         // outside the lock.
         drop(removed);
         handle
+    }
+
+    /// First listed handle satisfying `pred`, in link order — the
+    /// predicate scan runs on the walk protocol: evaluations happen
+    /// OUTSIDE the lock on value-level clones, the scan stops at the
+    /// first hit, and the returned handle is the already-pinned clone
+    /// (never an index to re-lookup). This is the shape listing
+    /// consumers (bus find-by-property) need from a roster; a racing
+    /// remove may still take the value between predicate and return —
+    /// the same openness every [`KWalk`] step has.
+    pub fn find<F>(&self, mut pred: F) -> Option<Arc<T>>
+    where
+        F: FnMut(&T) -> bool,
+    {
+        self.walk().find(|handle| pred(handle))
     }
 
     /// Walk the listed handles (klist anchor protocol; see [`KWalk`]).

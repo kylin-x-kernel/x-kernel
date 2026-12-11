@@ -314,3 +314,56 @@ fn bus_instance_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<BusInstance>();
 }
+
+/// Group 9 — detach timing spec (batch-1 addition; groups 1-8 untouched):
+/// at the moment the bus runs the detach notification, the entry is
+/// ALREADY off the roster (count probe taken inside the callback) and
+/// the handle is fully live (value access) — pinning the migrated
+/// shape "node retired, handle lives" as a spec, not a footnote.
+#[test]
+fn detach_callback_sees_clean_roster_and_live_handle() {
+    use std::sync::{Mutex, Weak};
+
+    struct Watched {
+        name: &'static str,
+        bus: Weak<BusInstance>,
+        observed: Mutex<Option<usize>>,
+    }
+
+    impl BusDevice for Watched {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn on_bus_detach(&self) {
+            // The bus is alive during detach (the roster held it via the
+            // test's own Arc; upgrade is the probe's window).
+            let bus = self.bus.upgrade().expect("bus outlives the callback");
+            let count = bus.device_count();
+            let _readable = self.name.len(); // handle usable inside the callback
+            *self.observed.lock().unwrap() = Some(count);
+        }
+    }
+
+    let bus = Arc::new(BusInstance::new("test-bus"));
+    let watched = Arc::new(Watched {
+        name: "watched",
+        bus: Arc::downgrade(&bus),
+        observed: Mutex::new(None),
+    });
+    let handle: Arc<dyn BusDevice> = watched.clone();
+    bus.register_device(handle.clone());
+    assert_eq!(bus.device_count(), 1);
+
+    let back = bus
+        .unregister_device(&handle)
+        .expect("listed handle unregisters");
+    assert_eq!(
+        *watched.observed.lock().unwrap(),
+        Some(0),
+        "the roster is empty while the bus notifies (record-before-death)"
+    );
+    assert!(Arc::ptr_eq(&back, &handle));
+    assert_eq!(back.name(), "watched", "the returned handle stays usable");
+    assert_eq!(bus.device_count(), 0);
+}

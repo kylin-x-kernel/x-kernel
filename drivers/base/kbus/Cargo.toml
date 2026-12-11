@@ -10,7 +10,7 @@ repository.workspace = true
 documentation.workspace = true
 
 [dependencies]
-intrusive-collections.workspace = true
+klist.workspace = true
 kspin.workspace = true
 
 [lints]

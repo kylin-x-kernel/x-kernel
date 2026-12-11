@@ -14,11 +14,10 @@
 //!    name only; any outward numeric id is an interface-layer concern
 //!    (the registry's `BusId` bridge), not part of the bus model.
 //! 2. `BusInstance` rosters: devices and drivers are both listed as
-//!    bus-side intrusive list nodes (`Arc` wrappers carrying the handle,
-//!    the stand-in for Linux's `knode_bus` — node under the bus's name,
-//!    never inside the registrant) and read by a klist-protocol walk
-//!    (the cursor's node pinned by the walk; yielded handles are
-//!    device-level clones).
+//!    `KList` rosters from the klist base (nodes under the bus's name,
+//!    never inside the registrant — the stand-in for Linux's `knode_bus`
+//!    shape; reads run the base's klist anchor protocol, yielded handles
+//!    are device-level clones).
 //!    Rosters are keyed by handle on both sides: unregister matches
 //!    pointer equality, link order is registration order. The trait
 //!    definitions are kbus-owned and MUST NOT reference upstream types
@@ -30,8 +29,8 @@
 //!    removal walk, power transition, logging).
 //!
 //! The leaf boundary this crate keeps: no driver-model peer or upstream
-//! library as a dependency; low-level kernel primitives (kspin,
-//! intrusive-collections) are inside the allowed perimeter.
+//! library as a dependency; low-level kernel primitives (kspin, klist)
+//! are inside the allowed perimeter.
 //!
 //! Linux counterpart (PRINCIPLES P11): `struct bus_type` callbacks
 //! (drivers/base/bus.c:941 bus_register — type registration) plus the
@@ -49,5 +48,5 @@ extern crate alloc;
 mod instance;
 mod proto;
 
-pub use instance::{BusInstance, DeviceWalk, DriverWalk};
+pub use instance::BusInstance;
 pub use proto::{BusDevice, BusDriver};

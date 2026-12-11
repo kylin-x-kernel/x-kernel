@@ -11,7 +11,8 @@
 //! klist rides the host lane like kbus. The seven generic groups re-run
 //! the accepted bus-roster probes (`drivers/base/kbus/tests/kbus_inventory.rs`)
 //! against the base itself; groups 8-9 carry the two design claims that no
-//! bus probe covered (the guard parameter and `?Sized` handles).
+//! bus probe covered (the guard parameter and `?Sized` handles); group 10
+//! pins the `find` contract (first-hit scan returning the pinned handle).
 
 use std::sync::Arc;
 
@@ -239,4 +240,44 @@ fn sized_handles_round_trip() {
     assert!(Arc::ptr_eq(&listed, &a));
     assert!(Arc::ptr_eq(&list.remove(&a).expect("listed"), &a));
     assert_eq!(list.count(), 0);
+}
+
+/// Group 10 — `find`: predicate scan over the anchor protocol. First hit
+/// in link order wins, the returned handle IS the live listing (pinned
+/// value clone, not a re-lookup key), removals reshuffle who answers, and
+/// a drained roster misses. The predicate runs between walk steps — never
+/// under the lock.
+#[test]
+fn find_returns_first_pinned_handle() {
+    let list = KList::<dyn Named>::new();
+    let a: Arc<dyn Named> = item("a");
+    let b: Arc<dyn Named> = item("b");
+    list.insert(a.clone());
+    list.insert(b.clone());
+
+    let hit = list.find(|d| d.name() == "b").expect("predicate matches b");
+    assert!(Arc::ptr_eq(&hit, &b), "the handle itself, pinned");
+    assert!(list.find(|d| d.name() == "zz").is_none(), "a miss is None");
+
+    // First-hit semantics on indistinguishable payloads: link order wins,
+    // and the survivor answers once the first twin departs.
+    let t1: Arc<dyn Named> = item("twin");
+    let t2: Arc<dyn Named> = item("twin");
+    let twins = KList::<dyn Named>::new();
+    twins.insert(t1.clone());
+    twins.insert(t2.clone());
+    assert!(
+        Arc::ptr_eq(&twins.find(|d| d.name() == "twin").unwrap(), &t1),
+        "the earlier listing answers first"
+    );
+    drop(twins.remove(&t1).expect("first twin removes"));
+    assert!(
+        Arc::ptr_eq(&twins.find(|d| d.name() == "twin").unwrap(), &t2),
+        "after the first twin departs, the survivor answers"
+    );
+    drop(twins.remove(&t2));
+    assert!(
+        twins.find(|d| d.name() == "twin").is_none(),
+        "drained is drained"
+    );
 }
