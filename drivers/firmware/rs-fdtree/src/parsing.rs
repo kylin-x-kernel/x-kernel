@@ -67,6 +67,15 @@ impl<'a> FdtData<'a> {
         Some(ret)
     }
 
+    /// Read an unsigned number encoded in one or two big-endian cells.
+    pub(crate) fn read_cell_number(&mut self, cells: u32) -> Option<u64> {
+        match cells {
+            1 => Some(u64::from(self.u32()?.get())),
+            2 => Some(self.u64()?.get()),
+            _ => None,
+        }
+    }
+
     pub fn skip(&mut self, n_bytes: usize) {
         self.bytes = self.bytes.get(n_bytes..).unwrap_or_default()
     }

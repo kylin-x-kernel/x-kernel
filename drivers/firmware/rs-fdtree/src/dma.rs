@@ -4,9 +4,13 @@
 
 //! Pure local DT DMA declarations, without host DMA policy or hardware access.
 
-use crate::{FdtNode, PropertyError};
+use crate::{FdtNode, PropertyError, parsing::FdtData};
 
 /// One DMA window between a bus and its immediate parent address space.
+///
+/// Windows yielded by [`DmaRangeIter`] are already validated. Call
+/// [`Self::validate`] after constructing or modifying a `DmaRange` directly,
+/// before calling [`Self::contains`] or [`Self::translate`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmaRange {
     /// First address visible on the child bus.
@@ -15,6 +19,50 @@ pub struct DmaRange {
     pub parent_addr: u64,
     /// Window length in bytes.
     pub size: u64,
+}
+
+impl DmaRange {
+    /// Validate that this window is non-empty and fits in both address spaces.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DmaRangeError::EmptyWindow`] if `size` is zero, or
+    /// [`DmaRangeError::AddressOverflow`] if the child bus or parent interval
+    /// extends past `u64::MAX`.
+    pub fn validate(&self) -> Result<(), DmaRangeError> {
+        let last = self.size.checked_sub(1).ok_or(DmaRangeError::EmptyWindow)?;
+        self.bus_addr
+            .checked_add(last)
+            .ok_or(DmaRangeError::AddressOverflow)?;
+        self.parent_addr
+            .checked_add(last)
+            .ok_or(DmaRangeError::AddressOverflow)?;
+        Ok(())
+    }
+
+    /// Return whether this window contains `[address, address + size)`.
+    ///
+    /// `address` is a child bus address. The entire interval must fall within
+    /// the window, and empty intervals (`size == 0`) always return `false`.
+    /// Assumes `self` has passed [`Self::validate`].
+    pub fn contains(&self, address: u64, size: u64) -> bool {
+        let Some(offset) = address.checked_sub(self.bus_addr) else {
+            return false;
+        };
+        size != 0 && size <= self.size.saturating_sub(offset)
+    }
+
+    /// Translate `[address, address + size)` from the child bus to the parent bus.
+    ///
+    /// Returns the translated parent bus start address if the entire interval is
+    /// contained in this window (see [`Self::contains`]), or `None` otherwise.
+    /// Assumes `self` has passed [`Self::validate`].
+    pub fn translate(&self, address: u64, size: u64) -> Option<u64> {
+        if !self.contains(address, size) {
+            return None;
+        }
+        self.parent_addr.checked_add(address - self.bus_addr)
+    }
 }
 
 /// Invalid or unsupported local DMA property encoding.
@@ -45,6 +93,50 @@ pub enum DmaRanges<'a> {
     Windows(DmaRangeIter<'a>),
 }
 
+/// Validated 32-bit cell widths (`1` or `2` each) for one `dma-ranges` tuple.
+#[derive(Debug)]
+struct RangeLayout {
+    bus_cells: u32,
+    parent_cells: u32,
+    size_cells: u32,
+}
+
+impl RangeLayout {
+    fn new(bus_cells: u32, parent_cells: u32, size_cells: u32) -> Result<Self, DmaRangeError> {
+        if ![bus_cells, parent_cells, size_cells]
+            .into_iter()
+            .all(|cells| matches!(cells, 1 | 2))
+        {
+            return Err(DmaRangeError::UnsupportedCells);
+        }
+        Ok(Self {
+            bus_cells,
+            parent_cells,
+            size_cells,
+        })
+    }
+
+    fn tuple_bytes(&self) -> usize {
+        (self.bus_cells + self.parent_cells + self.size_cells) as usize * 4
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<DmaRange, DmaRangeError> {
+        let mut stream = FdtData::new(bytes);
+        let mut read = |cells| {
+            stream
+                .read_cell_number(cells)
+                .ok_or(DmaRangeError::TruncatedTuple)
+        };
+        let range = DmaRange {
+            bus_addr: read(self.bus_cells)?,
+            parent_addr: read(self.parent_cells)?,
+            size: read(self.size_cells)?,
+        };
+        range.validate()?;
+        Ok(range)
+    }
+}
+
 /// Allocation-free iteration over local DMA windows.
 ///
 /// Address arithmetic is checked per tuple. Callers must reject an invalid tuple
@@ -52,36 +144,24 @@ pub enum DmaRanges<'a> {
 #[derive(Debug)]
 pub struct DmaRangeIter<'a> {
     tuples: core::slice::ChunksExact<'a, u8>,
-    bus_bytes: usize,
-    parent_bytes: usize,
+    layout: RangeLayout,
 }
 
-fn number(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0, |value, byte| (value << 8) | u64::from(*byte))
+impl DmaRangeIter<'_> {
+    fn single(mut self) -> Result<DmaRange, DeviceDmaError> {
+        let range = self.next().ok_or(DeviceDmaError::InvalidWindow)??;
+        if self.next().transpose()?.is_some() {
+            return Err(DeviceDmaError::MultiWindow);
+        }
+        Ok(range)
+    }
 }
 
 impl Iterator for DmaRangeIter<'_> {
     type Item = Result<DmaRange, DmaRangeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let tuple = self.tuples.next()?;
-        let parent_end = self.bus_bytes + self.parent_bytes;
-        let range = DmaRange {
-            bus_addr: number(&tuple[..self.bus_bytes]),
-            parent_addr: number(&tuple[self.bus_bytes..parent_end]),
-            size: number(&tuple[parent_end..]),
-        };
-        let Some(last_offset) = range.size.checked_sub(1) else {
-            return Some(Err(DmaRangeError::EmptyWindow));
-        };
-        if range.bus_addr.checked_add(last_offset).is_none()
-            || range.parent_addr.checked_add(last_offset).is_none()
-        {
-            return Some(Err(DmaRangeError::AddressOverflow));
-        }
-        Some(Ok(range))
+        self.tuples.next().map(|tuple| self.layout.decode(tuple))
     }
 }
 
@@ -109,23 +189,12 @@ pub fn parse_dma_ranges(
     if bytes.is_empty() {
         return Ok(DmaRanges::Identity);
     }
-    if ![bus_address_cells, parent_address_cells, size_cells]
-        .iter()
-        .all(|cells| matches!(cells, 1 | 2))
-    {
-        return Err(DmaRangeError::UnsupportedCells);
-    }
-    let bus_bytes = bus_address_cells as usize * 4;
-    let parent_bytes = parent_address_cells as usize * 4;
-    let tuple_bytes = bus_bytes + parent_bytes + size_cells as usize * 4;
-    if !bytes.len().is_multiple_of(tuple_bytes) {
+    let layout = RangeLayout::new(bus_address_cells, parent_address_cells, size_cells)?;
+    let tuples = bytes.chunks_exact(layout.tuple_bytes());
+    if !tuples.remainder().is_empty() {
         return Err(DmaRangeError::TruncatedTuple);
     }
-    Ok(DmaRanges::Windows(DmaRangeIter {
-        tuples: bytes.chunks_exact(tuple_bytes),
-        bus_bytes,
-        parent_bytes,
-    }))
+    Ok(DmaRanges::Windows(DmaRangeIter { tuples, layout }))
 }
 
 /// A device DMA window translated into CPU physical addresses by DT rules.
@@ -210,29 +279,23 @@ impl<'b, 'a: 'b> FdtNode<'b, 'a> {
     /// IOMMU or interconnect topology and untranslatable windows.
     pub fn device_dma_window(self) -> Result<Option<DeviceDmaWindow>, DeviceDmaError> {
         reject_unsupported_dma_topology(self)?;
+        let (node, range) = self.find_dma_declaration()?;
+        let cpu_addr = translate_to_cpu(node, range.parent_addr, range.size)?;
+        Ok(Some(DeviceDmaWindow {
+            bus_addr: range.bus_addr,
+            cpu_addr,
+            size: range.size,
+        }))
+    }
+
+    fn find_dma_declaration(self) -> Result<(Self, DmaRange), DeviceDmaError> {
         let mut node = self.parent().ok_or(DeviceDmaError::Missing)?;
         let mut first = true;
         loop {
             match node.dma_ranges()? {
                 DmaRanges::Absent if !first => return Err(DeviceDmaError::Missing),
                 DmaRanges::Absent | DmaRanges::Identity => {}
-                DmaRanges::Windows(windows) => {
-                    let mut selected = None;
-                    for range in windows {
-                        let range = range?;
-                        if selected.is_some() {
-                            return Err(DeviceDmaError::MultiWindow);
-                        }
-                        selected = Some(range);
-                    }
-                    let range = selected.ok_or(DeviceDmaError::InvalidWindow)?;
-                    let cpu_addr = translate_to_cpu(node, range.parent_addr, range.size)?;
-                    return Ok(Some(DeviceDmaWindow {
-                        bus_addr: range.bus_addr,
-                        cpu_addr,
-                        size: range.size,
-                    }));
-                }
+                DmaRanges::Windows(windows) => return Ok((node, windows.single()?)),
             }
             node = node.parent().ok_or(DeviceDmaError::Missing)?;
             first = false;
@@ -332,42 +395,19 @@ fn translate_to_cpu(
 }
 
 fn translate_one(node: FdtNode<'_, '_>, address: u64, size: u64) -> Result<u64, DeviceDmaError> {
-    match node.dma_ranges()? {
-        DmaRanges::Absent | DmaRanges::Identity => Ok(address),
-        DmaRanges::Windows(windows) => {
-            let mut translated = None;
-            for range in windows {
-                let range = range?;
-                let Some(offset) = window_offset(range.bus_addr, range.size, address, size) else {
-                    continue;
-                };
-                if translated.is_some() {
-                    // Overlapping ancestor windows make the mapping ambiguous.
-                    return Err(DeviceDmaError::UnsupportedTranslation);
-                }
-                translated = Some(
-                    range
-                        .parent_addr
-                        .checked_add(offset)
-                        .ok_or(DeviceDmaError::InvalidWindow)?,
-                );
-            }
-            translated.ok_or(DeviceDmaError::InvalidWindow)
+    let DmaRanges::Windows(windows) = node.dma_ranges()? else {
+        return Ok(address);
+    };
+    let mut translated = None;
+    for range in windows {
+        if let Some(parent_addr) = range?.translate(address, size)
+            && translated.replace(parent_addr).is_some()
+        {
+            // Overlapping ancestor windows make the mapping ambiguous.
+            return Err(DeviceDmaError::UnsupportedTranslation);
         }
     }
-}
-
-/// Offset of `[address, address + size)` inside a window, if it is contained.
-fn window_offset(start: u64, length: u64, address: u64, size: u64) -> Option<u64> {
-    if size == 0 {
-        return None;
-    }
-    let offset = address.checked_sub(start)?;
-    let last_offset = length.checked_sub(1)?;
-    if size - 1 > last_offset.checked_sub(offset)? {
-        return None;
-    }
-    Some(offset)
+    translated.ok_or(DeviceDmaError::InvalidWindow)
 }
 
 fn dma_cells(node: FdtNode<'_, '_>, name: &str, default: u32) -> Result<u32, DmaRangeError> {
