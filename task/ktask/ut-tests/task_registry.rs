@@ -11,11 +11,16 @@ use unittest::{assert, assert_eq, def_test};
 
 use super::{Registration, TaskRegistry, slot::Slot};
 
-struct DropCount(Arc<AtomicUsize>);
+/// A slot payload that reports both its contents and its destruction, so a test
+/// can tell "still the generation I read" apart from "some later reuse".
+struct Counted {
+    value: usize,
+    drops: Arc<AtomicUsize>,
+}
 
-impl Drop for DropCount {
+impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Release);
+        self.drops.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -23,17 +28,23 @@ impl Drop for DropCount {
 fn registry_slot_waits_for_all_readers_without_blocking_retirement() {
     let drops = Arc::new(AtomicUsize::new(0));
     let slot = Slot::new();
-    assert!(slot.try_insert(DropCount(drops.clone())).is_ok());
+    assert!(slot.try_insert(Counted { value: 19, drops: drops.clone() }).is_ok());
     let first = slot.read().unwrap();
     let second = slot.read().unwrap();
     slot.retire();
     assert!(slot.read().is_none());
+    // Both readers still see the retired generation's payload, and it is the
+    // generation they acquired, not a recycled one.
+    assert_eq!(first.value, 19);
+    assert_eq!(second.value, 19);
     assert_eq!(drops.load(Ordering::Acquire), 0);
     drop(first);
     assert_eq!(drops.load(Ordering::Acquire), 0);
     drop(second);
     assert_eq!(drops.load(Ordering::Acquire), 1);
-    assert!(slot.try_insert(DropCount(drops.clone())).is_ok());
+    // The slot is reusable once every guard of the retired generation is gone.
+    assert!(slot.try_insert(Counted { value: 23, drops: drops.clone() }).is_ok());
+    assert_eq!(slot.read().unwrap().value, 23);
     slot.retire();
     assert_eq!(drops.load(Ordering::Acquire), 2);
 }
@@ -122,4 +133,110 @@ fn registry_layout_cost_matches_inline_storage() {
     assert_eq!(core::mem::size_of::<Registration>(), core::mem::size_of::<usize>());
     assert_eq!(core::mem::size_of::<Slot<crate::WeakKtaskRef>>(), 4 * core::mem::size_of::<usize>());
     assert_eq!(core::mem::size_of::<TaskRegistry>(), kbuild_config::NR_CPUS * 4096 * 4 * core::mem::size_of::<usize>());
+}
+
+/// A retired generation's reader must not hold up the retirement itself: the
+/// writer's `retire()` returns without waiting, the payload stays alive only as
+/// long as the guard lives, and the destruction happens in the reader's context.
+#[def_test]
+fn remote_retirement_does_not_wait_for_a_paused_reader() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let slot = Arc::new(Slot::<Counted>::new());
+    assert!(slot.try_insert(Counted { value: 41, drops: drops.clone() }).is_ok());
+
+    let acquired = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let reader_dropped = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let reader_slot = slot.clone();
+    let reader_acquired = acquired.clone();
+    let reader_release = release.clone();
+    let reader_done = reader_dropped.clone();
+    let reader_observed = Arc::new(AtomicUsize::new(usize::MAX));
+    let observed = reader_observed.clone();
+    let task = crate::spawn(move || {
+        let guard = reader_slot.read().unwrap();
+        reader_acquired.store(true, Ordering::Release);
+        while !reader_release.load(Ordering::Acquire) {
+            crate::yield_now();
+        }
+        // The retired generation is still readable from here. The value is
+        // recorded rather than asserted: this lane's assertion macros return a
+        // test result, which a spawned task body cannot carry back.
+        observed.store(guard.value, Ordering::Release);
+        drop(guard);
+        reader_done.store(true, Ordering::Release);
+    });
+    while !acquired.load(Ordering::Acquire) {
+        crate::yield_now();
+    }
+
+    // Retirement does not block on the reader: it returns while the guard lives,
+    // and nothing has been destroyed yet.
+    slot.retire();
+    assert!(slot.read().is_none(), "new readers see the slot empty");
+    assert_eq!(drops.load(Ordering::Acquire), 0, "retirement never frees a borrowed node");
+
+    release.store(true, Ordering::Release);
+    assert_eq!(task.join(), 0);
+    while !reader_dropped.load(Ordering::Acquire) {
+        crate::yield_now();
+    }
+    assert_eq!(reader_observed.load(Ordering::Acquire), 41, "the retired generation stayed readable");
+    assert_eq!(drops.load(Ordering::Acquire), 1, "the last guard released it");
+    assert!(slot.try_insert(Counted { value: 42, drops: drops.clone() }).is_ok());
+    slot.retire();
+    assert_eq!(drops.load(Ordering::Acquire), 2);
+}
+
+/// Publication and retirement racing repeated readers must never destroy a
+/// generation twice, never leak one, and never expose a value after its
+/// generation was retired.
+#[def_test]
+fn readers_race_repeated_publication_without_duplicate_destruction() {
+    const ROUNDS: usize = 32;
+    const READS: usize = 128;
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let slot = Arc::new(Slot::<Counted>::new());
+    let violated = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let readers: alloc::vec::Vec<_> = (0..2)
+        .map(|_| {
+            let reader_slot = slot.clone();
+            let reader_violated = violated.clone();
+            crate::spawn(move || {
+                for _ in 0..READS {
+                    if let Some(guard) = reader_slot.read() {
+                        // Record instead of assert: the value must stay a
+                        // published generation both before and after the yield,
+                        // which is what proves the guard pins its own generation.
+                        if guard.value >= ROUNDS {
+                            reader_violated.store(true, Ordering::Release);
+                        }
+                        crate::yield_now();
+                        if guard.value >= ROUNDS {
+                            reader_violated.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for value in 0..ROUNDS {
+        let mut payload = Counted { value, drops: drops.clone() };
+        loop {
+            match slot.try_insert(payload) {
+                Ok(()) => break,
+                Err(returned) => payload = returned,
+            }
+            crate::yield_now();
+        }
+        slot.retire();
+    }
+
+    for task in readers {
+        assert_eq!(task.join(), 0);
+    }
+    assert!(!violated.load(Ordering::Acquire), "every read was a published generation");
+    assert_eq!(drops.load(Ordering::Acquire), ROUNDS, "each generation died exactly once");
 }

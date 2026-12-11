@@ -360,6 +360,9 @@ callbacks, teardown, hotplug or callback/destructor safety. After commit, an
 unexpected submission rejection is an invariant failure, not an ordinary error
 claiming an unchanged mapping. Retain the retired owner and diagnose/fail fast;
 cancellation is not a GP and must not free data still borrowed by readers.
+The public `retire` operation performs the field projection, submission-right
+transfer and enqueue as one sequence, then runs the consumer's own cancellation
+on rejection; it adds no reclamation permission of its own.
 No retry backlog, alternate queue or admission session is introduced.
 
 Isolated readiness tests do not establish real boot or migration correctness.
@@ -431,6 +434,7 @@ arithmetic validates representation, not progress at the host clock horizon.
 | `src/callback.rs`: preparation, submission and cancellation | Unique stable node with enclosing provenance; transferable resources; cancellation safe without a GP; accepted transfer suppresses cancellation before publication. |
 | `src/drain.rs`: marker insertion and completion | Serialized installations, permanent marker storage, count before publication, no marker access after decrement, independently retained notifier storage. |
 | `src/read.rs`, `src/synchronize.rs`, `src/owned.rs`, `src/slot.rs` | Scoped task admission; retained current and valid context; unique withdrawn ownership and independent callback/waiter lifetimes. |
+| `src/retire.rs` (`retire` + `RetireInPlace`) | `raw` is the unique, live, immovable address of an object produced by converting its owning allocation into a raw pointer, with the submission right held nowhere else, every publication route already withdrawn, and the caller satisfying `PreparedCallback::submit`'s context contract; `CALLBACK` is the consumer's own `offset_of!` field offset so the projection and both recoveries agree. The enclosing allocation stays live and immovable from preparation until exactly one of the two endpoint paths has run — not merely at submission — because the callback may execute on another CPU after the submitting task moved on. Both `release` and `cancel` must be reachable from the softirq callback context, so each runs exactly once (`release` only after the protecting grace period, `cancel` only before any) and neither blocks nor unwinds. |
 
 ## Failure Modes And Audit Limits
 

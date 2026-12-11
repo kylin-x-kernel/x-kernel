@@ -165,7 +165,6 @@ arch/kcpu/
 │       ├── macros.rs                 # assembly macros (STD/LDD, FP, exception table)
 │       └── unaligned.rs / unaligned.S # unaligned access instruction emulation
 ├── ut-tests/                         # guest tests and helper implementations
-├── tests/host/                       # retained cfg(test) host tests
 ├── Cargo.toml
 └── README.md
 ```
@@ -195,6 +194,7 @@ Guest tests are mounted into their original parent modules through `unittest::pa
 | `userspace_common.rs` | 3 | None |
 | `aarch64.rs` | 8 | AArch64, of which 1 case is serial |
 | `aarch64_current_unittest.rs` | 1 | AArch64, existing file changed to path mounting |
+| `aarch64_userspace.rs` | 2 | AArch64; converted from the deleted host fixture |
 | `x86_64.rs` | 7 | x86_64, of which 1 case is serial |
 | `x86_cpuinfo.rs` | 13 | x86_64 |
 | `x86_xstate.rs` | 3 | x86_64 (YMM cases need `fp-simd`) |
@@ -204,8 +204,12 @@ Guest tests are mounted into their original parent modules through `unittest::pa
 | `loongarch64.rs` | 6 | LoongArch64, of which 1 case is serial |
 
 The actual number of guest cases is determined jointly by the architecture, features and test filters, according to the runtime registration list.
-`tests/host/aarch64_userspace_host.rs`, which `src/aarch64/userspace.rs` originally mounted under `cfg(test)`,
-stays unchanged, and its 2 host cases are not converted to guest cases.
+`tests/host/aarch64_userspace_host.rs` no longer exists: `src/aarch64/userspace.rs`
+used to mount it under `cfg(test)`, and the host lane could not link this crate's
+test binary, so its 2 ESR.EC classification cases were converted to guest cases in
+`ut-tests/aarch64_userspace.rs`, mounted from the same module under `cfg(unittest)`.
+The mount stays inside `userspace.rs` because `exception_kind_from_ec` and
+`ExceptionKind` are module-private.
 
 ## Architecture
 

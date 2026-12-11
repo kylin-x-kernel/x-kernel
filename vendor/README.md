@@ -275,3 +275,147 @@ successful kernel build alone does not exercise these paths.
 
 Local changes belong in separate commits. When updating, re-import the target branch, reapply only required patches, and rerun the kernel virtio driver build and boot tests. Remove the
 patch override once an upstream release supplies the required behavior.
+
+## intrusive-collections
+
+- Published version: 0.10.2
+- Upstream: https://github.com/Amanieu/intrusive-rs
+- Source revision: fe9348749d07afb03a8bc24cdcf9780eac1e9f64
+- Archive SHA-256: 4b719c59241cfaac1042a6d26787e28ed7ee4a4e21a5a907786f54222d1b0062
+- License: MIT OR Apache-2.0; both upstream license files are retained.
+
+The import was byte for byte; every local change since then is a documented
+patch below. Re-verify against the archive with:
+
+```sh
+tar -xzf ~/.cargo/registry/cache/*/intrusive-collections-0.10.2.crate \
+  -C /tmp/ic --strip-components=1 && diff -r /tmp/ic vendor/intrusive-collections
+```
+
+The diff must show only `src/lib.rs` (module registration and re-exports) plus
+the patch files listed below.
+
+It is vendored because this is the repository's single intrusive-list base (the
+12-10 ruling, taken through `util/klist`), and the RCU-visible operation set
+belongs on that base rather than beside it: one link vocabulary for the whole
+tree, with a second operation set over it, which is the shape Linux uses
+(`include/linux/list.h` plus `include/linux/rculist.h`). Keeping the addition in
+the dependency also keeps it out of every consumer's source.
+
+Local patches go in separate commits and are documented here as they land, each
+with the behaviour it adds and the test that pins it. The existing guarded
+paths — the link types and containers that current consumers use — are not
+rewritten; a patch may only add. `make check_intrusive_collections` runs the
+upstream suite against this tree as the baseline, and `util/klist`'s contract
+suite stays the check that the base's existing behaviour is untouched.
+
+### Local patch P1 — published chain operations (`src/rcu_linked_list.rs`)
+
+Adds, and only adds: `RcuLink<N>` (one `AtomicPtr<N>` forward edge; `Release`
+exposure store, `Acquire` read), `RcuLinked` (the node-to-edge accessor, so recovery
+needs no offsets and no arithmetic), `RcuIter` (read-only cursor), `RcuDrain`
+(exclusive teardown), and `detach_next`, which reads the successor and writes only
+the edge it was called on. No existing type, trait or algorithm is modified.
+
+Behaviour it adds, and why it cannot live outside the dependency: an edge of a
+published chain must be ordered (the existing atomic links store and load
+`Relaxed`), must survive its own detach (the existing `release_link` overwrites it
+with an unlinked marker), and must be reachable without exclusion (the existing
+containers keep a plain `Option<LinkPtr>` head, which a lock-free reader cannot
+read). `RcuLink` supplies all three, which is also why it needs no
+`unsafe impl Send`/`Sync`: it is one atomic word.
+
+**`RcuLink` implements no `LinkOps`.** That is deliberate, and it is the answer to a
+real hazard: the collections here take a `LinkOps` whose contract is "on success the
+collection has exclusive access to the link" (`src/link_ops.rs:17-28`), and their
+already-linked check is what stops safe code from inserting one object twice. A
+published edge has no membership state — it is either null or a live successor, and
+`release_link` must not clear it — so an `acquire_link` that always reported success
+would make `SinglyLinkedList` over an `RcuLink` adapter a safe collection in which
+`push_front(a.clone())` twice writes a self-cycle that `clear`/`Drop` then walks,
+dropping the same counted owner repeatedly. Keeping the operations off the `LinkOps`
+interface makes that unreachable from safe code: no container in this crate accepts
+an `RcuLink`. Duplicate insertion on a published chain is instead prevented by
+ownership, because a publisher hands over the node's only handle.
+
+The invariant is stated in the type: nothing in the module clears a published node's
+own edge, so a reader standing on a detached node still finishes the walk.
+`cargo test` on this tree pins it with four cases — publish/walk order, a detach that
+preserves the detached edge and a drain that returns each node once, a threaded walk
+against a detaching writer (forward-only observations, with a reader handshake so the
+interleaving is actually sampled), and a Send/Sync pin. Negative control: clearing the
+victim's edge inside `detach_next` fails the second case and leaves the rest green.
+
+Known limit, deliberately not papered over: weakened *ordering* (Relaxed in place
+of Release/Acquire) is not detectable by host-thread tests on x86, so the ordering
+coverage lives in the Loom models under `util/klist/tests/models/`, which exercise
+every allowed interleaving of the same three operations.
+
+### Local patch P2 — atomic slots where the type already claims `Sync`
+
+`linked_list::AtomicLink` kept `prev` in a `Cell`, and `rbtree::AtomicLink` kept
+`left`/`right` in `Cell`s, while both types carried `unsafe impl Send`/`Sync` justified
+by "the collection mutates through `&mut self`, and nothing public reads the non-atomic
+fields". At this revision that is true and miri confirms it is unobservable, but the
+invariant lives nowhere: a single reader-facing accessor added later would make the
+existing `Sync` unsound while leaving the impl — and every caller — untouched.
+
+Both fields are now `AtomicPtr` with `Relaxed` access: same instruction sequence, same
+values, no consumer-visible change across the 19 `LinkedListAtomicLink` and 6
+`RBTreeAtomicLink` users. **Upstream's manual `unsafe impl Send`/`Sync` on those two
+types are deleted**, and in their place each module asserts the type earns the traits on
+its own:
+
+```rust
+const _: () = {
+    const fn _earned_send_sync<T: Send + Sync>() {}
+    _earned_send_sync::<AtomicLink>();
+};
+```
+
+That assertion is the guard, and it is a build-level one: putting either `Cell` field
+back fails with `Cell<Option<NonNull<AtomicLink>>> cannot be shared between threads
+safely`, pointing at the assertion. Verified both ways — reverted fields fail to build,
+patched fields build and pass `cargo miri test` (76 lib tests, 7 doctests, no UB).
+
+Two notes on what this patch is NOT:
+
+- It is not an ordering change. These links back lock-held collections where the lock
+  supplies the ordering; promoting their stores to release would cost the scheduler and
+  wait-queue paths for nothing. Ordered publication is patch P1's job.
+- Its two new miri tests (`atomic_prev_access_from_shared_references_is_defined`,
+  `atomic_child_slots_from_shared_references_are_defined`) are coverage, not the guard.
+  Measured result: with the `Cell` fields restored those tests still PASS, because miri
+  does not report non-atomic vs non-atomic races. They are kept because they exercise
+  the concurrent shape the `Sync` claim must support, and their comments say plainly
+  that the compile-time assertion above is what protects it.
+
+### Corrected upstream test comments (do not re-cite these as defects)
+
+Four upstream `#[cfg(miri)]` tests carry comments asserting the opposite of what the
+code does. Each was checked against the implementation and against a run, not against
+the comment:
+
+- `atomic_link_is_linked_races_with_list_mutation` in `linked_list.rs`,
+  `singly_linked_list.rs` and `rbtree.rs`, and in `xor_linked_list.rs`: the comments
+  claim `AtomicLinkOps` mutates the word "through a transmuted `Cell`" and that the
+  interleaving is undefined. In 0.10.2 every access to those words is genuinely atomic
+  (`linked_list.rs:304/318-329`, `singly_linked_list.rs:302/321-328`, `rbtree.rs:393/412`),
+  and miri reports nothing. The comments now state what the interleaving guarantees (a
+  defined load returning one membership state) and what it does not (any
+  happens-before with the payload — which is exactly why a lock-free walk needs P1).
+- `splice_before_head_corrupts_head_link` / `splice_before_null_corrupts_tail_link` in
+  `xor_linked_list.rs`: the comments claim `splice_before` leaves a stale `head`, but the
+  implementation updates it (`xor_linked_list.rs:994-1001`), and the upstream
+  `splice_boundary_cases` test (2102) already asserts the correct result. Both miri
+  tests pass with no UB; there is no defect here. An earlier revision of this README
+  recorded these as real defects, which was wrong: it trusted the comments.
+- `into_iter_next_back_...` in `rbtree.rs`: the comment claims `next_back` leaves `head`
+  at a removed node, but `rbtree.rs:2559-2561` clears `head` when `tail` becomes none.
+  The test passes with no UB; there is no defect here either.
+
+Recorded as a process note: claims taken from code comments are evidence about the
+author's belief, not about the code. Anything cited as a defect in a provenance note has
+to be re-checked against the implementation and a run, and a fix needs a check that
+fails without it — which is why P2 ended up guarded by a compile-time assertion rather
+than by a test that cannot fail.

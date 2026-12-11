@@ -72,11 +72,17 @@ use or a broken invariant can lead to undefined behavior, memory corruption, or 
 
 ## Test Audit Scope
 
-The audit scope covers the guest tests in `ut-tests/` and the host tests retained in `tests/host/`.
-The guest files remain submodules of their original parent modules, and the original public, crate-private, or private visibility
-is unchanged. The unsafe code, register accesses, per-CPU state restoration, and serial attributes in the tests all moved along with the original test bodies;
-the production API is not widened and the production unsafe contracts are not changed. The two AArch64 host tests are still mounted by the
-original `cfg(test)` and do not depend on guest registration.
+The audit scope covers the guest tests in `ut-tests/`, which are now this crate's
+only test lane: `tests/host/` is gone. The guest files remain submodules of their
+original parent modules, and the original public, crate-private, or private
+visibility is unchanged. The unsafe code, register accesses, per-CPU state
+restoration, and serial attributes in the tests all moved along with the original
+test bodies; the production API is not widened and the production unsafe contracts
+are not changed. The two AArch64 ESR.EC classification cases that used to run on the
+host lane are now guest cases in `ut-tests/aarch64_userspace.rs`, mounted from
+`src/aarch64/userspace.rs` so they keep that module's private access to
+`exception_kind_from_ec`; they run on the AArch64 leg through guest registration
+like every other case in the table above.
 
 ## Trust Model
 

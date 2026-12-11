@@ -2,11 +2,14 @@
 
 ## Purpose
 
-`klist` is x-kernel's system-wide intrusive-list base: one crate, two
-shapes. Shape ① (the private `link` module, re-exported at the root)
-carries the embedded-link vocabulary; shape ② (`KList`) is the owning
-roster that lists `Arc` handles and iterates them under the Linux klist
-walk protocol. By the 12-10 ruling this crate is the repository's
+`klist` is x-kernel's system-wide intrusive-list base: one crate, one
+link vocabulary, two operation sets. The guarded set covers the two
+shapes the crate started with — shape ① (the private `link` module,
+re-exported at the root) carries the embedded-link vocabulary, shape ②
+(`KList`) is the owning roster that lists `Arc` handles and iterates them
+under the Linux klist walk protocol. The published set (`published.rs`,
+over the base dependency's `RcuLink`) is a chain a reader walks without
+any lock while a writer, under its own exclusion, appends and detaches. By the 12-10 ruling this crate is the repository's
 designated SINGLE holder of the intrusive-list backend: everything that
 lists things should speak `klist` so the backend name disappears from
 consumer sources and manifests. That exclusivity is the migration TARGET,
@@ -47,12 +50,19 @@ copy of the suite in `tests/klist_contract.rs`.
 
 ### Shape ① — the `link` module (zero logic)
 
-Re-exports the backend types the first two migration batches import —
+Re-exports the backend types the guarded migration batches import —
 `LinkedList`, `LinkedListLink`, `LinkedListAtomicLink`, `Adapter`,
 `LinkOps`, `DefaultLinkOps`, `container_of`, `intrusive_adapter` — and
 states the node discipline (build outside the lock; validate under the
 same lock that removes; the three-part SAFETY note). It contains no
 logic of its own.
+
+The same module also re-exports the published chain's base types
+(`RcuLink`, `RcuLinked`, `RcuIter`, `RcuDrain`), because this crate is the
+sole holder of that dependency: a consumer of the published set names
+`klist` and nothing else, exactly as a consumer of the guarded set does.
+What it deliberately does NOT re-export is any container link-ops for the
+published edge — there are none to export (see the published-set section).
 
 Name note: the 12-10 design ticket said to re-export the adapter macro
 under a renamed klist alias. That is
@@ -113,21 +123,93 @@ kernel-lane build fails if `G` stops threading into the lock. The 12-10 follow-u
 `ListLock` abstraction axis is opened — a sleeping-lock roster would be
 a different type, not this one with another parameter.
 
+### The published set — `published.rs` over the base's `RcuLink`
+
+```text
+RcuLink<N> (vendor/intrusive-collections/src/rcu_linked_list.rs)
+  +-- next: AtomicPtr<N>                publish = Release store, reach = Acquire load
+  +-- detach_next()                     writes THIS edge only; the detached edge survives
+  +-- RcuLinked::rcu_link               the node's own field: node-to-edge recovery
+published.rs (this crate)
+  +-- Published::first / walk_with      bounded by a caller-certified Protection<'p>
+  +-- Published::publish_node / detach  writer-exclusion obligations stated once
+  +-- unsafe Published::drain_with    teardown: liveness window + caller ownership
+  +-- Unlinked<'p, N>                   read tied to the token + address handoff,
+                                        no write to the edge
+```
+
+Division of labour, and why it is cut this way (PRINCIPLES P11 anchor:
+`include/linux/rculist.h` is a second operation set over the ONE
+`struct list_head` of `include/linux/list.h` — `rculist.h:10-11`):
+
+| need | owner |
+| --- | --- |
+| ordered edges, the detach discipline, cursor stepping | the vendored list base (local patch P1, see `vendor/README.md`) |
+| the claim "nothing reached here is freed for `'p`" | `Protection`, minted by the lifecycle layer |
+| "a detached node's edge is not mine to rewrite" | `Unlinked`, the detach's return type |
+| reclamation timing (grace period, refcount, immediate) | the consumer, above this crate |
+
+Three properties forced the mechanism into the dependency rather than
+beside it, and none of them is fixable from a consumer: the existing
+atomic links publish with `Relaxed`, their `release_link` overwrites the
+edge with an unlinked marker, and their containers keep a plain
+`Option<LinkPtr>` head that a lock-free reader cannot reach. Because the
+new link is one atomic word, it is `Send + Sync` by construction and the
+crate needs no concurrency proof of its own.
+
+Deliberate omissions: no membership marker, no reverse traversal (reverse
+reach belongs to the guarded set, which needs exclusion; mixing the two on
+one chain is exactly what `rculist.h:34-43` forbids), and no reclamation
+vocabulary.
+
+The first omission is the reason this edge implements **no** `LinkOps`. The
+base dependency's collections take a `LinkOps` whose contract is "if this
+succeeds then the intrusive collection will have exclusive access to the
+link" (`link_ops.rs:17-28`); that already-linked check is what stops safe
+code from inserting one object twice. An implementation that always reported
+success would let safe code build a self-cycle through `SinglyLinkedList`
+and then drop the same counted owner repeatedly during `clear` — a
+use-after-free reachable from safe code. A published edge cannot honour that
+contract: it has no room for an unlinked marker, because an edge is either
+null or a live successor and clearing a detached node's edge is precisely the
+write the detach discipline forbids, and its `release_link` would therefore
+have to be a no-op. So the published edge is not a collection link type at
+all — a link field with its own operation set, which the base's containers
+cannot accept. Duplicate insertion on a published chain is prevented by
+ownership instead: a publisher hands over the only handle to the node, and
+this crate re-exports no container link-ops for it.
+
 ## Dependencies (Cargo ground truth)
 
-- `intrusive-collections.workspace = true` — the backend. The workspace
-  root declares it in `[workspace.dependencies]`; this crate is the
-  designated sole member-level holder (12-10 ruling): the first consumer,
-  kbus, already runs on this base and declares no backend dependency of
-  its own, while the remaining pre-migration holders (drvcore, kirq, and
-  the batch-2/3 crates) still declare it directly until their batches
-  retire those uses;
+- `intrusive-collections.workspace = true` — the backend, now a locally
+  maintained vendor import (`vendor/intrusive-collections`, resolved
+  through `[patch.crates-io]`; provenance and patch policy in
+  `vendor/README.md`). The workspace root declares it in
+  `[workspace.dependencies]`; this crate is the designated sole
+  member-level holder (12-10 ruling): the first consumer, kbus, already
+  runs on this base and declares no backend dependency of its own, while
+  the remaining pre-migration holders (drvcore, kirq, and the batch-2/3
+  crates) still declare it directly until their batches retire those
+  uses. The published operation set is a local patch inside that import,
+  which is what lets the repository keep ONE link field type instead of
+  gaining a second one beside the backend's;
 - `kspin.workspace = true` — `SpinLock`, `BaseGuard`, `NoPreempt`,
   `NoPreemptIrqSave`;
 - no features; `#![no_std]` with `extern crate alloc`;
 - the test suite is host-lane (`tests/`), using `std`.
 
 ## Invariants (state model)
+
+The published chain has four invariants, each stated where it must be
+upheld: (P-1) every exposure store is `Release` and every reach load is
+`Acquire`, fixed inside the base operation; (P-2) a detach writes the
+predecessor slot and never the detached node's own edge, structural in
+the base and reflected by `Unlinked` granting no write; (P-3) reached
+storage stays readable for the window, which is the caller's `# Safety`
+obligation at the `Protection` mint; (P-4) one publisher per chain at a
+time, the consumer's exclusion obligation on both mutating calls. There
+is no state enum on this side either; a chain is a head slot whose
+reach is either a live node or the end.
 
 There is no state enum; the list invariants are: (1) `count` equals the
 number of linked nodes at every lock release; (2) every node's `link` is
@@ -146,7 +228,11 @@ Cargo.toml                    backend + kspin (the designated sole holder,
 src/lib.rs                    head notes, root re-export list
 src/link.rs                   shape ① re-exports + discipline template
 src/list.rs                   shape ② roster (pin, KList, KWalk)
+src/published.rs              the published set facade (Protection, Published, Unlinked)
 tests/klist_contract.rs       ten host-lane contract groups
+tests/published_contract.rs   five published-set contract groups
+tests/models/                 Loom models for the published chain (standalone host workspace,
+                              its own docs/design.md and docs/security.md)
 docs/design.md / docs/security.md
 ```
 
@@ -158,5 +244,11 @@ is a pure facade); batch 2 migrates `drvcore` deferred + `kirq` to shape
 ①; batch 3 covers the core domain crate by crate. The check-deps
 rule 4 (backend-root bans for every other crate, with a ratcheting
 exemption list) is a scripted-knife TODO — this crate ships no build-
-file enforcement itself. `KList::is_empty` is deliberately unshipped
+file enforcement itself.
+
+Ledger: the published set exists for the RCU list work and is unused by
+any consumer at this commit; the first consumer is the `krcu-list`
+migration that follows it, and that migration is where the deferred-
+reclamation vocabulary (callback, grace period) gets attached to
+`Unlinked`'s handoff address. `KList::is_empty` is deliberately unshipped
 (P4: no consumer in batches 1-2).

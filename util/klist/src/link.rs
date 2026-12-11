@@ -2,18 +2,25 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Shape ①: the embedded-link view — the host object carries its own link
+//! The embedded-link view (guarded set): the host object carries its own link
 //! field, the list never owns the node.
 //!
 //! Linux counterpart (PRINCIPLES P11): this is the structural half of
 //! `struct klist_node` (include/linux/klist.h:37 — the `n_node` list head
 //! embedded in whatever object is being listed). Linux wraps that half in a
 //! refcounted `klist` with get/put callbacks; the wrapper — the roster that
-//! owns nodes and pins walks — is shape ② ([`crate::KList`]).
-//! A consumer picks ① when the host struct must carry the link itself (node
-//! fields live beside the payload; ownership may be `KBox` or any custom
-//! pointer type) and ② when a listing is keyed by a handle and iterated
-//! under the anchor protocol.
+//! owns nodes and pins walks — is [`crate::KList`].
+//! A consumer picks this shape when the host struct must carry the link itself
+//! (node fields live beside the payload; ownership may be `KBox` or any custom
+//! pointer type) and [`crate::KList`] when a listing is keyed by a handle and
+//! iterated under the anchor protocol.
+//!
+//! This module also re-exports the published-set link type and its operations
+//! ([`crate::RcuLink`], [`crate::Published`]), because this crate is the
+//! repository's sole holder of the dependency that carries them; the consumer
+//! never names the dependency. The published set is a second operation set over
+//! one link field, not another node concept — see the module docs of
+//! [`crate::published`].
 //!
 //! Why the names are re-exported rather than imported from the backend
 //! directly: the 12-10 ruling ("others depend on klist alone") designates
@@ -55,6 +62,10 @@ pub use intrusive_collections::{
     Adapter, DefaultLinkOps, LinkOps, LinkedList, LinkedListAtomicLink, LinkedListLink,
     container_of, intrusive_adapter,
 };
+// The published operation set of the same base dependency. No container link-ops come
+// with these names: a published edge deliberately cannot be used as one, which is what
+// keeps the base's safe containers from accepting it. See `crate::published`.
+pub use intrusive_collections::{RcuDrain, RcuIter, RcuLink, RcuLinked};
 // NOTE on the macro name: the adapter-definition macro keeps its own name
 // in this facade — its internal arms recurse by BARE NAME
 // (`intrusive_adapter!(@impl …)`, upstream adapter.rs), and bare-name

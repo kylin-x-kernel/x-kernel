@@ -14,6 +14,11 @@ pub struct Dice<'b, 'a> {
 
 impl<'b, 'a: 'b> Dice<'b, 'a> {
     /// Returns the structure offset of the DICE node.
+    ///
+    /// Only the fwnode backend compares a node offset against a stored identity,
+    /// so the accessor shares that feature gate: without it the method has no
+    /// caller and the host lane reports it as dead code.
+    #[cfg(feature = "fwnode")]
     pub(crate) fn node_offset(&self) -> u32 {
         self.node.offset()
     }

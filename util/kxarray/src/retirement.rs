@@ -4,10 +4,10 @@
 
 //! A detached owner stays raw until the callback's grace period has completed.
 
-use core::{marker::PhantomData, mem::offset_of, ptr::NonNull};
+use core::{marker::PhantomData, mem::offset_of};
 
 use kalloc_types::KBox;
-use krcu::{CallbackNode, PreparedCallback};
+use krcu::{CallbackNode, RetireInPlace, retire};
 
 use crate::{
     EntryOwner,
@@ -41,7 +41,7 @@ impl<P: EntryOwner> Retirement<P> {
 
     pub(super) fn prepare(allocator: &mut impl crate::Allocator) -> kerrno::KResult<KBox<Self>> {
         allocator.allocate(Self {
-            callback: CallbackNode::new(release::<P>),
+            callback: CallbackNode::new(Self::release),
             owner: core::ptr::null_mut(),
             carrier: PhantomData,
         })
@@ -54,54 +54,57 @@ impl<P: EntryOwner> Retirement<P> {
     pub(super) unsafe fn submit(mut record: KBox<Self>, owner: *mut ()) {
         record.owner = owner;
         let raw = KBox::into_raw(record);
-        // SAFETY: projection from the allocation pointer retains provenance for
-        // recovering the enclosing record, independent of Rust field ordering.
-        let node = unsafe { &raw mut (*raw).callback };
-        // SAFETY: a live KBox field cannot be null.
-        let node = unsafe { NonNull::new_unchecked(node) };
-        // SAFETY: unique stable storage, certified transferable ownership and
-        // nonblocking callback. Cancellation releases only the record, never a
-        // displaced payload still accessible by old readers.
-        let callback = unsafe { PreparedCallback::new(node, cancel::<P>) };
-        // SAFETY: caller supplies preflight, withdrawal and execution context.
-        let is_accepted = match unsafe { callback.submit() } {
-            Ok(()) => true,
-            Err((_, callback)) => {
-                drop(callback);
-                false
-            }
-        };
+        // SAFETY: `raw` is the unique live address of this KBox allocation, the
+        // submission right is held nowhere else, and the caller supplied
+        // preflight, withdrawal and execution context.
+        let result = unsafe { retire::<Self>(raw) };
         // Rejection after withdrawal violates permanent-service or caller
-        // context invariants. Retain the raw owner rather than reclaim early
-        // or falsely report an unchanged association as an ordinary error.
-        assert!(is_accepted, "admitted XArray retirement was rejected");
+        // context invariants. The primitive already cancelled the record;
+        // retain the raw owner rather than reclaim early or falsely report an
+        // unchanged association as an ordinary error.
+        assert!(result.is_ok(), "admitted XArray retirement was rejected");
     }
 }
 
-/// # Safety
-/// `node` is the raw field projection of one unqueued Retirement<P> KBox.
-/// Consume only its record; withdrawal does not prove payload readers ended.
-unsafe fn cancel<P: EntryOwner>(node: *mut CallbackNode) {
-    // SAFETY: subtract the actual field offset within the same KBox allocation.
-    let raw = unsafe { node.byte_sub(offset_of!(Retirement<P>, callback)) }.cast::<Retirement<P>>();
-    // SAFETY: unique rejected submission owns the record. Its owner field is
-    // deliberately raw, so dropping the record cannot release protected data.
-    drop(unsafe { KBox::from_raw(raw) });
-}
+// SAFETY: `CALLBACK` is the offset of this type's own embedded callback field,
+// so the projection and the two recoveries below subtract the same value the
+// primitive added. `release` runs only after the protecting grace period and
+// consumes the record plus the one displaced owner; `cancel` runs only before
+// any grace period and consumes the record alone. Neither moves the allocation.
+unsafe impl<P: EntryOwner> RetireInPlace for Retirement<P> {
+    const CALLBACK: usize = offset_of!(Retirement<P>, callback);
 
-/// # Safety
-/// `node` is the raw field projection of one accepted Retirement<P> KBox, now
-/// detached for its sole invocation after the protecting grace period. No
-/// executor will access it again. Its complete payload release must not block.
-unsafe fn release<P: EntryOwner>(node: *mut CallbackNode) {
-    // SAFETY: recover the enclosing allocation using this concrete layout.
-    let raw = unsafe { node.byte_sub(offset_of!(Retirement<P>, callback)) }.cast::<Retirement<P>>();
-    // SAFETY: the callback has unique record ownership; readers borrow only the
-    // separate payload allocation, whose ownership is not reconstructed yet.
-    let record = unsafe { KBox::from_raw(raw) };
-    // SAFETY: this grace period ended all readers of the displaced ownership.
-    // Reconstruct and release that one P only now, independently of the array.
-    unsafe { P::drop_raw(record.owner) };
+    /// # Safety
+    /// `node` is the raw field projection of one accepted `Retirement<P>` KBox,
+    /// now detached for its sole invocation after the protecting grace period.
+    /// No executor will access it again. Its complete payload release must not
+    /// block.
+    unsafe fn release(node: *mut CallbackNode) {
+        // SAFETY: the primitive derived `node` from this allocation by adding
+        // `Self::CALLBACK`, so subtracting it returns the whole allocation.
+        let raw = unsafe { node.byte_sub(Self::CALLBACK) }.cast::<Retirement<P>>();
+        // SAFETY: the callback has unique record ownership; readers borrow only
+        // the separate payload allocation, whose ownership is not reconstructed
+        // yet.
+        let record = unsafe { KBox::from_raw(raw) };
+        // SAFETY: this grace period ended all readers of the displaced
+        // ownership. Reconstruct and release that one P only now, independently
+        // of the array.
+        unsafe { P::drop_raw(record.owner) };
+    }
+
+    /// # Safety
+    /// `node` is the raw field projection of one unqueued `Retirement<P>` KBox.
+    /// Consume only its record; withdrawal does not prove payload readers ended.
+    unsafe fn cancel(node: *mut CallbackNode) {
+        // SAFETY: subtract the same field offset within the same KBox
+        // allocation.
+        let raw = unsafe { node.byte_sub(Self::CALLBACK) }.cast::<Retirement<P>>();
+        // SAFETY: a unique rejected submission owns the record. Its owner field
+        // is deliberately raw, so dropping the record cannot release protected
+        // data.
+        drop(unsafe { KBox::from_raw(raw) });
+    }
 }
 
 #[cfg(test)]

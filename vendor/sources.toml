@@ -35,6 +35,15 @@ rev = "d4e6caedb617ab9774f452f2b7658e77ad4c6c97"
 
 # No published archive: the GitHub tarball of the imported revision.
 [[package]]
+dir = "intrusive-collections"
+source = "crates-io"
+name = "intrusive-collections"
+version = "0.10.2"
+sha256 = "4b719c59241cfaac1042a6d26787e28ed7ee4a4e21a5a907786f54222d1b0062"
+repository = "https://github.com/Amanieu/intrusive-rs"
+rev = "fe9348749d07afb03a8bc24cdcf9780eac1e9f64"
+
+[[package]]
 dir = "kvirtiodrivers"
 source = "github"
 version = "0.13.5"

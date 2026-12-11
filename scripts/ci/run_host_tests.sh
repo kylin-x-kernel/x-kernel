@@ -34,12 +34,10 @@ cd "$(git rev-parse --show-toplevel)" || exit 1
 command -v python3 >/dev/null 2>&1 || { echo "python3 is required for host-test discovery" >&2; exit 1; }
 
 # Host tests that do not yet build/link for host. Removing a row here IS the PR
-# that fixes that crate; the reason names the remediation.
-declare -A SKIP=(
-    [kcpu]="host-link fails: inline cfg(test) needs kernel symbols; CG-051 migrate-to-guest or stub"
-    [ktask]="host-link fails: scheduler test needs kernel symbols; CG-051 migrate-to-guest"
-    [kvfs]="host-link fails: VFS test needs kernel symbols; CG-051 migrate-to-guest"
-)
+# that fixes that crate; the reason names the remediation. The table is empty:
+# every crate with host test targets builds, links and runs in this lane, so an
+# added row is always a regression in the exemption mechanism, never a baseline.
+declare -A SKIP=()
 # Extra features (beyond a crate's [[test]] required-features) that gate inline
 # #[cfg(test)] modules. A crate whose required-features already cover its gated
 # targets needs no entry here.
@@ -53,7 +51,7 @@ PLATFORM="$(cargo xkmake config platform 2>/dev/null || echo kplat-x86_64)"
 [ -f "target/kbuild/${PLATFORM}/config.rs" ] || make gen-const
 
 fail=0
-declare -a RESULTS SKIPPED
+declare -a RESULTS=() SKIPPED=()
 
 # run <label> <cargo-target-flags...>
 run() {

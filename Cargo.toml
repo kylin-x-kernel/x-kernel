@@ -42,6 +42,7 @@ exclude = [
     "vendor/kvirtiodrivers",
     "vendor/arm-gic-driver",
     "vendor/acpi",
+    "vendor/intrusive-collections",
     # platform-specific boot code that is not intended to be built as part of the main workspace
     "boot/x86_64-linuxboot",
     # build config tools (std crates, not part of the no_std kernel workspace)
@@ -66,6 +67,9 @@ kvirtiodrivers = { path = "vendor/kvirtiodrivers" }
 arm-gic-driver = { path = "vendor/arm-gic-driver" }
 # AML interpreter with the PCI-config region-base patch; provenance: vendor/README.md.
 acpi = { path = "vendor/acpi" }
+# The one list base, with the locally maintained RCU operation set; provenance
+# and patch policy: vendor/README.md.
+intrusive-collections = { path = "vendor/intrusive-collections" }
 
 [workspace.metadata.cargo-shear]
 # unittest is used only by cfg(unittest) tests under ut-tests; cargo-shear

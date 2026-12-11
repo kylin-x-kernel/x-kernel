@@ -3,7 +3,7 @@
 // See LICENSES for license details.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use unittest::{assert, assert_eq, def_test};
 

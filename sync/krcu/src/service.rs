@@ -37,6 +37,9 @@ mod synchronize;
 #[path = "owned.rs"]
 mod owned;
 
+#[path = "retire.rs"]
+mod retire;
+
 #[path = "slot.rs"]
 mod slot;
 
@@ -45,6 +48,7 @@ pub use drain::drain_callbacks;
 #[cfg(unittest)]
 pub use drain::{has_installed_drain_markers_for_tests, with_drain_lock_for_tests};
 pub use owned::Rcu;
+pub use retire::{RetireInPlace, retire};
 pub use slot::{PreparedRcuTake, RcuSlot, RetiredRcuValue};
 pub use synchronize::{PreparedGracePeriodWait, synchronize_rcu, with_prepared_grace_period};
 

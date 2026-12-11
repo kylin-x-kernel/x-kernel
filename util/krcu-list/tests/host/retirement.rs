@@ -22,7 +22,7 @@ fn embedded_callback_recovers_original_allocation_once() {
     let callback = unsafe { &raw mut (*raw).callback };
     // SAFETY: fixture never publishes the node, so there are no readers or
     // executor handles. It owns the single invocation right.
-    unsafe { release::<Probe>(callback) };
+    unsafe { <Node<Probe> as RetireInPlace>::release(callback) };
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert_eq!(Arc::strong_count(&drops), 1);
 }
@@ -34,10 +34,10 @@ fn rejected_retirement_keeps_payload_alive() {
     // SAFETY: project the embedded record from its original KBox pointer.
     let callback = unsafe { &raw mut (*raw).callback };
     // SAFETY: live unique unqueued record; cancellation must retain it.
-    unsafe { retain_rejected(callback) };
+    unsafe { <Node<Probe> as RetireInPlace>::cancel(callback) };
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     // SAFETY: test holds the retained ownership, with no publication/readers.
-    unsafe { release::<Probe>(callback) };
+    unsafe { <Node<Probe> as RetireInPlace>::release(callback) };
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 

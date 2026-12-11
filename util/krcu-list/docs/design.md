@@ -25,8 +25,8 @@ Consumers own payload synchronization and semantic teardown, including waiting
 for IRQ handlers and controller completion. Linux irqaction uses a private next
 chain plus synchronize_irq; it does not itself use the generic rculist API.
 
-Each Entry allocates one Node containing T, an atomic next pointer and an embedded
-CallbackNode. Appending consumes Entry. Reads do not allocate or clone ownership.
+Each Entry allocates one Node containing T, the list base's published forward link
+(`klist::RcuLink`) and an embedded CallbackNode. Appending consumes Entry. Reads do not allocate or clone ownership.
 `Entry::get_mut` permits final payload initialization while uniquely owned and
 unpublished; linked entries expose no mutable payload accessor.
 Asynchronous removal allocates nothing and does not wait for readers. A consumer can store
@@ -51,10 +51,42 @@ unpublished Entry --push_back--> linked Node --unlink--> retired Node
 Only unpublished ownership can be discarded without a GP while the list is
 shared. Exclusive list destruction is legal because iterator borrows exclude it.
 
+## Link source (decision)
+
+The forward edge is `klist::RcuLink`, reached through `klist::Published`, and the
+ordered operations themselves live in the vendored list base
+(`vendor/intrusive-collections/src/rcu_linked_list.rs`). This crate declares no link
+field of its own.
+
+Why this is the shape (the Linux model is one `struct list_head` with a second
+operation set over it — `rculist.h:10-11`, publish `:97-107`, detach preserving the
+forward pointer `:152-180`): three properties the pre-existing base could not offer
+were each inside the dependency, not reachable from a consumer wrapper. Its atomic
+links published with `Relaxed`; its `release_link` overwrote the edge with an
+unlinked marker, which is the write an in-flight reader must not lose; and its
+containers kept a plain `Option<LinkPtr>` head that a lock-free reader cannot soundly
+read. The base dependency now carries a published operation set alongside the guarded
+one, so the repository keeps a single link vocabulary instead of gaining a second one
+beside it.
+
+Alternatives rejected, with the reason: a private chain inside this crate (a second
+link type in the same repository, and the same discipline re-proved per container);
+reusing the base's guarded `LinkedList`/`SinglyLinkedList` containers for the
+published chain (their head is not atomically readable, and mirroring it would create
+two sources of truth); and expressing reclamation with a `Policy` type parameter on
+the node (that couples structure to lifecycle, the coupling this layering exists to
+remove).
+
+What stays in this crate, and why it belongs here: the head/tail/lock placement, the
+`Entry` handle, the preflight-then-detach-then-submit ordering, the retirement posture
+(`cancel` retains, because a detached node may still be walked) and the prepared take.
+Those are container and lifecycle decisions; the link operations are not.
+
 ## Concurrency and Lifetime
 
-Release publication and Acquire traversal expose initialized nodes. Writers use
-one per-list SpinNoPreempt lock; interrupt readers never take it. Mutation is
+Release publication and Acquire traversal expose initialized nodes; both are the
+base dependency's operations (`klist::Published` over `RcuLink`), not local atomic
+calls. Writers use one per-list SpinNoPreempt lock; interrupt readers never take it. Mutation is
 task-origin only, so the list does not disable IRQs. Caller-side line state is
 not protected by this lock; KIRQ must retain its own management serialization.
 A consumer spinlock must not surround remove_first: preflight requires sleepable
@@ -62,9 +94,11 @@ task context and retirement submission must be outside atomic exclusion. A
 sleepable management mutex may serialize the consumer's larger transaction,
 provided callbacks do not need that mutex to finish.
 
-Unlink updates the predecessor or head and, if necessary, the writer-only tail.
-It never clears the removed next link. A reader paused before B may still visit B
-and C after both are removed. Each removal's GP protects readers that could have
+Unlink goes through `Published::detach`, which writes the predecessor slot (or
+the head) and nothing else, and returns `klist::Unlinked` — the handoff type that
+cannot clear the detached node's own forward link. The writer-only tail is repaired
+by this container, because tail placement is roster policy, not link policy. A reader
+paused before B may still visit B and C after both are removed. Each removal's GP protects readers that could have
 obtained that node, including through a previously detached predecessor.
 Concurrent traversal is not a snapshot, and repeated appends need not yield a
 fixed-length traversal. Consumers requiring admission cutoff own that policy.

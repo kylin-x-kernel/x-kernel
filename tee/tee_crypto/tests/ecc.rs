@@ -279,7 +279,7 @@ mod ops_api {
             0xf7, 0x1d, 0x43, 0xfb, 0x1c, 0x2a, 0x56, 0x53, 0xb7, 0x63,
         ];
 
-        use tee_crypto::hash::{Digest, DigestBytes, HashAlgorithm, Sha1};
+        use tee_crypto::hash::{Digest, HashAlgorithm, Sha1};
 
         let mut hasher = Sha1::new();
         hasher.update(&PTX);

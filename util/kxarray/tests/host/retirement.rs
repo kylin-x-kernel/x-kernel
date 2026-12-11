@@ -34,7 +34,7 @@ fn raw_box_borrow_survives_record_preparation_until_release() {
     assert_eq!(Arc::strong_count(&drops), 2);
     // SAFETY: this isolated callback has never been queued and this is its only
     // invocation. All payload borrows ended above, simulating GP eligibility.
-    unsafe { release::<KBox<Probe>>(node) };
+    unsafe { <Retirement<KBox<Probe>> as RetireInPlace>::release(node) };
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert_eq!(Arc::strong_count(&drops), 1);
 }
@@ -54,7 +54,7 @@ fn cancellation_does_not_reclaim_a_still_borrowed_payload() {
     // SAFETY: unique unqueued record; direct cancellation releases the record,
     // but must not consume its still-borrowed protected payload. The kernel
     // tests exercise the separate PreparedCallback submission integration.
-    unsafe { cancel::<KBox<Probe>>(node) };
+    unsafe { <Retirement<KBox<Probe>> as RetireInPlace>::cancel(node) };
     assert_eq!(borrowed.0.load(Ordering::Relaxed), 0);
     assert_eq!(Arc::strong_count(&drops), 2);
     // SAFETY: cancellation intentionally retained the raw owner. This fixture
@@ -75,7 +75,7 @@ fn callback_releases_only_the_retired_arc_owner() {
     let node = unsafe { &raw mut (*raw).callback };
     // SAFETY: no payload borrower and no queue handle exists in this fixture;
     // this sole callback may consume precisely its recorded strong reference.
-    unsafe { release::<Arc<Probe>>(node) };
+    unsafe { <Retirement<Arc<Probe>> as RetireInPlace>::release(node) };
     assert_eq!(Arc::strong_count(&retained), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     drop(retained);

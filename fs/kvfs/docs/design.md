@@ -233,9 +233,10 @@ All guest cases retain their original assertions and parent access, without
 additional architecture/feature gates. Seventeen cases retain `serial`
 (seven superblock, nine device, one lock); none carries `user`.
 Production-owned `cfg(unittest)` hooks remain in place.
-The separate `path::test` host module is mounted from `tests/host/path.rs`
-under its original `cfg(test)`, with its one `#[test]` case unchanged.
-It is not a guest case or a standalone Cargo integration-test target.
+The former `path::test` host module is gone: the host lane cannot link this
+crate, so its one case (`test_file_name`, three `Pathname::file_name`
+assertions) moved into `ut-tests/path.rs` beside the normalization cases it
+complements, and `src/path.rs` keeps only the `cfg(unittest)` mount.
 The guest mount in `src/path.rs` also has an outer `cfg(unittest)` so a
 standalone `rustc --test` wrapper can import this alloc/core-only source
 without resolving the kernel `unittest` crate.

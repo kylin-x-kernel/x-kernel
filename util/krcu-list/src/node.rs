@@ -2,19 +2,21 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Stable entry storage with a callback embedded in the same allocation.
-
-use core::{
-    mem::offset_of,
-    ptr::{self, NonNull},
-    sync::atomic::AtomicPtr,
-};
+//! Stable entry storage on the base's published link, with the retirement
+//! callback embedded in the same allocation.
 
 use kalloc_types::KBox;
-use krcu::{CallbackNode, PreparedCallback};
+use klist::{RcuLink, RcuLinked, Unlinked};
+use krcu::{CallbackNode, RetireInPlace, retire};
 
+/// One list entry: the published forward edge, the payload and the callback.
+///
+/// The edge type is the list base's own
+/// ([`RcuLink`], reached through [`klist::Published`]), so this crate adds no link
+/// representation of its own: it only decides what a detached node is used for
+/// (deferred release) and what protects a walk (`krcu::ReadScope`).
 pub(super) struct Node<T> {
-    pub(super) next: AtomicPtr<Self>,
+    pub(super) link: RcuLink<Node<T>>,
     pub(super) value: T,
     callback: CallbackNode,
 }
@@ -22,48 +24,78 @@ pub(super) struct Node<T> {
 impl<T: Send + Sync + 'static> Node<T> {
     pub(super) fn new(value: T) -> Self {
         Self {
-            next: AtomicPtr::new(ptr::null_mut()),
+            link: RcuLink::new(),
             value,
-            callback: CallbackNode::new(release::<T>),
+            callback: CallbackNode::new(Self::release),
         }
     }
 
+    /// Submits an already detached node for release after its grace period.
+    ///
+    /// Rejection retains the node: a node this list has unlinked may still be
+    /// borrowed by a reader, so the only honest postures are "release after the
+    /// grace period" and "keep it", never "reclaim now".
+    ///
     /// # Safety
-    /// raw transfers the sole retirement right of an unlinked Node allocation.
-    /// Preflight succeeded before withdrawal; submit unlocked in the same task
-    /// without explicit context transitions. T's complete release is callback-safe.
-    pub(super) unsafe fn retire(raw: *mut Self) {
-        // SAFETY: raw is the original stable allocation pointer. Projection
-        // retains provenance without creating an exclusive node reference.
-        let callback = unsafe { &raw mut (*raw).callback };
-        // SAFETY: a field within a live allocation cannot be null.
-        let callback = unsafe { NonNull::new_unchecked(callback) };
-        // SAFETY: this embedded callback has never been queued. Rejection keeps
-        // its enclosing allocation alive; invocation consumes it only after GP.
-        let prepared = unsafe { PreparedCallback::new(callback, retain_rejected) };
-        // SAFETY: withdrawal, admission and callback context are caller duties.
-        let is_accepted = unsafe { prepared.submit() }.is_ok();
-        // Only a violated permanent-service/context invariant can reject here.
-        // The cancellation path deliberately retains reader-visible storage.
-        assert!(is_accepted, "admitted RCU list retirement was rejected");
+    /// `detached` came from this list's own detach, so it carries the node's sole
+    /// retirement right. Preflight succeeded before withdrawal, and submission
+    /// happens from the same task without a writer lock or an explicit context
+    /// transition held.
+    pub(super) unsafe fn retire(detached: Unlinked<'_, Node<T>>) -> bool {
+        // The token carries the node's address as the chain's edge produced it, so it
+        // names the whole allocation that was published.
+        let raw = detached.into_raw().cast_mut();
+        // SAFETY: `raw` is the unique live allocation address produced by
+        // `KBox::into_raw`, the submission right is held nowhere else, and the
+        // caller established withdrawal and admission context.
+        match unsafe { retire::<Self>(raw) } {
+            Ok(()) => true,
+            // The primitive already ran `cancel`, which deliberately retains the
+            // node; report the rejection instead of freeing reader-visible storage.
+            Err(_) => false,
+        }
     }
 }
 
-/// # Safety
-/// The callback belongs to an unlinked allocation not covered by a completed GP.
-/// Its storage must remain alive even when submission is unexpectedly rejected.
-unsafe fn retain_rejected(_callback: *mut CallbackNode) {}
+// The base's cursor needs one thing from a node type: which field is its edge. This
+// implementation returns the type's own field, so publishing or detaching through it
+// edits this chain and nothing else.
+impl<T: Send + Sync + 'static> RcuLinked for Node<T> {
+    fn rcu_link(&self) -> &RcuLink<Self> {
+        &self.link
+    }
+}
 
-/// # Safety
-/// callback is a field projection from one original Node<T> KBox allocation,
-/// detached and invoked exactly once after its GP. T's release is callback-safe.
-unsafe fn release<T>(callback: *mut CallbackNode) {
-    // SAFETY: subtract this concrete field offset within the original allocation,
-    // retaining provenance regardless of the compiler's chosen field order.
-    let raw = unsafe { callback.byte_sub(offset_of!(Node<T>, callback)) }.cast::<Node<T>>();
-    // SAFETY: GP ended every old borrow; this callback owns the allocation.
-    // Node Drop is shallow and never follows the possibly stale next pointer.
-    drop(unsafe { KBox::from_raw(raw) });
+// SAFETY: `CALLBACK` is the offset of this type's own embedded callback field, so
+// the recovery below subtracts the same value the primitive added. `release` runs
+// only after the protecting grace period and consumes the whole allocation, which
+// also carries the payload; `cancel` runs before any grace period and does nothing,
+// because a rejected submission leaves a node that readers may still be walking.
+// Neither path moves the allocation, and both are reachable from softirq context.
+unsafe impl<T: Send + Sync + 'static> RetireInPlace for Node<T> {
+    const CALLBACK: usize = core::mem::offset_of!(Node<T>, callback);
+
+    /// # Safety
+    /// `callback` is the field projection of one accepted `Node<T>` KBox, detached
+    /// and invoked exactly once after its grace period. `T`'s release chain is
+    /// nonblocking and does not unwind.
+    unsafe fn release(callback: *mut CallbackNode) {
+        // SAFETY: the primitive derived `callback` by adding this type's own field
+        // offset to the allocation address, so subtracting it returns that address.
+        let raw = unsafe { callback.byte_sub(Self::CALLBACK) }.cast::<Node<T>>();
+        // SAFETY: the grace period ended every borrow, and this callback holds the
+        // only handle to the allocation. Dropping it releases the node and its
+        // payload, and never follows the possibly stale forward link.
+        drop(unsafe { KBox::from_raw(raw) });
+    }
+
+    /// # Safety
+    /// `callback` is the field projection of one unqueued `Node<T>` KBox whose
+    /// storage may still be reached by readers.
+    unsafe fn cancel(_callback: *mut CallbackNode) {
+        // Retention is the whole operation: the node stays allocated because a
+        // walk that started before the rejection can still be standing on it.
+    }
 }
 
 #[cfg(test)]

@@ -308,7 +308,6 @@ fn slots(insns: &[[u8; 8]]) -> Vec<u8> {
 
 const OP_LDX_W: u8 = 0x61;
 const OP_ALU32_AND_IMM: u8 = 0x54;
-const OP_ALU32_RSH_IMM: u8 = 0x74;
 const OP_ALU32_MOV_IMM: u8 = 0xb4;
 const OP_ALU32_MOV_REG: u8 = 0xbc;
 const OP_DIV32_IMM: u8 = 0x34;

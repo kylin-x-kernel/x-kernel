@@ -85,10 +85,11 @@ before `write_begin`, and truncation does so before publishing size. Filesystem
 callbacks must restore the admitted context before returning, allowing mandatory
 rollback and writeback cleanup to complete without a new admission failure.
 
-The audit scope includes guest fixtures under `ut-tests/` and the host-only
-path fixture under `tests/host/`. Guest modules remain private children of
-their original production parents and require `cfg(unittest)`; the host
-module retains `cfg(test)`. Address-space fixture nesting, readahead
+The audit scope includes the guest fixtures under `ut-tests/`, which are now
+this crate's only test lane: the host-only path fixture under `tests/host/`
+is gone and its one case moved into `ut-tests/path.rs`. Guest modules remain
+private children of their original production parents and require
+`cfg(unittest)`. Address-space fixture nesting, readahead
 observation, and test-only production hooks remain unchanged.
 All 17 serial flags are preserved. Moving the fixtures adds no production
 entry point and changes no unsafe, registration, locking, or cleanup contract.

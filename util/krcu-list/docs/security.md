@@ -25,24 +25,32 @@ The crate does not log payloads or provide memory wiping guarantees.
 ## Publication
 
 Only consumed Entry allocations are published. Writer exclusion protects head,
-tail and predecessor updates; links remain atomic for lockless readers. T must
-be Send + Sync + 'static. Those bounds do not authorize destructor context or
-unsynchronized mutation of T.
+tail and predecessor updates; the edge operations themselves are the list base's
+(`klist::Published::publish_node`, a `Release` store) and this crate adds no atomic
+access of its own. T must be Send + Sync + 'static. Those bounds do not authorize
+destructor context or unsynchronized mutation of T.
 
 ## Readers
 
 Iterators require a genuine krcu scope and borrow the list for their full lifetime.
-Acquire loads establish initialization. Removed next pointers remain unchanged
-until reclamation. Readers cannot escape the scope, mutate or republish nodes.
-Untrusted payloads must be validated by consumers before handler invocation.
+The scope is what the iterator vouches through: `Protection::new` is minted exactly
+there, and its `# Safety` clause is this crate's obligation, not the base's — the base
+cannot know that a read scope defers reclamation. Within that window the base cursor's
+`Acquire` loads establish initialization, and a detached node's own forward link is
+untouched by any operation this crate can reach, so a reader that stepped onto a
+removed node still finishes the walk. Readers cannot escape the scope, mutate or
+republish nodes. Untrusted payloads must be validated by consumers before handler
+invocation.
 
 ## Reclamation
 
 `Entry::get_mut` accesses only uniquely owned unpublished payload storage.
 Publication consumes Entry, preventing mutable access after readers can see it.
 
-Every linked allocation has one owning list. Asynchronous unlink transfers its
-sole retirement right to its embedded callback. Field projection and offset_of preserve allocation
+Every linked allocation has one owning list. `Published::detach` returns
+`klist::Unlinked`, which can be read and turned into an address but offers no write to
+either edge; that address is the sole input to `krcu::retire`, which transfers the
+retirement right to the embedded callback. Field projection and offset_of preserve allocation
 provenance without assuming a particular Rust field order. No exclusive Node
 reference is created while readers can observe it. Callback destruction is shallow:
 it never follows next, which may already refer to reclaimed storage.
@@ -67,9 +75,17 @@ Both handles are task-bound and cannot escape the prepared wait's stack scope.
 An unmatched withdrawal has no raw owner and skips waiting. Dropping a matched
 retirement without reclamation intentionally leaks its node; the cancelled wait
 does not authorize freeing it. Forgetting the handle also leaks its wait marker.
-No detached link is reset, reused or traversed by reclamation. The enclosing
-prepared-take call retains its list borrow through the body, even though the
-retirement handle itself only owns detached storage and its prepared wait.
+No detached link is reset, reused or traversed by reclamation. Both sides of the
+transaction borrow the list: the enclosing prepared-take call holds it across its
+body, and the retirement handle holds it too, because withdrawal returns a detach
+token that carries the list's `'list` lifetime alongside the prepared wait. The token
+is what keeps the detached node readable — a read of it is tied to the token, so
+turning it over for reclamation (`into_raw`) ends every read the compiler can see —
+and neither side's borrow makes reclamation safe by itself: that is the completed
+grace period's job. The window minted for the withdrawal certifies the nodes the scan
+reached while the guard was held, plus this token's own reads for as long as the token
+lives; freeing the detached node is possible only through the token, and that consumes
+it, so no read the window was asked to cover outlives the free.
 
 ## Context
 
@@ -90,11 +106,22 @@ referenced by deferred callbacks outlive their execution.
 
 | Path | Enforced invariant | Remaining caller obligation |
 | --- | --- | --- |
-| `src/lib.rs`: push_back/withdraw | Same-list writer exclusion, atomic links, owned allocation | Task-origin mutation; nonblocking predicate |
-| `src/lib.rs`: Iter::next | Scope and list borrows, Acquire traversal | Obey krcu scope execution rules |
+| `src/lib.rs`: push_back/withdraw | Same-list writer exclusion, one owned allocation per publish; edges are the base's published links | Task-origin mutation; nonblocking predicate; the `Protection` minted for the scan is backed by the held writer guard |
+| `src/lib.rs`: `Protection::new` (read path, scan path) | Nothing — it is a vouch, not a mechanism | The read scope (or the held writer guard) must actually outlive every borrow it certifies |
+| `src/lib.rs`: Iter::next | Base cursor over acquired edges; scope and list borrows | Obey krcu scope execution rules |
 | `src/lib.rs`: Drop | Exclusive list ownership; no submitted live node | Valid context for the entire payload release chain |
-| `src/node.rs`: retire/release | One embedded submission right, offset-based KBox recovery | Nonblocking callback destruction; permanent service |
+| `src/node.rs`: `RetireInPlace` impl (`release`/`cancel`, `CALLBACK`) and `Node::retire` | `CALLBACK` names this type's own field, so recovery subtracts what the primitive added; one embedded submission right; `release` runs only post-GP and consumes the allocation, `cancel` runs pre-GP and retains it | Nonblocking, non-unwinding callback destruction; permanent service; the detached address is used for no borrow after the token is dropped |
 | `src/take.rs`: withdraw_first/reclaim | Unique opaque retirement, stack/task binding, post-unlink GP | Task-origin predicate; restore sleepable watched context without reader/progress locks before reclaim |
+
+Threadability carries one manual assertion and it is unchanged by this
+container's link source: `unsafe impl Send for Writers<T>` (the writer guard owns
+the tail, which points into an allocation whose `T` is transferable).
+`RcuList<T>: Send + Sync` is NOT asserted here — it follows from the field types,
+since the head edge is a single `AtomicPtr` inside `klist::RcuLink`, the writer
+state sits behind `SpinNoPreempt`, and the ownership marker is a `PhantomData`.
+That derivation is why the container declares no `Sync` impl of its own: a manual
+`Sync` here would only restate what `RcuLink<Node<T>>` already guarantees, and a
+type-level assertion is exactly what needs a stated model (CG-017).
 
 | Failure | Effect | Containment |
 | --- | --- | --- |
@@ -104,5 +131,7 @@ referenced by deferred callbacks outlive their execution.
 | Blocking/reentrant predicate or destructor | Deadlock or execution-context violation | Explicit unsafe contract; not dynamically proven by Send/Sync |
 
 Audit link preservation, one-shot ownership, release ordering, and callback
-independence whenever these paths change. This container provides neither resource
+independence whenever these paths change; a change to the base's published operations
+additionally requires `make check_intrusive_collections` and the Loom models in
+`util/klist/tests/models/`. This container provides neither resource
 quotas nor handler execution cancellation, reverse traversal or CPU hotplug policy.

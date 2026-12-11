@@ -388,7 +388,7 @@ block the commit rather than silently passing. `make clippy`, `make dylint`, and
 it before their other checks; Jenkins already invokes `make clippy`, so layout
 violations block CI through that existing entry point. Hooks inspect the working
 tree, not an isolated index snapshot; CI checks the committed tree. `SKIP_ALL=1`
-bypasses local hook checks only, not CI. `make check_host_tests` remains manual.
+bypasses local hook checks only, not CI. `make check_host_tests` now runs in CI as a blocking step ahead of `make host-tests`: it compiles every host test target (`--tests --no-run`), and no other gate builds `cfg(test)` code.
 `make check_hooks` runs the hook dispatch regression suite without building a
 kernel; `make check_lints` depends on it, so the existing lint/CI paths run it too.
 

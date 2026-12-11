@@ -8,6 +8,7 @@ use core::marker::PhantomData;
 
 use kalloc_types::KBox;
 use kerrno::KResult;
+use klist::{Protection, Unlinked};
 use krcu::{PreparedGracePeriodWait, with_prepared_grace_period};
 
 use super::{Node, RcuList};
@@ -60,7 +61,7 @@ pub struct PreparedListTake<'list, 'wait, T: Send + Sync + 'static> {
     task_local: PhantomData<*mut ()>,
 }
 
-impl<'wait, T: Send + Sync + 'static> PreparedListTake<'_, 'wait, T> {
+impl<'list, 'wait, T: Send + Sync + 'static> PreparedListTake<'list, 'wait, T> {
     /// Unlinks the first match without allocation, waiting or destruction.
     ///
     /// Preserves the removed forward link for existing readers. The returned
@@ -74,10 +75,16 @@ impl<'wait, T: Send + Sync + 'static> PreparedListTake<'_, 'wait, T> {
     pub unsafe fn withdraw_first(
         self,
         mut predicate: impl FnMut(&T) -> bool,
-    ) -> RetiredListEntry<'wait, T> {
-        let raw = self.list.withdraw(&mut predicate);
+    ) -> RetiredListEntry<'list, 'wait, T> {
+        // SAFETY: this prepared take holds its borrow of the list, and a node it
+        // detaches keeps its allocation until this entry reclaims or abandons it, so
+        // everything the scan reaches stays readable for that window.
+        let window = unsafe { Protection::new() };
         RetiredListEntry {
-            raw,
+            // The base hands back a token, not an address: it can be read and turned
+            // over, and nothing about it can clear the forward edge a borrowed walk
+            // may still be following.
+            detached: self.list.withdraw(&mut predicate, window),
             wait: self.wait,
             task_local: PhantomData,
         }
@@ -93,19 +100,19 @@ impl<'wait, T: Send + Sync + 'static> PreparedListTake<'_, 'wait, T> {
 ///
 /// ```compile_fail
 /// fn require_send<T: Send>() {}
-/// require_send::<krcu_list::RetiredListEntry<'static, usize>>();
+/// require_send::<krcu_list::RetiredListEntry<'static, 'static, usize>>();
 /// ```
 #[must_use = "reclaim after releasing writer locks; abandonment leaks the detached entry"]
-pub struct RetiredListEntry<'wait, T: Send + Sync + 'static> {
-    raw: *mut Node<T>,
+pub struct RetiredListEntry<'list, 'wait, T: Send + Sync + 'static> {
+    detached: Option<Unlinked<'list, Node<T>>>,
     wait: PreparedGracePeriodWait<'wait>,
     task_local: PhantomData<*mut ()>,
 }
 
-impl<T: Send + Sync + 'static> RetiredListEntry<'_, T> {
+impl<T: Send + Sync + 'static> RetiredListEntry<'_, '_, T> {
     /// Whether withdrawal matched an entry, without accessing its payload.
     pub fn is_some(&self) -> bool {
-        !self.raw.is_null()
+        self.detached.is_some()
     }
 
     /// Waits for old readers and returns the payload to the preparing task.
@@ -120,15 +127,18 @@ impl<T: Send + Sync + 'static> RetiredListEntry<'_, T> {
     /// IRQ/preemption exclusion or lock needed by readers/RCU progress may remain.
     /// Keep the permanent RCU service and participants available until return.
     pub unsafe fn reclaim(self) -> Option<T> {
-        if self.raw.is_null() {
-            return None;
-        }
-        // SAFETY: the caller restores the preparing task's context. This wait
-        // is submitted strictly after unlink, covering every old scoped borrow.
-        unsafe { self.wait.submit_and_wait() };
-        // SAFETY: withdrawal transferred this allocation's unique retirement
-        // right; the completed GP ended old borrows. Its callback was not queued.
-        let node = unsafe { KBox::from_raw(self.raw) };
+        let Self { detached, wait, .. } = self;
+        let detached = detached?;
+        // SAFETY: the caller restores the preparing task's context. This wait is
+        // submitted strictly after unlink, covering every old scoped borrow.
+        unsafe { wait.submit_and_wait() };
+        // SAFETY: withdrawal transferred this allocation's unique retirement right,
+        // the completed grace period ended old borrows, and its callback was never
+        // queued, so nothing else can free it.
+        // SAFETY: withdrawal transferred this allocation's unique retirement right,
+        // the completed grace period ended old borrows, and its callback was never
+        // queued, so nothing else can free it.
+        let node = unsafe { KBox::from_raw(detached.into_raw().cast_mut()) };
         Some(KBox::into_inner(node).value)
     }
 }

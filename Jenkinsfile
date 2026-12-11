@@ -1207,33 +1207,35 @@ stdbuf -oL -eL make build
 }
 
 /**
- * Run the workspace host `#[test]` suites on the x86_64 native leg via
- * `make host-tests`. Report-only during rollout (see hostTestsBlocking):
- * failures are logged but do not break the pipeline until the green baseline
- * is trusted across PRs; flipping the gate makes it blocking.
+ * Build and run the workspace host `#[test]` suites on the x86_64 native leg.
+ * Both steps are blocking, like every other test leg.
+ *
+ * `make check_host_tests` compiles every host test target (`--tests --no-run`) and
+ * runs first: it catches a suite that does not even build, which no other gate sees,
+ * because `make clippy` and the unittest lane never build `cfg(test)` code.
+ * `make host-tests` then executes them.
+ *
+ * This stage used to swallow its failures behind a `hostTestsBlocking()` switch that
+ * returned false, which is how a change whose host tests could not compile reached
+ * main. Do not reintroduce a bypass here; a crate that cannot build or link its host
+ * tests yet belongs in the SKIP table of `scripts/ci/run_host_tests.sh` with the
+ * reason and the remediation named, so the exemption stays per-crate and visible
+ * instead of silencing the whole stage.
  */
 def runHostTests(String arch) {
     def stageName = "Host Tests: ${arch}"
     initStageLog(stageName)
     withCleanSourceWorkspace("host-tests-${arch}") {
         withEnv(["TARGET_DIR=${targetDirForArch(arch)}"]) {
-            try {
-                ciSh(stageName, "Run host tests ${arch}", """
+            ciSh(stageName, "Run host tests ${arch}", """
 cp platforms/kplat-${arch}/qemu_defconfig .config
 make defconfig
+make check_host_tests
 make host-tests
 """)
-            } catch (e) {
-                if (hostTestsBlocking()) {
-                    throw e
-                }
-                echo "WARN: host tests reported failures on ${arch} (report-only): ${e.message}"
-            }
         }
     }
 }
-
-def hostTestsBlocking() { return false }
 
 /** Code facts of the normal-graph Dylint scan, per platform, relative to the leg root. */
 def factsArtifactRoot() { return 'artifacts/facts' }
@@ -1328,7 +1330,7 @@ def runBuildArtifact(String arch) {
     def runtimeTargetDir = targetDirForArch(arch)
     // Vendored dependencies are outside workspace host-test discovery. This stage
     // uses native agents, so architecture-specific register fixtures can execute.
-    def vendorCheck = arch == 'x86_64' ? 'make check_x2apic check_uart' :
+    def vendorCheck = arch == 'x86_64' ? 'make check_x2apic check_uart check_intrusive_collections' :
         (arch == 'aarch64' ? 'make check_gic' : '')
 
     withCleanSourceWorkspace("build-artifact-${arch}") {

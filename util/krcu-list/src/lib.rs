@@ -43,14 +43,11 @@
 
 extern crate alloc;
 
-use core::{
-    marker::PhantomData,
-    ptr,
-    sync::atomic::{AtomicPtr, Ordering},
-};
+use core::{marker::PhantomData, ptr::NonNull};
 
 use kalloc_types::KBox;
 use kerrno::KResult;
+use klist::{Protection, Published, RcuIter, RcuLink, Unlinked};
 use krcu::ReadScope;
 use kspin::SpinNoPreempt;
 
@@ -109,7 +106,7 @@ impl<T: Send + Sync + 'static> Entry<T> {
 }
 
 struct Writers<T: Send + Sync + 'static> {
-    tail: *mut Node<T>,
+    tail: Option<NonNull<Node<T>>>,
 }
 
 // SAFETY: only the list's writer guard accesses tail. It points into an owned
@@ -121,7 +118,10 @@ unsafe impl<T: Send + Sync + 'static> Send for Writers<T> {}
 /// Each published entry owns one allocation. No mutable payload or detached
 /// ownership is exposed while readers may still borrow it.
 pub struct RcuList<T: Send + Sync + 'static> {
-    head: AtomicPtr<Node<T>>,
+    /// The published chain's head slot: a base link that lives in the list struct
+    /// instead of in a node. Nothing stores its address, so the list may be moved
+    /// while empty or non-empty without invalidating a reader.
+    head: RcuLink<Node<T>>,
     writers: SpinNoPreempt<Writers<T>>,
     ownership: PhantomData<KBox<Node<T>>>,
 }
@@ -130,10 +130,8 @@ impl<T: Send + Sync + 'static> RcuList<T> {
     /// Creates an empty list without allocation or a running RCU service.
     pub const fn new() -> Self {
         Self {
-            head: AtomicPtr::new(ptr::null_mut()),
-            writers: SpinNoPreempt::new(Writers {
-                tail: ptr::null_mut(),
-            }),
+            head: RcuLink::new(),
+            writers: SpinNoPreempt::new(Writers { tail: None }),
             ownership: PhantomData,
         }
     }
@@ -150,15 +148,18 @@ impl<T: Send + Sync + 'static> RcuList<T> {
     pub unsafe fn push_back(&self, entry: Entry<T>) {
         let mut writers = self.writers.lock();
         let raw = KBox::into_raw(entry.0);
-        let predecessor = if writers.tail.is_null() {
-            &self.head
-        } else {
-            // SAFETY: writer exclusion keeps the linked tail allocation owned
-            // by this list. Only the atomic link is accessed through this borrow.
-            unsafe { &(*writers.tail).next }
+        let tail_slot = match writers.tail {
+            // SAFETY: writer exclusion keeps the recorded tail a live node of this
+            // chain, so its own link field is a slot of this chain.
+            Some(tail) => unsafe { &tail.as_ref().link },
+            None => &self.head,
         };
-        predecessor.store(raw, Ordering::Release);
-        writers.tail = raw;
+        // SAFETY: this guard is the chain's writer exclusion; the node is fully
+        // initialized (entry preparation built it outside the lock), is owned solely
+        // by the transferred handle, and is published nowhere.
+        unsafe { tail_slot.publish_node(raw) };
+        // SAFETY: `Box`-style `into_raw` output is non-null.
+        writers.tail = Some(unsafe { NonNull::new_unchecked(raw) });
     }
 
     /// Borrows a forward iterator for at most the list and read scope lifetimes.
@@ -182,9 +183,24 @@ impl<T: Send + Sync + 'static> RcuList<T> {
     /// });
     /// ```
     pub fn iter<'a>(&'a self, _scope: &'a ReadScope<'_>) -> Iter<'a, T> {
+        // SAFETY: the borrow of `scope` is what certifies the window: RCU defers
+        // releasing any node a walk can still reach until that scope ends. The list
+        // borrow ties the same window to the chain's storage.
+        let window = unsafe { Protection::new() };
         Iter {
-            next: self.head.load(Ordering::Acquire),
-            lifetime: PhantomData,
+            inner: self.head.walk_with(window),
+        }
+    }
+
+    /// Host-fixture traversal without a read scope: the caller must instead retain
+    /// every reachable allocation for the returned borrow's lifetime.
+    #[cfg(test)]
+    pub(crate) fn fixture_view<'a>(&'a self) -> Iter<'a, T> {
+        // SAFETY: every fixture that calls this keeps the whole chain allocated
+        // until its borrow ends; there is no grace period on the host lane.
+        let window = unsafe { Protection::new() };
+        Iter {
+            inner: self.head.walk_with(window),
         }
     }
 
@@ -212,43 +228,58 @@ impl<T: Send + Sync + 'static> RcuList<T> {
     /// must be nonblocking, nonunwinding and safe in RCU callback context.
     pub unsafe fn remove_first(&self, mut predicate_fn: impl FnMut(&T) -> bool) -> KResult<bool> {
         krcu::preflight_callback_submission()?;
-        let raw = self.withdraw(&mut predicate_fn);
-        if raw.is_null() {
+        // SAFETY: this task holds the writer guard for the whole scan, and no node
+        // this list has linked is freed while it is held.
+        let window = unsafe { Protection::new() };
+        let Some(raw) = self.withdraw(&mut predicate_fn, window) else {
             return Ok(false);
-        }
-        // SAFETY: withdrawal transferred this allocation's sole retirement
-        // right; preflight succeeded and the writer lock is released. The caller
-        // certifies the callback-safe release chain and predicate context.
-        unsafe { Node::retire(raw) };
+        };
+        // SAFETY: withdrawal transferred this allocation's sole retirement right;
+        // preflight succeeded and the writer lock is released. The caller certifies
+        // the callback-safe release chain and predicate context.
+        // A rejection retains the node, so it is never reported as reclaimable.
+        assert!(
+            // SAFETY: the token came from this list's own detach.
+            unsafe { Node::<T>::retire(raw) },
+            "admitted RCU list retirement was rejected"
+        );
         Ok(true)
     }
 
     // Acquire this list's exclusion here, so callers cannot supply a guard for
     // another list. The returned retirement right never retains the guard.
-    fn withdraw(&self, predicate_fn: &mut impl FnMut(&T) -> bool) -> *mut Node<T> {
+    fn withdraw<'w>(
+        &self,
+        predicate_fn: &mut impl FnMut(&T) -> bool,
+        window: Protection<'w>,
+    ) -> Option<Unlinked<'w, Node<T>>> {
         let mut writers = self.writers.lock();
-        let mut previous: *mut Node<T> = ptr::null_mut();
-        let mut link = &self.head;
-        let mut raw = link.load(Ordering::Acquire);
-        while !raw.is_null() {
-            // SAFETY: the writer guard prevents unlink of this currently linked
-            // node; the list retains its allocation. Readers use shared borrows.
-            let node = unsafe { &*raw };
-            let next = node.next.load(Ordering::Acquire);
+        let mut previous: Option<NonNull<Node<T>>> = None;
+        let mut slot = &self.head;
+        while let Some(node) = slot.first(window) {
             if predicate_fn(&node.value) {
-                link.store(next, Ordering::Release);
-                if writers.tail == raw {
+                // SAFETY: the same writer guard excludes every other publisher and
+                // detacher of this slot.
+                // The slot reached the node just matched under this same exclusion, so
+                // the detach cannot report it empty; were it ever to do so, nothing was
+                // taken from the chain and reporting no match is the safe answer.
+                let detached = unsafe { slot.detach(window) }?;
+                // The base leaves the detached node's own forward edge intact, so an
+                // older walk continues through it, even after its successor is removed.
+                if writers
+                    .tail
+                    .is_some_and(|tail| tail.as_ptr() as *const Node<T> == node)
+                {
                     writers.tail = previous;
                 }
-                // Old readers may still follow this node, including after its
-                // successor is also removed. Do not reset node.next here.
-                return raw;
+                return Some(detached);
             }
-            previous = raw;
-            link = &node.next;
-            raw = next;
+            // SAFETY: the writer guard prevents unlinking this currently linked node,
+            // so its address is stable and non-null for the tail bookkeeping.
+            previous = NonNull::new(node as *const Node<T> as *mut Node<T>);
+            slot = &node.link;
         }
-        ptr::null_mut()
+        None
     }
 }
 
@@ -260,36 +291,41 @@ impl<T: Send + Sync + 'static> Default for RcuList<T> {
 
 impl<T: Send + Sync + 'static> Drop for RcuList<T> {
     fn drop(&mut self) {
-        let mut raw = *self.head.get_mut();
-        while !raw.is_null() {
-            // SAFETY: exclusive list destruction excludes outstanding iterator
-            // borrows and writers. Linked nodes have not been submitted to RCU.
-            let node = unsafe { KBox::from_raw(raw) };
-            raw = node.next.load(Ordering::Relaxed);
-            drop(node);
+        let Self {
+            head,
+            writers,
+            ownership: _,
+        } = self;
+        // SAFETY: the exclusive `&mut self` excludes outstanding iterator borrows and
+        // writers, so every linked node stays allocated for this window.
+        let window = unsafe { Protection::new() };
+        // SAFETY: exclusive destruction, so this is the chain's writer exclusion and
+        // the detached node is not reachable through any other owner.
+        while let Some(detached) = unsafe { head.detach(window) } {
+            // SAFETY: exclusive destruction, and this node was never submitted to
+            // RCU, so this handle is its only owner. The detached node's stale
+            // forward link is never followed: the remainder stays reachable from the
+            // head slot.
+            drop(unsafe { KBox::from_raw(detached.into_raw().cast_mut()) });
         }
+        writers.get_mut().tail = None;
     }
 }
 
 /// Forward iterator tied to a list and a protected scope; not transferable.
 pub struct Iter<'a, T: Send + Sync + 'static> {
-    next: *mut Node<T>,
-    lifetime: PhantomData<&'a RcuList<T>>,
+    inner: RcuIter<'a, Node<T>>,
 }
 
 impl<'a, T: Send + Sync + 'static> Iterator for Iter<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.next.is_null() {
-            return None;
-        }
-        // SAFETY: iter ties this cursor to a read scope and list borrow. Unlink
-        // preserves next; retirement cannot free any reachable old node until
-        // this scope ends. Acquire publication exposes initialized payloads.
-        let node = unsafe { &*self.next };
-        self.next = node.next.load(Ordering::Acquire);
-        Some(&node.value)
+        // The base cursor already did the acquire load and the link-to-node
+        // recovery: this step only projects the payload out of the reached node.
+        // Unlink preserves the forward edge, and retirement cannot free any
+        // reachable node until the certifying scope ends.
+        self.inner.next().map(|node| &node.value)
     }
 }
 

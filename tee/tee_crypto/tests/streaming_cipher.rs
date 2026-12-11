@@ -166,7 +166,7 @@ fn test_aes192_gcm_streaming_empty_tag() {
         0x35,
     ];
 
-    let mut enc = StreamingCipherCtx::new_aead(
+    let enc = StreamingCipherCtx::new_aead(
         StreamingCipherAlgo::Aes192Gcm,
         &key,
         &nonce,

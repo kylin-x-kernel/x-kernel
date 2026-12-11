@@ -251,9 +251,5 @@ impl fmt::Display for PathBuf {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/host/path.rs"]
-mod test;
-
 #[cfg(unittest)]
 unittest::path_mod_test!(tests, "../ut-tests/path.rs");

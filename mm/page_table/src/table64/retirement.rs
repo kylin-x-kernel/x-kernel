@@ -30,7 +30,6 @@ impl<T> RetiredReferences<T> {
         }
     }
 
-    #[cfg(feature = "copy-from")]
     pub(super) fn is_empty(&self) -> bool {
         self.local.is_empty() && self.overflow.is_empty()
     }

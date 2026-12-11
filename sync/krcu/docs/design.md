@@ -73,6 +73,8 @@ rendezvous; POSIX brackets user transfer with this crate's callbacks.
 - `src/callback.rs`: public one-shot ownership of prepared callback nodes.
 - `src/drain.rs`: private serialized callback drain and reusable completion
   markers behind the exported `drain_callbacks` operation.
+- `src/retire.rs`: the single audited in-place retirement path behind the exported
+  `retire` operation and its `RetireInPlace` layout contract.
 - `ut-tests/`: private scope, state, startup, completion and marker fixtures.
   Host-integrated tasks, interrupts and consumers are tested by kruntime.
 - `crates/krcu-core/`: reusable algorithms and the static integration contract.
@@ -161,7 +163,8 @@ certifies the host's retained task and excluded, watched, non-NMI boundary.
 The static methods are safe; their provider delegates unsafe core operations
 under that context contract.
 The crate exports `Rcu` for scoped reads and task-context synchronous replacement.
-It also exports `CallbackNode`, `PreparedCallback`, `preflight_callback_submission`,
+It also exports `CallbackNode`, `PreparedCallback`, `retire` with its
+`RetireInPlace` layout contract, `preflight_callback_submission`,
 `drain_callbacks`,
 `with_read`, `with_interrupt_read`, `ReadScope` and the unsafe `synchronize_rcu` operation.
 Core reader accounting and manual enter/exit operations remain private.
@@ -510,6 +513,18 @@ rejection. On success only the queued callback owns invocation. There is no
 Clone or public raw-pointer access. Its unsafe constructor audits storage
 provenance, cross-CPU ownership and cancellation; unsafe submission separately
 audits withdrawal and nonblocking post-GP execution.
+
+`retire` is the one audited route from a raw allocation pointer to a submitted
+callback for an object that embeds its own node. It adds that type's
+`RetireInPlace::CALLBACK` offset, forms the node handle without borrowing the
+allocation, transfers the submission right and submits. A rejected submission
+returns the same handle, so dropping it runs the cancellation exactly once and
+the caller still decides whether rejection is a reportable error or an invariant
+violation. The offset comes from `offset_of!` on the consumer's own field, so the
+primitive never assumes a field order. Both endpoint actions stay with the
+consumer because the repository uses three rejection postures: retain the whole
+object because readers may still reach it, release the record while a displaced
+payload stays raw, or release one reference-count handle.
 
 Cancellation releases preparation, not protected data awaiting a GP. The
 synchronous wait embeds its node in its existing Arc allocation and prepares

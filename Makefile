@@ -446,13 +446,19 @@ check_hooks:
 check_test_layout:
 	@$(XKMAKE) hygiene test-layout
 
+# Compile every host test target without running it (`--tests --no-run`). CI runs
+# this as a blocking step ahead of `host-tests`, because no other gate builds
+# `cfg(test)` code: `make clippy` and the unittest lane both skip it, so a suite
+# that does not compile is invisible everywhere else.
 check_host_tests:
 	@$(XKMAKE) hygiene host-tests
 
 # Execute the workspace host `#[test]` suites. Unlike check_host_tests (which
 # only compiles them), this runs Cargo lib/integration tests for every member
 # that carries a host test plus nested test sub-crates. Needs a generated
-# kconfig; the script bootstraps `make gen-const` when absent.
+# kconfig; the script bootstraps `make gen-const` when absent. Both this target
+# and check_host_tests are blocking in CI; a crate that cannot build or link on
+# the host is exempted per crate in the SKIP table of the script below.
 .PHONY: host-tests
 host-tests:
 	@bash scripts/ci/run_host_tests.sh
@@ -466,6 +472,15 @@ check_x2apic:
 check_uart:
 	@cargo test --manifest-path vendor/arm_pl011/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir $(TARGET_DIR)/vendor-uart-host --lib --locked
 	@cargo test --manifest-path vendor/uart_16550/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir $(TARGET_DIR)/vendor-uart-host --lib --locked
+
+# The repository's one list base is a locally maintained vendor import (see
+# vendor/README.md): the upstream regression suite runs against the vendored tree
+# so a local patch cannot quietly break the crates that depend on it. The crate is
+# outside the workspace, so it needs its own manifest and target directory, and
+# inherited kernel rustflags are cleared for the same reason as check_acpi.
+.PHONY: check_intrusive_collections
+check_intrusive_collections:
+	@RUSTFLAGS='' CARGO_ENCODED_RUSTFLAGS='' cargo test --manifest-path vendor/intrusive-collections/Cargo.toml --target x86_64-unknown-linux-gnu --target-dir $(TARGET_DIR)/vendor-intrusive-collections-host --lib --locked
 
 # The AML fixture reads and writes a PCI-config OperationRegion through _CRS
 # and _SRS; it must observe the region base, not offset 0.
