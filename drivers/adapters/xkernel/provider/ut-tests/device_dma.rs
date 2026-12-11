@@ -5,8 +5,8 @@
 use core::ptr::NonNull;
 
 use driver_os_api::{DmaInfo, DmaSpec, DmaWindow, ResError};
-use khal::mem::v2p;
-use memaddr::VirtAddr;
+use khal::mem::{p2v, v2p};
+use memaddr::{PhysAddr, VirtAddr};
 use unittest::{assert, assert_eq, def_test};
 
 use super::*;
@@ -113,4 +113,33 @@ fn unreleased_device_to_driver_mapping_round_trip_preserves_the_buffer() {
             .unwrap();
     drop(mapping);
     assert!(buffer.iter().all(|byte| *byte == 0x5a));
+}
+
+#[def_test]
+fn device_to_driver_unmap_copies_bounce_bytes_back_before_release() {
+    let dma = XKernelDeviceDma::new(identity()).unwrap();
+    let mut buffer = [0x5au8; 4096];
+    let pointer = NonNull::from(&mut buffer[..]);
+    // SAFETY: the initialized buffer is exclusively held for the entire
+    // mapping lifetime; the test simulates device writes only to the returned
+    // DMA address and does not access the original until unmap completes.
+    let mapping = unsafe {
+        dma.map_streaming(pointer, driver_os_api::DmaDirection::DeviceToDriver)
+    }
+    .unwrap();
+    let device_bytes = p2v(PhysAddr::from_usize(mapping.bus_addr() as usize)).as_mut_ptr();
+    assert_ne!(device_bytes, buffer.as_mut_ptr(), "test must exercise the bounce mapping");
+    for offset in 0..buffer.len() {
+        let destination = device_bytes.wrapping_add(offset);
+        // SAFETY: `mapping` retains a live 4096-byte bounce allocation and
+        // `offset` stays within it; this simulates device writes before unmap.
+        unsafe {
+            destination.write((offset as u8).wrapping_mul(37).wrapping_add(0xa5));
+        }
+    }
+    drop(mapping);
+
+    assert!(buffer.iter().enumerate().all(|(offset, byte)| {
+        *byte == (offset as u8).wrapping_mul(37).wrapping_add(0xa5)
+    }));
 }

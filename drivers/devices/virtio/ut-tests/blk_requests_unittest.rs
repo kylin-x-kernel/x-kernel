@@ -9,7 +9,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use block::completion::BlockSignals;
+use block::{Gendisk, completion::{BlockCompletionOperations, BlockSignals}};
 use unittest::{assert, assert_eq, def_test, TestResult};
 use virtio_drivers::{
     BufferDirection, Hal, PhysAddr, StaticHal,
@@ -367,9 +367,38 @@ fn disk(features: u64, is_immediate: bool) -> (Arc<Disk>, Arc<SpinNoIrq<Hardware
     block_test_disk(features, is_immediate)
 }
 
+/// Creates a test disk with the requested capacity and the default IRQ provider.
+fn block_test_disk_with_capacity(
+    features: u64,
+    is_immediate: bool,
+    capacity_sectors: u64,
+) -> (Arc<Disk>, Arc<SpinNoIrq<Hardware>>) {
+    let mut base = MockTransport::new();
+    base.features = features;
+    base.config_space.lock()[..8].copy_from_slice(&capacity_sectors.to_le_bytes());
+    base.config_space.lock()[8..12].copy_from_slice(&1024u32.to_le_bytes());
+    base.config_space.lock()[12..16].copy_from_slice(&(MAX_DATA_SEGMENTS as u32).to_le_bytes());
+    let hardware = Arc::new(SpinNoIrq::new(Hardware {
+        is_immediate,
+        ..Default::default()
+    }));
+    let ops = DiskOps::new(
+        QueueTransport {
+            base,
+            hardware: hardware.clone(),
+        },
+        Some(TEST_IRQ),
+        StaticHal::default(),
+        &CAPTURE,
+    );
+    let disk = Arc::new(Disk::try_new_irq(ops, test_signal()).unwrap());
+    disk.enable_interrupts();
+    (disk, hardware)
+}
+
 /// Creates a queue-aware fake disk using the caller's real host wait provider.
 pub fn block_test_disk(features: u64, is_immediate: bool) -> (Arc<Disk>, Arc<SpinNoIrq<Hardware>>) {
-    block_test_disk_with(features, is_immediate, TEST_IRQ, &CAPTURE, test_signal())
+    block_test_disk_with_capacity(features, is_immediate, 1024)
 }
 
 /// Provider/signal-injectable disk builder. The device interrupt is
@@ -569,6 +598,72 @@ fn view(disk: &Arc<Disk>) -> Arc<block::BlockDevice> {
     )
     .unwrap()
     .part0()
+}
+
+#[def_test(serial)]
+#[expect(
+    clippy::allow_attributes,
+    reason = "CG-024-lint-exceptions: Dylint lint is unknown to ordinary Clippy"
+)]
+#[allow(
+    unknown_lints,
+    std_box_in_kernel_tests,
+    reason = "CG-049-no-std-box-in-kernel-tests: the test submits production owned BioVec \
+              allocations and retains them until deterministic device completion"
+)]
+fn large_bio_completion_publishes_device_data_after_dma_unmap() {
+    let (disk, hardware) = block_test_disk_with_capacity(0, false, 4096);
+    let device = Gendisk::alloc_mq(
+        alloc::string::String::from("large-bio-dma-test"),
+        0,
+        0,
+        1,
+        disk.clone(),
+    )
+    .unwrap()
+    .part0();
+
+    for bytes in [4096, 64 * 1024, 1024 * 1024] {
+        let result = Arc::new(SpinNoIrq::new(None));
+        let completed = result.clone();
+        let bio = block::Bio::new(
+            device.clone(),
+            0,
+            BioOperation::Read,
+            vec![block::BioVec::new(vec![0x5a; bytes].into_boxed_slice())],
+            move |status, vectors| {
+                *completed.lock() = Some((status, vectors, MAPPINGS.load(Ordering::Acquire)));
+            },
+        );
+        device.submit_bio(bio);
+        assert!(result.lock().is_none(), "BIO must wait for fake device completion");
+        assert!(MAPPINGS.load(Ordering::Acquire) > 0);
+
+        while result.lock().is_none() {
+            let completed_requests = hardware.lock().complete_pending();
+            assert!(completed_requests > 0, "pending BIO must reach the fake device");
+            assert!(fire_shim(), "completion IRQ shim must claim the used ring");
+            while disk.process_completed_requests() == BlockCompletionStatus::MorePending {}
+        }
+
+        let (status, vectors, mappings_at_completion) = result.lock().take().unwrap();
+        assert_eq!(status, Ok(()));
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].bytes().len(), bytes);
+        assert!(
+            vectors[0].bytes().iter().all(|byte| *byte == 0xa5),
+            "fake device data must be visible in the BIO when completion is published"
+        );
+        assert_eq!(mappings_at_completion, 0);
+        assert_eq!(MAPPINGS.load(Ordering::Acquire), 0);
+    }
+
+    let drained = Arc::new(Signals::default());
+    disk.begin_close(drained.clone());
+    assert_eq!(drained.completion.load(Ordering::Relaxed), 1);
+    disk.disable_interrupts();
+    disk.finish_close();
+    assert!(!hardware.lock().is_queue_live());
 }
 
 #[def_test(serial)]

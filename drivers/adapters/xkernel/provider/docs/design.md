@@ -147,3 +147,6 @@ Coherent DMA allocation/free and runtime MMIO map/unmap require sleepable task
 context; invalid teardown retains its allocation/mapping. The host prepares the
 fixed streaming pool before driver publication. Streaming map/unmap can then
 run in ordinary IRQ/BH context without PTE changes or TLB waits; NMI is excluded.
+The DeviceToDriver test simulates device writes through the returned bounce
+address and checks that unmap copies the full payload back before releasing the
+mapping.

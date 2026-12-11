@@ -863,7 +863,9 @@ transport. No concrete driver imports `ktask` or `kirq`.
 Request tests live in `ut-tests/blk_requests_unittest.rs` and remain a child of
 the requests module. They cover queue refill, retained memory, scatter
 addresses, transfer limits, errors, and close drain using real dependency
-descriptors.
+descriptors. The large-BIO test drives deterministic fake-device writes for
+4 KiB, 64 KiB, and 1 MiB buffers and verifies completion publishes the bytes
+after streaming mappings are released.
 
 ## IRQ-Driven RNG Adapter
 
@@ -947,7 +949,9 @@ retains its queue and buffer rather than freeing live DMA storage; normal idle
 and readable requests are released. Tests emulate ring completion and IRQ
 delivery to check reclaim-before-wake, short reads, spurious interrupts,
 malformed completions, wait failures, and retention of outstanding storage
-without real-device timing.
+without real-device timing. X-Kernel's provider test separately writes through
+the returned bounce DMA address and verifies DeviceToDriver unmap copies those
+bytes into the original BIO storage before releasing the mapping.
 
 ## Conservative Input Readiness
 

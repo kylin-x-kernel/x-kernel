@@ -288,6 +288,11 @@ ut-tests/block_requests_unittest.rs injects the real wait provider into that fak
 callers across two CPUs, then acknowledges simulated IRQs and drives this
 reclaimer through Block softirq. It does not publish a production IRQ disk.
 Production PCI/MMIO block activation uses try_new_irq and the real host provider.
+The large-BIO completion/DMA visibility contract is covered deterministically in
+`virtio`'s queue-aware fake-device tests with fixed device-written bytes; the
+hardware large-BIO test is only a QEMU smoke test that checks synchronous
+completion and that the returned buffer is no longer entirely poison. It must
+not compare against an earlier read from the mutable root disk.
 Driver initialization also installs that provider for block-core BioWait; disk
 publication uses alloc_mq and the common Request data entry point.
 Missing/failed IRQ leaves no published disk. One BlockActivation owns the strong
