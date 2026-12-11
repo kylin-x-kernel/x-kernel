@@ -10,7 +10,8 @@ so entry allocation cannot enter reclaim dependent on the gated fixture.
 The unittest entry selects `kfeat/kernel-tests`, which optionally links this
 crate and the container. Weak SMP forwarding does not enable the test crate in
 ordinary system configurations. This crate depends on the XArray
-container and the task/IRQ/RCU services being exercised. Neither `kxarray` nor
+container, the kida base types (the kida contract suite mounts from
+`util/kida/ut-tests/` here), and the task/IRQ/RCU services being exercised. Neither `kxarray` nor
 `kirq` depends on this crate, so a production `kirq -> kxarray` edge cannot create
 a reverse path through test dependencies.
 

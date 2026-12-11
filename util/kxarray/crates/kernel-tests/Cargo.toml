@@ -12,7 +12,7 @@ publish = false
 
 [package.metadata.cargo-shear]
 # CG-024-lint-exceptions: cfg(unittest) modules in ut-tests/ are the consumers.
-ignored = ["kxarray", "kalloc-types", "kerrno", "krcu", "krcu-core", "ktask", "khal", "karch", "kirq", "kalloc", "kspin", "kcpu_id_map", "kbuild_config", "ktime_types"]
+ignored = ["kida", "kxarray", "kalloc-types", "kerrno", "krcu", "krcu-core", "ktask", "khal", "karch", "kirq", "kalloc", "kspin", "kcpu_id_map", "kbuild_config", "ktime_types"]
 
 [features]
 default = []
@@ -24,6 +24,7 @@ unittest.workspace = true
 [target.'cfg(target_os = "none")'.dependencies]
 kerrno.workspace = true
 kalloc-types.workspace = true
+kida.workspace = true
 kxarray.workspace = true
 krcu.workspace = true
 krcu-core.workspace = true

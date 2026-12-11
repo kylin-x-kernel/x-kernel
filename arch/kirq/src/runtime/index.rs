@@ -102,7 +102,9 @@ impl LineIndex {
         // SAFETY: fixture callers own synthetic keys and join lookup users
         // before teardown. Identity-swap tests run after lookup returned an
         // owned Arc, not during an RCU borrow. No real device produces this key.
-        // Nodes are not pruned, so unrelated hardware readers are unaffected.
+        // Nodes are not pruned and the marks refresh rewrites only atomic
+        // metadata on the shared spine (no structural change, and no read
+        // path consumes it yet), so unrelated hardware readers are unaffected.
         let old = unsafe { self.array().take_quiescent_fixture(*key) };
         if old.is_some() {
             self.note_withdrawn();

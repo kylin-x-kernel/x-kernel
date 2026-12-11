@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "arch/kcpu_slot",
+    "util/kida",
     "util/kxarray",
     "util/krcu-list",
     "util/klist",
@@ -148,6 +149,7 @@ kcred = { path = "process/kcred" }
 kruntime = { path = "core/kruntime" }
 kpm = { path = "core/kpm" }
 klazy = { path = "util/klazy" }
+kida = { path = "util/kida" }
 kxarray = { path = "util/kxarray" }
 kxarray-kernel-tests = { path = "util/kxarray/crates/kernel-tests" }
 krcu-list = { path = "util/krcu-list" }

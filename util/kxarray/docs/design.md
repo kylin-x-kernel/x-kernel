@@ -35,8 +35,11 @@ may run the normal preemption checkpoint; this is not a no-schedule primitive.
 
 Nodes contain 64 atomic slots, an immutable height, writer-serialized occupancy
 accounting and an embedded retirement callback. Height one stores raw
-payload owners; higher nodes store child-node owners. There are no pointer tags,
-payload wrappers or owning parent links. The root is null or a node. Maximum
+payload owners; higher nodes store child-node owners. Slot pointers are
+bare: no payload wrappers and no owning parent links; the low two bits
+of a slot value form the entry tag tier (owner / value / internal —
+see the owner-alignment contract below), which is a tag, not a wrapper.
+The root is null or a node. Maximum
 height is ceil(usize bits / 6), including a partial top digit.
 
 RCU readers acquire-load a downward path under a kernel-issued RCU scope. They never
@@ -205,3 +208,124 @@ radix nodes. Synthetic KIRQ tests use it only after excluding same-key borrowed
 readers and writers. Empty paths remain reusable and are destroyed with the
 container; unrelated-key readers retain their traversed nodes. This hook is
 absent from production and does not replace RCU withdrawal tests.
+
+## Owner pointer alignment: the `align >= 4` contract (evolution)
+
+Slot pointers carry a two-bit tag: bit 0 marks value entries
+(`xa_mk_value` shape), bit 1 marks internal entries (the reservation
+sentinel, Linux `xa_mk_internal` shape), and an owner pointer must
+clear BOTH. Real allocations always do; **zero-sized owners therefore
+require `align >= 4`** — `align 1` dangles may be odd (the value-tier
+pins reject those at the `into_raw` boundary in debug builds), and
+`align 2` dangles may be `...10`, which the internal tag would claim.
+History, for the record: the value tier (bit-0 tag) first introduced
+`align >= 2`; the tier that moved the reservation sentinel from the
+value-top encoding (`~0UL`, v7.2's `XA_ZERO_ENTRY`) into the internal
+bit-1 encoding — restoring the full 63-bit value window so a fully
+occupied 63-bit word stays storable — is what tightened the contract
+to `align >= 4`. Both the Linux internal-tag shape and the full value
+window now hold simultaneously, which the `~0UL` form cannot do.
+
+## The adoption-guard rule (all entry points, one check)
+
+Every owner-adoption entry (`insert`, `insert_with_flags`,
+`insert_prepared`, `set`, `set_with_flags`, and any future entry that
+transfers a `P` into a slot) runs the SAME runtime tag-bit validation
+before adoption — preparation or preflight status is never a check
+exemption. When an entry point is added, the review checklist walks the
+entry list against this guard and against the refusal test table (the
+`insert_prepared` gap of round 7 existed exactly because the guard was
+bolted onto two entries instead of all of them).
+
+## The reader-scope rule for safe traversals
+
+Standing rule (born from an audited soundness gap, not theory): **every
+safe API that traverses the tree takes an explicit reader scope**
+(`&ReadScope`) or the writer lock; raw descents without either exist
+only inside `unsafe` internal primitives whose callers document which
+protection they hold. A shared `&self` borrow keeps the array's own
+fields alive but NOT RCU-retired nodes — a concurrent remove/prune can
+free a mid-walk node under an unguarded read, so a safe convenience
+method that "just reads atoms" is a use-after-free exposure. `read`,
+`get_owned`, `find_marked`, `find_empty`, `load_value`, `is_reserved`
+all obey it; new entry points must too, review included.
+
+## Public capability groups
+
+The container exposes four coherent groups; each lists its intended
+consumer and the calling direction (consumer rules to the container's
+unsafe contracts, never the reverse):
+
+- **owner map** (`insert(+_prepared/_with_flags)`, `set`, `remove(+_prepared)`,
+  `withdraw_prepared`, `read`, `get_owned(+_locked)`, `get_next_owned_locked`):
+  the `EntryOwner`-typed storage the crate exists for; current consumers:
+  kirq (irq descriptor trees).
+- **value channel** (`store_value`, `load_value`, `replace_value`,
+  `remove_value`): plain 63-bit numbers in leaf slots (Linux
+  `xa_mk_value` tier); consumer: kida chunk words.
+- **user marks** (`set_mark`, `clear_mark`, `get_mark`, `find_marked`):
+  one advisory mark per index with parent aggregation; lifecycle rules in
+  the next section; consumer: kida (chunk-has-free-bits bookkeeping).
+- **allocation** (`reserve`, `is_reserved`, `alloc_range`, `find_empty`):
+  free-slot search and the reservation sentinel (Linux `__xa_alloc` /
+  `XA_ZERO_ENTRY` tier); consumers: kida via `find_empty`, and any future
+  raced allocator that needs reserve-then-fill.
+
+Every group rides the same descent cursor; there is no second tree walk
+implementation to keep in sync (the auditor is deliberately independent).
+
+## Mark lifecycle across erasure, pruning and growth
+
+Three Linux-shaped rules, added after round-5 review of this stack:
+
+1. **Marks are entry-bound for readers.** `get_mark` answers false for an
+   empty slot even when its bit survived erasure (Linux `xa_get_mark`
+   consults the entry first); a freshly stored entry NEVER inherits a
+   stale bit — the store path clears it (`xas_init_marks` on store).
+2. **Pruning collapses marks upward.** When shrink detaches a child, the
+   child's user bits survive as the parent slot's bit (`xas_collapse`
+   form), so the marked walk can still stop at the hole. Consequence for
+   consumers: `find_marked` may return the START OF A SUBTREE whose exact
+   marked slot no longer exists — a marked position is "ground worth
+   inspecting", not a promise of an entry at that index.
+3. **A broken spine does not abort the marked scan.** When `from`'s own
+   descent hits a hole, the walk resumes at the breaking ancestor's later
+   siblings (`xas_find_marked`'s advance), so marks in higher subtrees
+   stay findable; the free walk needs no such resume — the hole itself is
+   its answer.
+
+The auditor's user-mark check is ONE-WAY by the same token: every live
+child with bits must have its parent bit set, while a parent bit on a
+null child is a legal collapse survivor, not drift.
+
+## Descent cursor tier (internal)
+
+All single-key tree navigation runs through one internal `Cursor`
+(`src/cursor.rs`), the crate's counterpart of Linux `struct xa_state` and
+the `xas_*` machine (`lib/xarray.c`, v7.2). The correspondence:
+
+| kxarray | Linux prototype | role |
+|---|---|---|
+| `Cursor::walk` | `xas_load` + `xas_descend` | recorded descent, stop states |
+| `Stop::{NoRoot, TooShort, Gap, Leaf}` | `xas_load` stop cases (`XAS_BOUNDS` shapes) | what an operation may assume |
+| `growth_budget` | `xas_create` pre-allocation decision | nodes a publish needs |
+| `grow` | `xas_create` + `xas_alloc` | root wrap + path fill |
+| `store` / `remove` | `xas_store` (entry / NULL) | the only leaf-slot writes |
+| `prune_after_remove` | `xas_shrink` | empty-level detach, root clear |
+| `refresh_marks` | free-mark maintenance inside `xas_store` | metadata after any slot change |
+| `set_user_mark` / `clear_user_mark` | `xas_set_mark` / `xas_clear_mark` | user-mark bit + spine re-aggregation |
+| `find_free` | `__xa_alloc`'s `xas_find_marked(XA_FREE_MARK)` | first allocatable index |
+| `find_user_marked` | `xas_find_marked` | first marked index |
+
+What is structural: the ONLY leaf-slot writers are the cursor's
+`store`/`remove`, and `refresh_marks` is the only metadata maintenance
+entry. Calling them in sequence at each write tail is a convention the
+write methods follow today — a future writer method could forget the
+refresh — and that residual convention is exactly what the full-tree
+auditor polices (every write tail audits the whole tree, so a missing
+refresh turns red at its introduction, the way the fixture path once
+did). Also structural: the root pointer is published after the leaf
+write, preserving the insert order readers rely on. The sparse owner search and the whole-tree
+auditor/destroy walks deliberately stay outside the cursor: the auditor
+must not share the traversal it audits, and the search becomes a cursor
+find operation when its tier lands.

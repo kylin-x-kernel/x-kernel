@@ -2813,6 +2813,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kida"
+version = "0.3.0-rc1"
+dependencies = [
+ "kalloc-types",
+ "krcu",
+ "kxarray",
+]
+
+[[package]]
 name = "kidentity"
 version = "0.3.0-rc1"
 dependencies = [
@@ -4004,6 +4013,7 @@ dependencies = [
  "kcpu_id_map",
  "kerrno",
  "khal",
+ "kida",
  "kirq",
  "krcu",
  "krcu-core",

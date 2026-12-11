@@ -1,0 +1,18 @@
+[package]
+name = "kida"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Recycling small-id allocator (Linux IDA counterpart, on kxarray)"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+
+[dependencies]
+kalloc-types = { workspace = true }
+krcu = { workspace = true }
+kxarray = { workspace = true }
+
+[lints]
+workspace = true

@@ -7,13 +7,66 @@
 use core::{
     mem::offset_of,
     ptr::NonNull,
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
 use kalloc_types::KBox;
 use krcu::{CallbackNode, PreparedCallback};
 
 pub(super) const RADIX_BITS: u32 = 6;
+
+/// Value-entry tag width: Linux `xa_mk_value` reserves bit 0 as the tag and
+/// keeps `BITS_PER_LONG - 1` value bits (measured include/linux/xarray.h:
+/// `xa_mk_value((v << 1) | 1)`, `xa_is_value(entry & 1)`,
+/// BITS_PER_XA_VALUE = BITS_PER_LONG - 1). Same form here.
+pub(super) const VALUE_BITS: u32 = usize::BITS - 1;
+
+/// Encodes a value as a tagged slot pointer (leaf-level use only; the tree
+/// walk never descends through a value).
+pub(super) const fn mk_value(value: usize) -> *mut () {
+    // Integer-to-pointer cast is const-legal; the reverse direction below is
+    // not, so `is_value`/`to_value` stay runtime functions.
+    ((value << 1) | 1) as *mut ()
+}
+
+/// # Safety
+/// `ptr` must be a tagged slot (`is_value`); untagged pointers are not
+/// values and their bits carry no value meaning.
+pub(super) unsafe fn to_value(ptr: *mut ()) -> usize {
+    debug_assert!(is_value(ptr), "to_value requires a tagged value pointer");
+    (ptr as usize) >> 1
+}
+
+/// The value channel keeps its FULL 63-bit window: the reserved-entry
+/// sentinel lives in Linux's classic internal encoding
+/// (`xa_mk_internal(v) = (v << 2) | 2`, the pre-`~0UL` form), NOT in the
+/// value top encoding. Tag space (include/linux/xarray.h `xa_is_*`):
+/// owner pointers have bits 0..1 clear (so real allocations must carry
+/// `align >= 4` — Linux's entry-alignment requirement stated at the
+/// insert boundary), values have bit 0 set, internals have bits 0..1 =
+/// `10`. v7.2 moved `XA_ZERO_ENTRY` onto the value top encoding
+/// (`~0UL`) and its ida works around the collision with raw `xas_load`
+/// reads; keeping the internal encoding here preserves the full value
+/// window for every consumer instead.
+pub(super) const VALUE_MAX: usize = (1usize << VALUE_BITS) - 1;
+
+pub(super) const fn zero_entry() -> *mut () {
+    // xa_mk_internal(0): the reservation placeholder, bits 0..1 = `10`.
+    2 as *mut ()
+}
+
+pub(super) fn is_zero_entry(ptr: *mut ()) -> bool {
+    ptr.addr() & 3 == 2
+}
+
+/// Non-owner tagged pointer (value or internal): never dereference.
+pub(super) fn is_tagged(ptr: *mut ()) -> bool {
+    ptr.addr() & 3 != 0
+}
+
+pub(super) fn is_value(ptr: *mut ()) -> bool {
+    (ptr.addr()) & 1 != 0
+}
 pub(super) const FANOUT: usize = 1 << RADIX_BITS;
 pub(super) const MAX_HEIGHT: u32 = usize::BITS.div_ceil(RADIX_BITS);
 
@@ -23,6 +76,19 @@ pub(super) struct Node {
     // Atomic storage permits shared node references, not independent updates:
     // writers serialize each slot change and its count as one transaction.
     occupied: AtomicUsize,
+    /// One bit per slot: the slot's subtree can yield an index. At the leaf
+    /// level a bit means the slot is empty; at inner levels it means the slot
+    /// is empty (growable) or its child carries any bit. The counterpart of
+    /// Linux `XA_FREE_MARK` bookkeeping (include/linux/xarray.h `struct
+    /// xa_node` marks). Written only by `XArray::refresh_marks` under the
+    /// writer lock; no production read path consumes it yet (metadata tier).
+    marks: AtomicU64,
+    /// Single user-mark bit field (Linux carries up to `XA_MAX_MARKS` in
+    /// `xa_node.marks[]`; kida's chunk freedom needs exactly one — the
+    /// margin note stands until a second consumer appears). Inner levels
+    /// aggregate: bit set iff the child's user field has any bit. Leaf
+    /// bits are set/cleared by the mark API only, never by slot traffic.
+    user_marks: AtomicU64,
     callback: CallbackNode,
 }
 
@@ -32,6 +98,8 @@ impl Node {
             height: 0,
             slots: [const { AtomicPtr::new(core::ptr::null_mut()) }; FANOUT],
             occupied: AtomicUsize::new(0),
+            marks: AtomicU64::new(0),
+            user_marks: AtomicU64::new(0),
             callback: CallbackNode::new(release),
         }
     }
@@ -41,7 +109,17 @@ impl Node {
     }
 
     pub(super) fn slot(&self, index: usize) -> &AtomicPtr<()> {
-        &self.slots[(index >> ((self.height - 1) * RADIX_BITS)) & (FANOUT - 1)]
+        &self.slots[Self::slot_index_at(index, self.height)]
+    }
+
+    /// Which slot of a node at `height` addresses `index` (the one bit of
+    /// key-to-slot arithmetic the cursor and mark ops share).
+    pub(super) const fn slot_index_at(index: usize, height: u32) -> usize {
+        (index >> ((height - 1) * RADIX_BITS)) & (FANOUT - 1)
+    }
+
+    pub(super) fn slot_index(&self, index: usize) -> usize {
+        Self::slot_index_at(index, self.height)
     }
 
     // Caller holds writer exclusion or owns an unpublished node. Slot is empty.
@@ -65,6 +143,85 @@ impl Node {
 
     pub(super) fn is_empty(&self) -> bool {
         self.occupied.load(Ordering::Relaxed) == 0
+    }
+
+    /// Lock-free readers pair with writer stores through Acquire/Release:
+    /// mark updates ride no slot write, so the atomic order on the bitmap
+    /// itself is the only visibility channel (writer holds the lock; an RCU
+    /// reader must eventually see settled bits without racing on tearing).
+    pub(super) fn marks(&self) -> u64 {
+        self.marks.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_marks(&self, marks: u64) {
+        self.marks.store(marks, Ordering::Release);
+    }
+
+    pub(super) fn user_marks(&self) -> u64 {
+        self.user_marks.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_user_marks(&self, marks: u64) {
+        self.user_marks.store(marks, Ordering::Release);
+    }
+
+    /// Expected inner-level user marks: set where an attached child carries
+    /// any user bit (xas mark propagation). Auditor-only: production paths
+    /// maintain the aggregate directly. Caller holds writer exclusion.
+    #[cfg(any(test, unittest))]
+    pub(super) fn expected_inner_user_marks(&self) -> u64 {
+        debug_assert!(self.height > 1);
+        let mut mask = 0u64;
+        for (s, slot) in self.slots.iter().enumerate() {
+            let raw = slot.load(Ordering::Relaxed);
+            if raw.is_null() || is_value(raw) {
+                continue;
+            }
+            // SAFETY: writer exclusion retains every attached child node.
+            let child = unsafe { &*(raw.cast::<Node>()) };
+            if child.user_marks() != 0 {
+                mask |= 1u64 << s;
+            }
+        }
+        mask
+    }
+
+    /// Expected leaf-level marks: every empty slot is allocatable.
+    /// Caller holds writer exclusion.
+    pub(super) fn expected_leaf_marks(&self) -> u64 {
+        debug_assert_eq!(self.height, 1);
+        let mut mask = 0u64;
+        for slot in 0..FANOUT {
+            if self.slots[slot].load(Ordering::Relaxed).is_null() {
+                mask |= 1u64 << slot;
+            }
+        }
+        mask
+    }
+
+    /// Expected inner-level marks: an empty slot grows on demand; an attached
+    /// child contributes when its own subtree can yield an index.
+    /// Caller holds writer exclusion and a live child reference.
+    pub(super) fn expected_inner_marks(&self) -> u64 {
+        debug_assert!(self.height > 1);
+        let mut mask = 0u64;
+        for slot in 0..FANOUT {
+            let raw = self.slots[slot].load(Ordering::Relaxed);
+            if raw.is_null() {
+                mask |= 1u64 << slot;
+            } else {
+                debug_assert!(
+                    !is_value(raw),
+                    "value entries live only at leaf level (Linux same)"
+                );
+                // SAFETY: writer exclusion retains every attached child node.
+                let child = unsafe { &*(raw.cast::<Node>()) };
+                if child.marks() != 0 {
+                    mask |= 1u64 << slot;
+                }
+            }
+        }
+        mask
     }
 
     /// # Safety
@@ -148,6 +305,9 @@ impl PreparedNodes {
             .take()
             .expect("prepared radix path capacity");
         node.height = height;
+        // Fresh at any height: leaf slots are all empty, inner slots all
+        // growable — every bit starts free (Linux xas_alloc free-mark init).
+        node.set_marks(u64::MAX);
         KBox::into_raw(node)
     }
 }

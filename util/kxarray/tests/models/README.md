@@ -22,6 +22,7 @@ prevents those flags from being inherited by these host-only tests.
 | Child then payload | `Node::insert_slot` publishes an empty child before installing the already initialized payload; `lookup_slot` acquires each link | Visible child with uninitialized height |
 | Existing branch | A branch retained by another entry receives a newly initialized owner in an empty slot | Visible payload with uninitialized value |
 | Writer handoff and growth | Writer exclusion transfers the old tree to another writer, which publishes a new root retaining that tree | Visible new root with uninitialized metadata or lost old subtree contents |
+| Mark visibility | Mark-bit writes happen only under the writer lock; lock-free readers load the same atomic words with Acquire (writers Release) — mark updates ride no slot write, so the bitmap's own order is the only visibility channel | Torn or permanently stale mark bits observed by a reader that started after the mark store settled |
 
 Each model uses identities instead of raw pointers. Relaxed atomic data fields
 represent initialization writes, so negative controls can expose stale data

@@ -8,6 +8,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use kalloc_types::{AllocFlags, KBox};
 use unittest::{assert, assert_eq, def_test};
 
+use krcu;
+
 use crate::XArray;
 
 struct DropProbe(Arc<AtomicUsize>);

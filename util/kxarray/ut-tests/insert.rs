@@ -316,10 +316,18 @@ fn arc_lookup_borrows_without_counting_and_can_acquire_an_owner() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
+/// The value tier (T2) claims bit 0 of every slot pointer, so a stored
+/// owner pointer must be even: real allocations are (Linux states the same
+/// requirement for xarray entries), and a zero-sized payload must carry
+/// `align >= 2` to keep its dangling even. `KBox<()>` with align 1 dangles
+/// at 0x1 and is no longer a storable owner.
+#[repr(align(4))]
+struct EvenUnit;
+
 #[def_test]
-fn alignment_one_and_zero_sized_payloads_need_no_pointer_tags() {
+fn alignment_one_payloads_and_even_zst_store_without_extra_tags() {
     let bytes = XArray::<KBox<u8>>::new();
-    let units = XArray::<KBox<()>>::new();
+    let units = XArray::<KBox<EvenUnit>>::new();
     for index in [0, 64, usize::MAX] {
         assert!(
             // SAFETY: primitive release and allocator free are nonblocking; the
@@ -330,9 +338,10 @@ fn alignment_one_and_zero_sized_payloads_need_no_pointer_tags() {
             .is_ok()
         );
         assert!(
-            // SAFETY: unit has no destructor and ZST KBox owns no backing allocation.
+            // SAFETY: unit has no destructor and the ZST KBox owns no backing
+            // allocation; align 2 keeps its dangling pointer off the value tag.
             unsafe {
-                units.insert_with_flags(index, KBox::new_nowait(()).unwrap(), AllocFlags::NOWAIT)
+                units.insert_with_flags(index, KBox::new_nowait(EvenUnit).unwrap(), AllocFlags::NOWAIT)
             }
             .is_ok()
         );
@@ -441,4 +450,49 @@ fn replacement_drops_only_the_arrays_arc_reference() {
         krcu::with_read(|scope| array.read(scope, 0).copied()),
         Some(8)
     );
+}
+
+#[repr(align(2))]
+#[derive(Debug)]
+struct OddUnit;
+
+/// R1/R2 pin (CG-021): an owner whose address carries tag bits is refused
+/// AT RUNTIME with the owner handed back. Deterministic by construction: a
+/// KBox of an align-2 ZST dangles at address 2 — the internal-tag band —
+/// in every profile and on every allocator (an Arc could not pin this: its
+/// header makes the storage 8-aligned whatever the payload align is).
+#[def_test]
+fn underaligned_owner_is_refused_at_runtime() {
+    let array = XArray::<KBox<OddUnit>>::new();
+    let owned = KBox::new_nowait(OddUnit).unwrap();
+    // SAFETY: private task fixture; ZST KBox has a trivial release chain.
+    let refused = unsafe { array.insert_with_flags(0, owned, AllocFlags::NOWAIT) };
+    match refused {
+        Err((crate::KError::InvalidInput, back)) => drop(back),
+        other => assert!(
+            false,
+            "an align-2 dangling owner must be refused at runtime, got {other:?}"
+        ),
+    }
+    drop(array);
+}
+
+/// O1 pin — `insert_prepared` is not a check exemption: the same align-2
+/// dangling KBox is refused on the prepared adoption path too.
+#[def_test]
+fn insert_prepared_refuses_tagged_owner() {
+    let array = XArray::<KBox<OddUnit>>::new();
+    let owned = KBox::new_nowait(OddUnit).unwrap();
+    // SAFETY: private task fixture.
+    let prepared = unsafe { array.prepare_insert(0, AllocFlags::NOWAIT) }.unwrap();
+    // SAFETY: private task fixture; preparation is consumed on every outcome.
+    let result = unsafe { array.insert_prepared(owned, prepared) };
+    match result {
+        Err((crate::KError::InvalidInput, back)) => drop(back),
+        other => assert!(
+            false,
+            "prepared adoption must run the same tag check, got {other:?}"
+        ),
+    }
+    drop(array);
 }

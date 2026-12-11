@@ -12,3 +12,7 @@ loom = "=0.7.2"
 [[test]]
 name = "publication"
 path = "publication.rs"
+
+[[test]]
+name = "marks"
+path = "marks.rs"

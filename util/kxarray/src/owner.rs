@@ -2,7 +2,11 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-//! Sealed raw ownership conversions; pointers never encode tag bits.
+//! Sealed raw ownership conversions. OWNERS carry no tag bits (the entry-tag
+//! tier — value `bit0`, internal `bits01=10` — claims slot bits 0..1, so
+//! adopted owner addresses are refused at runtime unless both bits are
+//! clear; within that contract an owner pointer is a plain pointer: no
+//! payload wrappers, no packing, nothing encoded in it).
 
 use alloc::sync::Arc;
 
@@ -21,6 +25,12 @@ pub(crate) mod private {
     pub trait RawOwner {
         fn into_raw(self) -> *mut ();
 
+        /// The slot address this owner would occupy, WITHOUT consuming it
+        /// — the runtime tag-bit validation the insert/set entries perform
+        /// before adopting an owner (CG-021: a reachable failure must be
+        /// refused, not merely debug-asserted).
+        fn addr_of(&self) -> usize;
+
         /// # Safety
         /// `raw` must retain exactly one owner produced by this implementation;
         /// all borrows protected by that owner must have ended before release.
@@ -37,6 +47,10 @@ impl<T> private::RawOwner for KBox<T> {
         KBox::into_raw(self).cast()
     }
 
+    fn addr_of(&self) -> usize {
+        (&**self as *const T).addr()
+    }
+
     unsafe fn drop_raw(raw: *mut ()) {
         // SAFETY: the caller returns this implementation's unique raw KBox only
         // after its borrowers have ended, preserving allocation provenance.
@@ -51,6 +65,10 @@ impl<T: Send + Sync> EntryOwner for Arc<T> {
 impl<T> private::RawOwner for Arc<T> {
     fn into_raw(self) -> *mut () {
         Arc::into_raw(self).cast_mut().cast()
+    }
+
+    fn addr_of(&self) -> usize {
+        Arc::as_ptr(self).addr()
     }
 
     unsafe fn drop_raw(raw: *mut ()) {

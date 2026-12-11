@@ -184,6 +184,22 @@ preparation, before locked reinspection and mutation. It checks the resumed CPU,
 association and exact release. This does not force migration specifically
 between publication and callback submission or cover every scheduling interleaving.
 
+## Misaligned owner pointers collide with the tag bits
+
+An owner pointer with a nonzero low tag bit is silently reinterpreted:
+bit 0 set reads as a value word (`load_value` decodes garbage, owner
+reads return `None`), and bits 0..1 = `10` reads as the reservation
+sentinel (`is_reserved` answers true for a live owner). A slot address
+in the `align 2..3` band (e.g. a zero-sized `align 2` type's dangling
+pointer `...10`) is exactly this ambiguity: it is NOT distinguishable
+from a reservation. Enforcement is RUNTIME at the owner-adoption
+entries (`insert`, `insert_prepared`, `set` and their allocator
+funnels): an address with tag bits set is refused with
+`KError::InvalidInput` and the owner returned intact, in every build
+profile; the debug asserts deeper inside stay as unreachable-path
+pins. Zero-sized owners therefore need `align >= 4`; real allocations
+always qualify.
+
 ## Quiescent fixture removal
 
 `src/lib.rs::take_quiescent_fixture` exists only under `cfg(unittest)`. Its
@@ -193,3 +209,26 @@ cannot by itself exclude old RCU payload borrows. No node is pruned, so unrelate
 readers remain safe. `Arc::from_raw` consumes exactly the removed slot's owner;
 independently retained Arcs may survive. Production callers must use normal
 RCU withdrawal and retirement instead.
+
+## Allocation and marks (T3 tier)
+
+- `alloc_range` hands out an index only when the leaf slot pointer is null
+  (or the path to it is buildable); the value window keeps its full
+  `BITS_PER_XA_VALUE` span — the reservation sentinel lives in the
+  internal tag (slot bits 0..1 = `10`, Linux `xa_mk_internal`), so no
+  legitimate value, including the top one, can alias a reservation.
+- A placeholder is not a zero value: the reserved entry is the internal
+  encoding (hidden from `load_value`/`remove_value`, visible only to
+  `is_reserved`), while a stored value of numeric zero is the legal tag
+  `xa_mk_value(0) = 1` and reads back as `Some(0)`. The two never
+  cross-recognize — Linux keeps the same two mechanisms apart (its v7.2
+  moved `XA_ZERO_ENTRY` onto the value top encoding; this crate keeps
+  the internal form precisely so the collision class cannot arise).
+- Free-mark pruning trusts the `marks` bits maintained under the writer
+  lock. A stale bit could hide or fake an empty slot; the test-tier
+  auditor re-derives every node's bits from slot occupancy on every write,
+  so a maintenance bug fails the operation that introduced it, not a
+  future allocation.
+- User marks are advisory placement facts for consumers (kida marks
+  chunk slots), never an existence claim: the slot pointer remains the
+  authority, and marks survive only while the slot is occupied.
