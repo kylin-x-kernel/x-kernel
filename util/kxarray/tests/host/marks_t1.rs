@@ -26,8 +26,12 @@ fn leaf_array(key: usize) -> XArray<Arc<usize>> {
 fn leaf_marks_track_occupancy() {
     let array = leaf_array(0);
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.height, 1);
-    assert_eq!(root.marks(), u64::MAX & !1, "only slot 0 is occupied");
+    assert_eq!(root.height(), 1);
+    assert_eq!(
+        root.mask(crate::node::FREE_MARK),
+        u64::MAX & !1,
+        "only slot 0 is occupied"
+    );
     // SAFETY: single-threaded test, writer-exclusive observation.
     unsafe { array.check_marks_tree() };
 }
@@ -42,7 +46,11 @@ fn filling_a_leaf_clears_every_bit() {
         );
     }
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.marks(), 0, "a full leaf offers no index");
+    assert_eq!(
+        root.mask(crate::node::FREE_MARK),
+        0,
+        "a full leaf offers no index"
+    );
     // SAFETY: writer-exclusive observation.
     unsafe { array.check_marks_tree() };
 }
@@ -53,9 +61,9 @@ fn inner_levels_aggregate_child_freedom() {
     // one occupied bit, slot 0 was never attached (growable).
     let array = leaf_array(67);
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert!(root.height > 1);
+    assert!(root.height() > 1);
     assert_eq!(
-        root.marks() & 0b11,
+        root.mask(crate::node::FREE_MARK) & 0b11,
         0b11,
         "empty slot grows; attached child still has free bits"
     );
@@ -68,7 +76,7 @@ fn inner_levels_aggregate_child_freedom() {
 fn auditor_catches_corruption() {
     let array = leaf_array(0);
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    root.set_marks(0);
+    root.set_mask(crate::node::FREE_MARK, 0);
     // SAFETY: writer-exclusive observation; must detect the lie.
     unsafe { array.check_marks_tree() };
 }
@@ -84,9 +92,9 @@ fn auditor_walks_a_wide_tree() {
     }
     // SAFETY: exclusive fixture after the fill loop.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.height, 2);
+    assert_eq!(root.height(), 2);
     assert_eq!(
-        root.marks(),
+        root.mask(crate::node::FREE_MARK),
         !((1u64 << 12) - 1),
         "full children clear their bits, empty slots stay allocatable"
     );
@@ -103,8 +111,11 @@ fn auditor_walks_a_tree_larger_than_max_height() {
         .unwrap();
     // SAFETY: exclusive fixture; the published tree is stable.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.height, crate::node::MAX_HEIGHT, "full-width growth");
-    assert!(root.marks() & 1 != 0, "other slots stay allocatable");
+    assert_eq!(root.height(), crate::node::MAX_HEIGHT, "full-width growth");
+    assert!(
+        root.mask(crate::node::FREE_MARK) & 1 != 0,
+        "other slots stay allocatable"
+    );
 }
 
 /// A full child must clear its parent's bit (the negative side of aggregation).
@@ -117,19 +128,25 @@ fn full_child_clears_the_parents_bit() {
     }
     // SAFETY: exclusive fixture after the fill loop.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert!(root.height > 1, "64..128 spans a leaf below an inner root");
+    assert!(
+        root.height() > 1,
+        "64..128 spans a leaf below an inner root"
+    );
     // SAFETY: the fill completed; the child is live and reachable.
-    let child = unsafe {
-        &*root
-            .slot(64)
-            .load(Ordering::Acquire)
-            .cast::<crate::node::Node>()
-    };
-    assert_eq!(child.marks(), 0, "the child leaf is full");
+    let child = unsafe { &*root.slot(64).load(Ordering::Acquire).cast::<kradix::Node>() };
     assert_eq!(
-        root.marks() & (1 << 1),
+        child.mask(crate::node::FREE_MARK),
+        0,
+        "the child leaf is full"
+    );
+    assert_eq!(
+        root.mask(crate::node::FREE_MARK) & (1 << 1),
         0,
         "a full child clears the parent bit"
     );
-    assert_ne!(root.marks() & 1, 0, "untouched slots stay allocatable");
+    assert_ne!(
+        root.mask(crate::node::FREE_MARK) & 1,
+        0,
+        "untouched slots stay allocatable"
+    );
 }

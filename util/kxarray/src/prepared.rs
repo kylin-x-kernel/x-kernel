@@ -90,7 +90,7 @@ unsafe impl<P> Sync for PreparedRemove<P> {}
 pub struct PendingRetirement<P: EntryOwner> {
     pub(super) record: kalloc_types::KBox<Retirement<P>>,
     pub(super) owner: *mut (),
-    pub(super) detached: [*mut crate::node::Node; MAX_HEIGHT as usize],
+    pub(super) detached: [*mut kradix::Node; MAX_HEIGHT as usize],
 }
 
 impl<P: EntryOwner + 'static> PendingRetirement<P> {

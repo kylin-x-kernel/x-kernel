@@ -27,7 +27,7 @@ fn auditor_catches_user_mark_corruption() {
     unsafe {
         array.set_mark(70);
         let root = &*array.root.load(core::sync::atomic::Ordering::Acquire);
-        root.set_user_marks(0);
+        root.set_mask(crate::node::USER_MARK, 0);
         array.check_marks_tree();
     }
 }

@@ -6,6 +6,7 @@ members = [
     "util/kxarray",
     "util/krcu-list",
     "util/klist",
+    "util/kradix",
     "util/kiface/crates/task-api",
     "util/kiface/crates/mm-api",
     "util/kiface/crates/logging-api",
@@ -160,6 +161,7 @@ krcu-list = { path = "util/krcu-list" }
 krcu-list-kernel-tests = { path = "util/krcu-list/crates/kernel-tests" }
 kbus = { path = "drivers/base/kbus" }
 klist = { path = "util/klist" }
+kradix = { path = "util/kradix" }
 kfinalize = { path = "util/kfinalize" }
 ktime_types = { path = "util/ktime_types" }
 ktime = { path = "core/ktime" }

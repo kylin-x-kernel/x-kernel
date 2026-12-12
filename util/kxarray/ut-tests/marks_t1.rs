@@ -23,8 +23,8 @@ fn leaf_marks_track_occupancy() {
     unsafe { array.insert_with_flags(0, Arc::new(1), AllocFlags::NOWAIT) }.unwrap();
     // SAFETY: this task exclusively owns the array after the completed insert.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.height, 1);
-    assert_eq!(root.marks(), !1u64, "only slot 0 is occupied");
+    assert_eq!(root.height(), 1);
+    assert_eq!(root.mask(crate::node::FREE_MARK), !1u64, "only slot 0 is occupied");
     drop(array);
 }
 
@@ -37,7 +37,7 @@ fn filling_a_leaf_clears_every_bit() {
     }
     // SAFETY: exclusive fixture after the fill loop.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.marks(), 0, "a full leaf offers no index");
+    assert_eq!(root.mask(crate::node::FREE_MARK), 0, "a full leaf offers no index");
     drop(array);
 }
 
@@ -48,9 +48,9 @@ fn inner_levels_aggregate_child_freedom() {
     unsafe { array.insert_with_flags(67, Arc::new(67), AllocFlags::NOWAIT) }.unwrap();
     // SAFETY: exclusive fixture; insert completed under the writer lock.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert!(root.height > 1);
+    assert!(root.height() > 1);
     assert_eq!(
-        root.marks() & 0b11,
+        root.mask(crate::node::FREE_MARK) & 0b11,
         0b11,
         "empty slot grows; attached child still has free bits"
     );
@@ -71,7 +71,7 @@ fn quiescent_removal_restores_bits_and_prunes() {
     // semantics); what T1 adds is that the freed slot's bit comes back.
     // SAFETY: exclusive fixture; withdrawal refreshed the spine.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.marks() & (1 << 5), 1 << 5, "slot 5 reads free again");
+    assert_eq!(root.mask(crate::node::FREE_MARK) & (1 << 5), 1 << 5, "slot 5 reads free again");
     drop(removed);
     drop(array);
 }
@@ -87,11 +87,11 @@ fn refill_after_removal_reuses_the_freed_slot() {
     let freed = unsafe { array.take_quiescent_fixture(3) }.unwrap();
     // SAFETY: exclusive fixture; withdrawal completed.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.marks() & (1 << 3), 1 << 3, "slot 3 reads free");
+    assert_eq!(root.mask(crate::node::FREE_MARK) & (1 << 3), 1 << 3, "slot 3 reads free");
     let again = Arc::new(999);
     // SAFETY: private task fixture, nonblocking allocation.
     unsafe { array.insert_with_flags(3, again, AllocFlags::NOWAIT) }.unwrap();
-    assert_eq!(root.marks(), 0, "refill re-closes the bit");
+    assert_eq!(root.mask(crate::node::FREE_MARK), 0, "refill re-closes the bit");
     drop(freed);
     drop(array);
 }
@@ -110,12 +110,12 @@ fn auditor_walks_a_wide_tree() {
     }
     // SAFETY: exclusive fixture after the fill loop.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.height, 2);
+    assert_eq!(root.height(), 2);
     // Children 0..12 are full (bits cleared); slots 12..64 are null and
     // stay allocatable (bits set). The old walk died before frame 12 and
     // never checked the null tail against the mask.
     assert_eq!(
-        root.marks(),
+        root.mask(crate::node::FREE_MARK),
         !((1u64 << 12) - 1),
         "full children clear their bits, empty slots stay allocatable"
     );
@@ -135,9 +135,9 @@ fn auditor_walks_a_tree_larger_than_max_height() {
         .unwrap();
     // SAFETY: exclusive fixture; the published tree is stable.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.height, crate::node::MAX_HEIGHT, "full-width growth");
+    assert_eq!(root.height(), crate::node::MAX_HEIGHT, "full-width growth");
     assert!(
-        root.marks() & 1 != 0,
+        root.mask(crate::node::FREE_MARK) & 1 != 0,
         "the root's other slots stay allocatable after both spines"
     );
     drop(array);
@@ -156,18 +156,18 @@ fn full_child_clears_the_parents_bit() {
     }
     // SAFETY: exclusive fixture after the fill loop.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert!(root.height > 1, "64..128 spans a leaf below an inner root");
+    assert!(root.height() > 1, "64..128 spans a leaf below an inner root");
     // SAFETY: the fill completed; the child is live and reachable.
-    let child = unsafe { &*root.slot(64).load(Ordering::Acquire).cast::<crate::node::Node>() };
-    assert_eq!(child.height, 1);
-    assert_eq!(child.marks(), 0, "the child leaf is full");
+    let child = unsafe { &*root.slot(64).load(Ordering::Acquire).cast::<kradix::Node>() };
+    assert_eq!(child.height(), 1);
+    assert_eq!(child.mask(crate::node::FREE_MARK), 0, "the child leaf is full");
     assert_eq!(
-        root.marks() & (1 << 1),
+        root.mask(crate::node::FREE_MARK) & (1 << 1),
         0,
         "a full child clears its parent's bit (aggregation, not seeding)"
     );
     assert_ne!(
-        root.marks() & 1,
+        root.mask(crate::node::FREE_MARK) & 1,
         0,
         "the untouched slot stays allocatable, so this is not an all-clear mask"
     );

@@ -298,34 +298,50 @@ The auditor's user-mark check is ONE-WAY by the same token: every live
 child with bits must have its parent bit set, while a parent bit on a
 null child is a legal collapse survivor, not drift.
 
-## Descent cursor tier (internal)
+## Index tier (`kradix`) and how this crate drives it
 
-All single-key tree navigation runs through one internal `Cursor`
-(`src/cursor.rs`), the crate's counterpart of Linux `struct xa_state` and
-the `xas_*` machine (`lib/xarray.c`, v7.2). The correspondence:
+All single-key tree navigation runs through `kradix::Cursor`, the index mechanism
+tier this crate was split to expose: the crate's counterpart of Linux
+`struct xa_state` and the `xas_*` machine (`lib/xarray.c`). The correspondence:
 
-| kxarray | Linux prototype | role |
-|---|---|---|
-| `Cursor::walk` | `xas_load` + `xas_descend` | recorded descent, stop states |
-| `Stop::{NoRoot, TooShort, Gap, Leaf}` | `xas_load` stop cases (`XAS_BOUNDS` shapes) | what an operation may assume |
-| `growth_budget` | `xas_create` pre-allocation decision | nodes a publish needs |
-| `grow` | `xas_create` + `xas_alloc` | root wrap + path fill |
-| `store` / `remove` | `xas_store` (entry / NULL) | the only leaf-slot writes |
-| `prune_after_remove` | `xas_shrink` | empty-level detach, root clear |
-| `refresh_marks` | free-mark maintenance inside `xas_store` | metadata after any slot change |
-| `set_user_mark` / `clear_user_mark` | `xas_set_mark` / `xas_clear_mark` | user-mark bit + spine re-aggregation |
-| `find_free` | `__xa_alloc`'s `xas_find_marked(XA_FREE_MARK)` | first allocatable index |
-| `find_user_marked` | `xas_find_marked` | first marked index |
+| kxarray call | kradix item | Linux prototype | role |
+|---|---|---|---|
+| `Cursor::walk` | `kradix::Cursor::walk` | `xas_load` + `xas_descend` | recorded descent, stop states |
+| `Stop::{NoRoot, TooShort, Gap, Leaf}` | `kradix::Stop` | `xas_load` stop cases (`XAS_BOUNDS` shapes) | what an operation may assume |
+| `growth_budget` | `kradix::Cursor::growth_budget` | `xas_create` pre-allocation decision | nodes a publish needs |
+| `grow(&mut supply, &mut init_inner, &mut on_child)` | `kradix::Cursor::grow` | `xas_create` + `xas_alloc` | root wrap + path fill |
+| `store` / `remove` | `kradix::Cursor::store` / `remove` | `xas_store` (entry / NULL) | the only leaf-slot writes |
+| `prune_after_remove(USER_MARK)` | `kradix::Cursor::prune_after_remove` | `xas_shrink` + `xas_collapse` | empty-level detach, root clear, hole bits |
+| `refresh_spine` (`src/lib.rs`) over `Cursor::spine` | `kradix::Node::empty_slot_mask` + `child_mask` | free-mark maintenance inside `xas_store` | metadata after any slot change |
+| `set_marked` / `clear_marked` / `is_marked` | same, with `USER_MARK` | `xas_set_mark` / `xas_clear_mark` / `xa_get_mark` | user-mark bit + spine re-aggregation |
+| `find_allocatable(…, FREE_MARK)` | `kradix::Cursor::find_allocatable` | `__xa_alloc`'s `xas_find_marked(XA_FREE_MARK)` | first allocatable index |
+| `find_marked(…, USER_MARK)` | `kradix::Cursor::find_marked` | `xas_find_marked` | first marked index |
+
+The split is a layering rule, not a packaging preference. `kradix` owns the
+arithmetic and the shape (`kradix::Node`: fanout, height, occupancy, two mark
+words) and nothing that says what a slot pointer *means*; this crate owns the
+value/internal entry encoding (`src/node.rs`), the allocation of nodes
+(`PreparedNodes` over the `Allocator` trait), the retirement of detached levels
+(`Node::retire`, which embeds a `krcu` callback in the node's own allocation),
+and the free-mark rule itself (`expected_free_bits`, `refresh_spine`). Growth
+therefore arrives at the mechanism as three arguments — a node supplier, a
+wrapper-mark initializer, and a per-attachment hook — rather than as a lifecycle
+type parameter, which is the coupling this repository rejects for policy.
+
+Layout is the one place the two tiers touch directly: this crate's `Node` is
+`#[repr(C)] { radix: kradix::Node, callback: CallbackNode }` with a compile-time
+assertion that the header sits at offset 0, so one address serves the descent
+(read through the header) and the reclamation hook (read through the enclosing
+type). The mechanism never names the enclosing type.
 
 What is structural: the ONLY leaf-slot writers are the cursor's
-`store`/`remove`, and `refresh_marks` is the only metadata maintenance
-entry. Calling them in sequence at each write tail is a convention the
-write methods follow today — a future writer method could forget the
-refresh — and that residual convention is exactly what the full-tree
-auditor polices (every write tail audits the whole tree, so a missing
-refresh turns red at its introduction, the way the fixture path once
-did). Also structural: the root pointer is published after the leaf
-write, preserving the insert order readers rely on. The sparse owner search and the whole-tree
-auditor/destroy walks deliberately stay outside the cursor: the auditor
-must not share the traversal it audits, and the search becomes a cursor
-find operation when its tier lands.
+`store`/`remove`, and `refresh_spine` is the only metadata maintenance entry.
+Calling them in sequence at each write tail is a convention the write methods
+follow today — a future writer method could forget the refresh — and that
+residual convention is exactly what the full-tree auditor polices (every write
+tail audits the whole tree, so a missing refresh turns red at its introduction,
+the way the fixture path once did). Also structural: the root pointer is
+published after the leaf write, preserving the insert order readers rely on.
+The sparse owner search and the whole-tree auditor/destroy walks deliberately
+stay outside the cursor: the auditor must not share the traversal it audits, and
+the search becomes a cursor find operation when its tier lands.

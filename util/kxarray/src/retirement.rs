@@ -28,7 +28,7 @@ impl<P: EntryOwner> Retirement<P> {
     pub(super) unsafe fn submit_with_nodes(
         record: KBox<Self>,
         owner: *mut (),
-        detached: [*mut Node; MAX_HEIGHT as usize],
+        detached: [*mut kradix::Node; MAX_HEIGHT as usize],
     ) {
         // SAFETY: caller supplies unique withdrawn owner and current admission.
         unsafe { Self::submit(record, owner) };

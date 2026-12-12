@@ -3348,6 +3348,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kradix"
+version = "0.3.0-rc1"
+
+[[package]]
 name = "krcu"
 version = "0.3.0-rc1"
 dependencies = [
@@ -4001,6 +4005,7 @@ version = "0.3.0-rc1"
 dependencies = [
  "kalloc-types",
  "kerrno",
+ "kradix",
  "krcu",
  "kspin",
  "unittest",

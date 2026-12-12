@@ -91,9 +91,9 @@ fn value_slots_participate_in_free_bit_accounting() {
     unsafe { array.store_value(3, 42, AllocFlags::NOWAIT) }.unwrap();
     // SAFETY: exclusive fixture after the publish.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_eq!(root.height, 1);
+    assert_eq!(root.height(), 1);
     assert_eq!(
-        root.marks() & (1 << 3),
+        root.mask(crate::node::FREE_MARK) & (1 << 3),
         0,
         "a value slot occupies its index"
     );
@@ -101,7 +101,7 @@ fn value_slots_participate_in_free_bit_accounting() {
     assert_eq!(unsafe { array.remove_value(3) }, Some(42));
     // SAFETY: exclusive fixture; removal keeps the path skeleton.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert_ne!(root.marks() & (1 << 3), 0, "the freed bit returns");
+    assert_ne!(root.mask(crate::node::FREE_MARK) & (1 << 3), 0, "the freed bit returns");
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn value_channel_grows_paths_like_insert() {
     unsafe { array.store_value(67, 67, AllocFlags::NOWAIT) }.unwrap();
     // SAFETY: exclusive fixture after the publish.
     let root = unsafe { &*array.root.load(Ordering::Acquire) };
-    assert!(root.height > 1, "key 67 forced growth");
+    assert!(root.height() > 1, "key 67 forced growth");
     assert_eq!(
         krcu::with_read(|scope| array.load_value(scope, 67)),
         Some(67)

@@ -5,6 +5,10 @@
 //! Exercise actual withdrawal and callback recovery without fabricating RCU.
 //! Fixtures explicitly end every old borrow before invoking eligible callbacks.
 
+use core::sync::atomic::Ordering;
+
+use kradix::height_for;
+
 use super::*;
 use crate::XArray;
 
@@ -56,7 +60,7 @@ fn detached_path_survives_reinsertion_until_its_own_callbacks() {
         assert_ne!(array.root.load(Ordering::Acquire), root);
         assert!(
             old_root
-                .slots
+                .slots()
                 .iter()
                 .all(|slot| slot.load(Ordering::Acquire).is_null())
         );
@@ -67,7 +71,7 @@ fn detached_path_survives_reinsertion_until_its_own_callbacks() {
         for raw in detached.into_iter().filter(|raw| !raw.is_null()) {
             // SAFETY: project from the original allocation; no old node borrows
             // remain. The detached node has never been submitted to an executor.
-            let callback = unsafe { &raw mut (*raw).callback };
+            let callback = unsafe { &raw mut (*raw.cast::<Node>()).callback };
             // SAFETY: fixture establishes GP eligibility by ending all borrows.
             unsafe { release(callback) };
         }
@@ -82,7 +86,7 @@ fn detached_path_survives_reinsertion_until_its_own_callbacks() {
         drop(unsafe { KBox::from_raw(old.cast::<usize>()) });
         for raw in detached.into_iter().filter(|raw| !raw.is_null()) {
             // SAFETY: raw field projection from this uniquely withdrawn node.
-            let callback = unsafe { &raw mut (*raw).callback };
+            let callback = unsafe { &raw mut (*raw.cast::<Node>()).callback };
             // SAFETY: no readers exist, and this is the sole callback invocation.
             unsafe { release(callback) };
         }

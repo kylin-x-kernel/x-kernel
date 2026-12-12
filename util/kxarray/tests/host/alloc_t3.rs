@@ -28,9 +28,9 @@ fn alloc_prunes_by_mark_not_by_slot() {
     // One occupied bit in an otherwise all-free leaf.
     // SAFETY: exclusive fixture corrupts only the aggregate field.
     let root = unsafe { &*array.root.load(core::sync::atomic::Ordering::Acquire) };
-    assert_eq!(root.marks(), !(1u64 << 7));
+    assert_eq!(root.mask(crate::node::FREE_MARK), !(1u64 << 7));
     // The lie is the test; the setter is the same one the refresh uses.
-    root.set_marks(0);
+    root.set_mask(crate::node::FREE_MARK, 0);
     // With the false "nothing free" mark, the window below the root's
     // coverage must come back full — although every slot 0..63 is real-free.
     // SAFETY: exclusive fixture chain.

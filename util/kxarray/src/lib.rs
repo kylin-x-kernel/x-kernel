@@ -105,14 +105,16 @@ use kerrno::{KError, KResult};
 use krcu::ReadScope;
 use kspin::SpinNoPreempt;
 
-mod cursor;
 pub(crate) mod node;
 mod owner;
 mod prepared;
 mod retirement;
 
-use cursor::{Cursor, Stop};
-use node::{FANOUT, MAX_HEIGHT, Node, PreparedNodes, RADIX_BITS};
+use kradix::{Cursor, Stop};
+use node::{
+    FANOUT, FREE_MARK, MAX_HEIGHT, Node, PreparedNodes, RADIX_BITS, USER_MARK, expected_free_bits,
+    marked_children,
+};
 pub use owner::EntryOwner;
 pub use prepared::{PendingRetirement, PreparedInsert, PreparedRemove};
 use retirement::Retirement;
@@ -156,7 +158,7 @@ fn validate_flags(flags: AllocFlags) -> KResult {
 /// }
 /// ```
 pub struct XArray<P: EntryOwner> {
-    root: AtomicPtr<Node>,
+    root: AtomicPtr<kradix::Node>,
     writers: SpinNoPreempt<()>,
     owner: PhantomData<P>,
     // Shared insertion must not shorten lifetimes within the owning carrier.
@@ -790,7 +792,7 @@ impl<P: EntryOwner> XArray<P> {
         // pointer plus its next-child cursor), so the workspace is bounded by
         // tree HEIGHT while the traversal still covers EVERY node. A queue of
         // all nodes would instead need the node count as capacity.
-        let mut path = [core::ptr::null_mut::<Node>(); MAX_HEIGHT as usize];
+        let mut path = [core::ptr::null_mut::<kradix::Node>(); MAX_HEIGHT as usize];
         let mut next_child = [0u32; MAX_HEIGHT as usize];
         let mut depth = 0usize;
         path[depth] = raw;
@@ -798,40 +800,40 @@ impl<P: EntryOwner> XArray<P> {
             // SAFETY: every frame entry is a live node of the writer-locked tree.
             let node = unsafe { &*path[depth] };
             if next_child[depth] == 0 {
-                let expected = if node.height == 1 {
-                    node.expected_leaf_marks()
-                } else {
-                    node.expected_inner_marks()
-                };
+                // SAFETY: writer exclusion (or exclusive ownership) covers the
+                // whole audited tree, so every child slot is a live node.
+                let expected = unsafe { expected_free_bits(node) };
                 assert_eq!(
-                    node.marks(),
+                    node.mask(FREE_MARK),
                     expected,
                     "kxarray marks drift at height {}",
-                    node.height
+                    node.height()
                 );
-                if node.height > 1 {
+                if node.height() > 1 {
                     // User-mark aggregation is ONE-WAY: every live child
                     // with bits must have its parent bit set; a parent bit
                     // may also mark a collapsed hole (xas_collapse keeps a
                     // pruned child's marks) — equality would reject the
                     // very state erase-on-prune is required to produce.
+                    // SAFETY: writer exclusion retains every child.
+                    let carried = unsafe { marked_children(node) };
                     assert_eq!(
-                        node.expected_inner_user_marks() & !node.user_marks(),
+                        carried & !node.mask(USER_MARK),
                         0,
                         "kxarray user marks drift at height {}",
-                        node.height
+                        node.height()
                     );
                 }
             }
-            if node.height > 1 {
+            if node.height() > 1 {
                 debug_assert!(
-                    node.slots
+                    node.slots()
                         .iter()
                         .all(|s| !node::is_tagged(s.load(Ordering::Acquire))),
                     "tagged entries live only at leaf level"
                 );
             }
-            if node.height == 1 {
+            if node.height() == 1 {
                 // Leaves have no children to visit: unwind this frame.
                 if depth == 0 {
                     break 'walk;
@@ -841,8 +843,8 @@ impl<P: EntryOwner> XArray<P> {
             }
             // The top level is partial whenever key width is not a multiple of
             // RADIX_BITS (same bound the sparse search applies).
-            let shift = (node.height - 1) * RADIX_BITS;
-            let slots = if node.height == MAX_HEIGHT {
+            let shift = (node.height() - 1) * RADIX_BITS;
+            let slots = if node.height() == MAX_HEIGHT {
                 1usize << (usize::BITS - shift)
             } else {
                 FANOUT
@@ -850,12 +852,12 @@ impl<P: EntryOwner> XArray<P> {
             while (next_child[depth] as usize) < slots {
                 let slot = next_child[depth] as usize;
                 next_child[depth] += 1;
-                let child = node.slots[slot].load(Ordering::Acquire);
+                let child = node.slots()[slot].load(Ordering::Acquire);
                 if child.is_null() || node::is_tagged(child) {
                     continue;
                 }
                 depth += 1;
-                path[depth] = child.cast::<Node>();
+                path[depth] = child.cast::<kradix::Node>();
                 next_child[depth] = 0;
                 continue 'walk;
             }
@@ -916,7 +918,9 @@ impl<P: EntryOwner> XArray<P> {
         loop {
             let guard = self.writers.lock();
             // SAFETY: writer lock held; the free marks are maintained under it.
-            let Some(index) = (unsafe { Cursor::find_free(&self.root, from, max) }) else {
+            let Some(index) =
+                (unsafe { Cursor::find_allocatable(&self.root, from, max, FREE_MARK) })
+            else {
                 drop(guard);
                 return Err(KError::StorageFull);
             };
@@ -935,14 +939,25 @@ impl<P: EntryOwner> XArray<P> {
                 continue;
             }
             let mut no_hook = || {};
+            let mut supply = |height| prepared.take(height);
+            // A wrapper's mark words follow this container's rules, so kradix
+            // asks for them at the point the shorter tree is attached.
+            let mut init_inner = |parent: &kradix::Node| {
+                // SAFETY: writer lock held; every child of a spine node is live.
+                let free = unsafe { expected_free_bits(parent) };
+                parent.set_mask(FREE_MARK, free);
+                // SAFETY: same writer lock; a fresh wrapper carries one child.
+                let carried = unsafe { marked_children(parent) } != 0;
+                parent.set_mask(USER_MARK, u64::from(carried));
+            };
             // SAFETY: writer lock held; prepared covers growth_budget from
             // this same guard.
-            let root = unsafe { cursor.grow(&mut prepared, &mut no_hook) };
+            let root = unsafe { cursor.grow(&mut supply, &mut init_inner, &mut no_hook) };
             // SAFETY: writer lock held; find_free proved this slot empty.
-            unsafe { cursor.store(node::zero_entry()) };
+            unsafe { cursor.store(node::zero_entry(), USER_MARK) };
             self.root.store(root, Ordering::Release);
             // SAFETY: writer lock held; spine nodes are live members.
-            unsafe { cursor.refresh_marks() };
+            unsafe { refresh_spine(&cursor) };
             #[cfg(any(test, unittest))]
             // SAFETY: writer lock held; tree consistent at this point.
             unsafe {
@@ -987,16 +1002,27 @@ impl<P: EntryOwner> XArray<P> {
                 continue;
             }
             let mut no_hook = || {};
+            let mut supply = |height| prepared.take(height);
+            // A wrapper's mark words follow this container's rules, so kradix
+            // asks for them at the point the shorter tree is attached.
+            let mut init_inner = |parent: &kradix::Node| {
+                // SAFETY: writer lock held; every child of a spine node is live.
+                let free = unsafe { expected_free_bits(parent) };
+                parent.set_mask(FREE_MARK, free);
+                // SAFETY: same writer lock; a fresh wrapper carries one child.
+                let carried = unsafe { marked_children(parent) } != 0;
+                parent.set_mask(USER_MARK, u64::from(carried));
+            };
             // SAFETY: writer lock held; prepared covers growth_budget from
             // this same guard; the slot is empty (budget Some under Leaf
             // means null, or the path must be grown).
-            let root = unsafe { cursor.grow(&mut prepared, &mut no_hook) };
+            let root = unsafe { cursor.grow(&mut supply, &mut init_inner, &mut no_hook) };
             // SAFETY: writer lock held; the budget proved the leaf slot
             // empty under this same guard.
-            unsafe { cursor.store(entry) };
+            unsafe { cursor.store(entry, USER_MARK) };
             self.root.store(root, Ordering::Release);
             // SAFETY: writer lock held; spine nodes are live members.
-            unsafe { cursor.refresh_marks() };
+            unsafe { refresh_spine(&cursor) };
             #[cfg(any(test, unittest))]
             // SAFETY: writer lock held; tree consistent at this point.
             unsafe {
@@ -1023,7 +1049,7 @@ impl<P: EntryOwner> XArray<P> {
             .is_some_and(|slot| !slot.load(Ordering::Acquire).is_null());
         if occupied {
             // SAFETY: cursor ends Leaf under the same exclusion.
-            unsafe { cursor.set_user_mark() };
+            unsafe { cursor.set_marked(USER_MARK) };
             #[cfg(any(test, unittest))]
             // SAFETY: writer exclusion held; tree consistent at this point.
             unsafe {
@@ -1043,9 +1069,9 @@ impl<P: EntryOwner> XArray<P> {
         // SAFETY: caller exclusion protects the descent.
         let cursor = unsafe { Cursor::walk(&self.root, index) };
         // SAFETY: same writer exclusion spans the read.
-        if unsafe { cursor.user_marked() } {
+        if unsafe { cursor.is_marked(USER_MARK) } {
             // SAFETY: cursor ends Leaf under the same exclusion.
-            unsafe { cursor.clear_user_mark() };
+            unsafe { cursor.clear_marked(USER_MARK) };
             #[cfg(any(test, unittest))]
             // SAFETY: writer exclusion held; tree consistent at this point.
             unsafe {
@@ -1063,7 +1089,7 @@ impl<P: EntryOwner> XArray<P> {
         // SAFETY: the caller's read scope protects every traversed node.
         let cursor = unsafe { Cursor::walk(&self.root, index) };
         // SAFETY: the same read scope retains the leaf behind the bit.
-        unsafe { cursor.user_marked() }
+        unsafe { cursor.is_marked(USER_MARK) }
     }
 
     /// Least user-marked index in `[from, max]` (Linux `xa_find_marked`
@@ -1080,12 +1106,12 @@ impl<P: EntryOwner> XArray<P> {
     /// `xa_find` callers do the same).
     pub fn find_empty(&self, _scope: &ReadScope<'_>, from: usize, max: usize) -> Option<usize> {
         // SAFETY: the caller's read scope protects the traversal.
-        unsafe { Cursor::find_free(&self.root, from, max) }
+        unsafe { Cursor::find_allocatable(&self.root, from, max, FREE_MARK) }
     }
 
     pub fn find_marked(&self, _scope: &ReadScope<'_>, from: usize, max: usize) -> Option<usize> {
         // SAFETY: the caller's read scope protects the traversal.
-        unsafe { Cursor::find_user_marked(&self.root, from, max) }
+        unsafe { Cursor::find_marked(&self.root, from, max, USER_MARK) }
     }
 
     /// Stores a value entry at `index` (Linux `xa_store` of `xa_mk_value`,
@@ -1179,7 +1205,7 @@ impl<P: EntryOwner> XArray<P> {
         let swapped = unsafe { cursor.remove() };
         debug_assert_eq!(swapped, raw);
         // SAFETY: writer lock held; spine nodes are live.
-        unsafe { cursor.refresh_marks() };
+        unsafe { refresh_spine(&cursor) };
         #[cfg(any(test, unittest))]
         // SAFETY: writer lock held; tree consistent at this point.
         unsafe {
@@ -1196,7 +1222,7 @@ impl<P: EntryOwner> XArray<P> {
     /// nonempty payload, established while holding that same lock or by exclusive
     /// access before acquiring it. Retain the returned payload and detached nodes
     /// until all readers that could have observed them finish.
-    unsafe fn withdraw(&self, index: usize) -> (*mut (), [*mut Node; MAX_HEIGHT as usize]) {
+    unsafe fn withdraw(&self, index: usize) -> (*mut (), [*mut kradix::Node; MAX_HEIGHT as usize]) {
         // SAFETY: the occupied path was verified under the same writer lock.
         let mut cursor = unsafe { Cursor::walk(&self.root, index) };
         debug_assert_eq!(
@@ -1209,9 +1235,9 @@ impl<P: EntryOwner> XArray<P> {
         // SAFETY: writer exclusion held; emptiness is current after the remove.
         // Prunes bottom-up (xas_shrink), clearing the root when it empties,
         // and shortens the spine to the surviving prefix.
-        let detached = unsafe { cursor.prune_after_remove() };
+        let detached = unsafe { cursor.prune_after_remove(USER_MARK) };
         // SAFETY: writer lock held; surviving path nodes are live.
-        unsafe { cursor.refresh_marks() };
+        unsafe { refresh_spine(&cursor) };
         #[cfg(any(test, unittest))]
         // SAFETY: writer lock held; the tree is consistent at this point.
         unsafe {
@@ -1234,9 +1260,20 @@ impl<P: EntryOwner> XArray<P> {
             #[cfg(unittest)]
             tests::after_child_publication(self, index);
         };
+        let mut supply = |height| prepared.take(height);
+        // A wrapper's mark words follow this container's rules, so kradix asks
+        // for them at the point the shorter tree is attached.
+        let mut init_inner = |parent: &kradix::Node| {
+            // SAFETY: writer lock held; every child of a spine node is live.
+            let free = unsafe { expected_free_bits(parent) };
+            parent.set_mask(FREE_MARK, free);
+            // SAFETY: same writer lock; a fresh wrapper carries one child.
+            let carried = unsafe { marked_children(parent) } != 0;
+            parent.set_mask(USER_MARK, u64::from(carried));
+        };
         // SAFETY: writer lock held; prepared covers growth_budget, which the
         // callers' nodes_needed preflight verified under this same guard.
-        let root = unsafe { cursor.grow(prepared, &mut on_child) };
+        let root = unsafe { cursor.grow(&mut supply, &mut init_inner, &mut on_child) };
         let entry = value.into_raw();
         debug_assert!(
             entry.addr() & 3 == 0,
@@ -1245,13 +1282,13 @@ impl<P: EntryOwner> XArray<P> {
              requirement beside xa_mk_value)"
         );
         // SAFETY: writer lock held; the preflight proved this leaf slot empty.
-        unsafe { cursor.store(entry) };
+        unsafe { cursor.store(entry, USER_MARK) };
         // Publish the (possibly grown) root only after the leaf write, the
         // same order the pre-cursor publish kept.
         self.root.store(root, Ordering::Release);
         debug_assert_eq!(cursor.stop(), Stop::Leaf);
         // SAFETY: callers hold the writer lock; spine nodes are live members.
-        unsafe { cursor.refresh_marks() };
+        unsafe { refresh_spine(&cursor) };
         #[cfg(any(test, unittest))]
         // SAFETY: writer lock held; the tree is consistent at this point.
         unsafe {
@@ -1260,23 +1297,40 @@ impl<P: EntryOwner> XArray<P> {
     }
 }
 
+/// THE mark maintenance hook: recompute this crate's free-mark word bottom-up
+/// over a cursor's recorded spine. Every slot mutation on every write path ends
+/// here — there is no other refresh entry — and the test-tier auditor walks the
+/// whole tree independently to falsify it.
+///
 /// # Safety
-/// The array's writer lock retains every node traversed. `node.height` must be
+/// Writer exclusion is held and every spine pointer is a live node.
+unsafe fn refresh_spine(cursor: &Cursor) {
+    for entry in cursor.spine().iter().rev() {
+        // SAFETY: the caller's writer lock retains each listed node.
+        let node = unsafe { &**entry };
+        // SAFETY: the same exclusion retains every child the aggregation reads.
+        let expected = unsafe { expected_free_bits(node) };
+        node.set_mask(FREE_MARK, expected);
+    }
+}
+
+/// # Safety
+/// The array's writer lock retains every node traversed. `node.height()` must be
 /// in `1..=MAX_HEIGHT`; debug builds assert this. `prefix` contains the already
 /// selected high bits of this node's subtree and `start` is a global key within
 /// that subtree's coverage.
 unsafe fn next_in_node(
-    node: &Node,
+    node: &kradix::Node,
     start: usize,
     prefix: usize,
     counter: &TraversalCounter<'_>,
 ) -> Option<(usize, *mut ())> {
-    debug_assert!((1..=MAX_HEIGHT).contains(&node.height));
+    debug_assert!((1..=MAX_HEIGHT).contains(&node.height()));
     if node.is_empty() {
         return None;
     }
-    let shift = (node.height - 1) * RADIX_BITS;
-    let slots = if node.height == MAX_HEIGHT {
+    let shift = (node.height() - 1) * RADIX_BITS;
+    let slots = if node.height() == MAX_HEIGHT {
         // The top level is partial whenever key width is not a multiple of
         // RADIX_BITS. Never construct an overflowing subtree end.
         1usize << (usize::BITS - shift)
@@ -1290,12 +1344,12 @@ unsafe fn next_in_node(
     for slot in start_slot..slots {
         counter.inspect_slot();
         // SAFETY: writer exclusion retains this node and its published slots.
-        let entry = node.slots[slot].load(Ordering::Acquire);
+        let entry = node.slots()[slot].load(Ordering::Acquire);
         if entry.is_null() {
             continue;
         }
         let slot_prefix = prefix | (slot << shift);
-        if node.height == 1 {
+        if node.height() == 1 {
             // Tagged entries (values, reservations) never surface on the
             // owner search (Linux `xas_find` shape: searches skip tagged).
             if node::is_tagged(entry) {
@@ -1311,7 +1365,7 @@ unsafe fn next_in_node(
         } else {
             slot_prefix
         };
-        let child = entry.cast::<Node>();
+        let child = entry.cast::<kradix::Node>();
         // SAFETY: writer exclusion retains this published child subtree.
         let child = unsafe { &*child };
         // SAFETY: the child and all descendants are retained by writer exclusion.
@@ -1349,7 +1403,7 @@ impl<T: Send + Sync> XArray<Arc<T>> {
         // The fixture retains the path skeleton (no detach), but the
         // freed slot restores its free bit: refresh the spine.
         // SAFETY: writer lock held; path nodes are live.
-        unsafe { cursor.refresh_marks() };
+        unsafe { refresh_spine(&cursor) };
         #[cfg(any(test, unittest))]
         // SAFETY: writer lock held; tree consistent at this point.
         unsafe {
@@ -1491,15 +1545,16 @@ impl<P: EntryOwner> Drop for XArray<P> {
 /// nodes or borrow its stored payloads. Each slot transfers exactly one owner;
 /// value entries carry no owner and die with the slot (Linux `xa_destroy`,
 /// which frees nodes and ignores `xa_is_value` bits).
-unsafe fn destroy_tree<P: EntryOwner>(raw: *mut Node) {
-    // SAFETY: exclusive graph ownership permits reconstructing this node KBox.
-    let node = unsafe { KBox::from_raw(raw) };
-    for slot in &node.slots {
+unsafe fn destroy_tree<P: EntryOwner>(raw: *mut kradix::Node) {
+    // SAFETY: the layout assertion in `node.rs` makes this header address the
+    // whole allocation, and exclusive graph ownership may reclaim it.
+    let node = unsafe { KBox::from_raw(raw.cast::<Node>()) };
+    for slot in node.slots() {
         let entry = slot.load(Ordering::Relaxed);
         if entry.is_null() {
             continue;
         }
-        if node.height == 1 {
+        if node.height() == 1 {
             if node::is_tagged(entry) {
                 continue;
             }
@@ -1519,7 +1574,7 @@ unsafe fn destroy_tree<P: EntryOwner>(raw: *mut Node) {
 unittest::path_mod_test!(tests, "../ut-tests/insert.rs");
 unittest::path_mod_test!(tests_remove, "../ut-tests/remove.rs");
 unittest::path_mod_test!(tests_marks_t1, "../ut-tests/marks_t1.rs");
-unittest::path_mod_test!(tests_cursor_r1, "../ut-tests/cursor_r1.rs");
+unittest::path_mod_test!(tests_tier_seam, "../ut-tests/tier_seam.rs");
 unittest::path_mod_test!(tests_marks_r5, "../ut-tests/marks_r5.rs");
 unittest::path_mod_test!(tests_value_t2, "../ut-tests/value_t2.rs");
 unittest::path_mod_test!(tests_alloc_t3, "../ut-tests/alloc_t3.rs");
@@ -1532,10 +1587,6 @@ mod tests_storage;
 #[cfg(test)]
 #[path = "../tests/host/marks_t1.rs"]
 mod tests_marks_t1;
-
-#[cfg(test)]
-#[path = "../tests/host/cursor_r1.rs"]
-mod tests_cursor_r1;
 
 // Host-lane negative-control pins (expected-panic auditor traps). Named
 // away from the cfg(unittest) mirrors so both mounts coexist.

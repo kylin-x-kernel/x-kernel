@@ -13,6 +13,7 @@ documentation.workspace = true
 kalloc-types.workspace = true
 krcu.workspace = true
 kerrno.workspace = true
+kradix.workspace = true
 kspin.workspace = true
 unittest.workspace = true
 

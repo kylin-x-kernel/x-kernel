@@ -1,5 +1,20 @@
 # Safety Boundaries
 
+## Index tier boundary
+
+The tree shape and every traversal that dereferences a slot pointer live in
+`kradix`, whose own audit is `util/kradix/docs/security.md`: slot publication
+order, the descent, budgeted growth, empty-level pruning and the mark scans. What
+stays here is what only this crate can decide — the value/internal entry encoding
+and the `align >= 4` owner contract it implies (`src/node.rs`), node allocation
+(`PreparedNodes` over `Allocator`), the free-mark rule (`expected_free_bits`,
+`refresh_spine`), and the reclamation of detached levels (`Node::retire`, which
+embeds this crate's `krcu` callback in the node's own allocation). The two tiers
+share one address per node: this crate's `Node` is
+`#[repr(C)] { radix: kradix::Node, callback }` with a compile-time assertion that
+the header sits at offset 0. That is the only layout fact the mechanism depends
+on, and it is what lets a `kradix` node pointer come back here for retirement.
+
 The `Send`/`Sync` implementations for `PreparedRemove<P>` in `src/prepared.rs`
 cover empty, unsubmitted storage only: it owns no payload or borrowed tree
 pointer, exposes no shared mutation, and transfers no admission permission.

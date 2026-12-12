@@ -31,7 +31,7 @@ fn mark_visibility(publish: Ordering, observe: Ordering) {
         let pair = Arc::new(MarkPair::default());
         let writer_pair = pair.clone();
         let writer = thread::spawn(move || {
-            // Leaf bit first, then the aggregate (the apply_user_bit order).
+            // Leaf bit first, then the aggregate (the `kradix::Cursor::apply_bit` order).
             writer_pair.leaf_bits.store(1 << 5, publish);
             writer_pair.parent_bits.store(1 << 0, publish);
         });

@@ -18,11 +18,11 @@ prevents those flags from being inherited by these host-only tests.
 
 | Model | Implementation boundary | Forbidden result |
 | --- | --- | --- |
-| Root publication | `PreparedNodes::take`, `XArray::publish` root store, `lookup_slot` root load | Visible new root with uninitialized height or contents |
-| Child then payload | `Node::insert_slot` publishes an empty child before installing the already initialized payload; `lookup_slot` acquires each link | Visible child with uninitialized height |
+| Root publication | `PreparedNodes::take` (this crate's node supplier, handed to `kradix::Cursor::grow` as `supply`), `XArray::publish` root store, `lookup_slot` root load | Visible new root with uninitialized height or contents |
+| Child then payload | `kradix::Node::insert_slot` publishes an empty child before installing the already initialized payload; `lookup_slot` acquires each link | Visible child with uninitialized height |
 | Existing branch | A branch retained by another entry receives a newly initialized owner in an empty slot | Visible payload with uninitialized value |
 | Writer handoff and growth | Writer exclusion transfers the old tree to another writer, which publishes a new root retaining that tree | Visible new root with uninitialized metadata or lost old subtree contents |
-| Mark visibility | Mark-bit writes happen only under the writer lock; lock-free readers load the same atomic words with Acquire (writers Release) — mark updates ride no slot write, so the bitmap's own order is the only visibility channel | Torn or permanently stale mark bits observed by a reader that started after the mark store settled |
+| Mark visibility | Mark-bit writes happen only under the writer lock, through `kradix::Cursor::set_marked`/`clear_marked` (`apply_bit` writes the leaf then the ancestor) and `refresh_spine` in this crate; lock-free readers load the same atomic words with Acquire (writers Release) — mark updates ride no slot write, so the bitmap's own order is the only visibility channel | Torn or permanently stale mark bits observed by a reader that started after the mark store settled |
 
 Each model uses identities instead of raw pointers. Relaxed atomic data fields
 represent initialization writes, so negative controls can expose stale data

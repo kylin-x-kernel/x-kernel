@@ -1,0 +1,17 @@
+[package]
+name = "kradix"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Radix index mechanism: key-to-path arithmetic, node shape, descent, growth, pruning and mark scans"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords = ["radix", "index", "marks", "no-std"]
+categories = ["no-std", "data-structures", "os"]
+
+[dependencies]
+
+[lints]
+workspace = true

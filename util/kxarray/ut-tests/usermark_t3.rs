@@ -54,14 +54,14 @@ fn marks_aggregate_up_the_spine_without_disturbing_siblings() {
     assert!(unsafe { array.set_mark(2) }); // child leaf of root slot 0
     // SAFETY: exclusive fixture reads the live inner root.
     let root = unsafe { &*array.root.load(core::sync::atomic::Ordering::Acquire) };
-    assert!(root.height > 1, "0..127 spans an inner root");
-    assert_eq!(root.user_marks() & 0b11, 0b11, "both children aggregate");
+    assert!(root.height() > 1, "0..127 spans an inner root");
+    assert_eq!(root.mask(crate::node::USER_MARK) & 0b11, 0b11, "both children aggregate");
     // SAFETY: exclusive fixture chain.
     assert!(unsafe { array.clear_mark(70) });
     // SAFETY: same read contract.
     let root = unsafe { &*array.root.load(core::sync::atomic::Ordering::Acquire) };
     assert_eq!(
-        root.user_marks() & 0b11,
+        root.mask(crate::node::USER_MARK) & 0b11,
         0b01,
         "clearing one child unsets exactly its parent bit"
     );
@@ -128,7 +128,7 @@ fn find_marked_prunes_by_aggregate() {
     // SAFETY: exclusive fixture reads the live root.
     let root = unsafe { &*array.root.load(core::sync::atomic::Ordering::Acquire) };
     // The lie is the test.
-    root.set_user_marks(0);
+    root.set_mask(crate::node::USER_MARK, 0);
     assert_eq!(
         krcu::with_read(|scope| array.find_marked(scope, 0, 127)),
         None,
