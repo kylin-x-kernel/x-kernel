@@ -2333,7 +2333,6 @@ dependencies = [
  "klist",
  "kmutex",
  "kspin",
- "log",
 ]
 
 [[package]]
@@ -2452,6 +2451,9 @@ dependencies = [
 [[package]]
 name = "kdevice"
 version = "0.3.0-rc1"
+dependencies = [
+ "unittest",
+]
 
 [[package]]
 name = "kdevice-uevent"

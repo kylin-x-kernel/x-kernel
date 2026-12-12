@@ -62,6 +62,12 @@ pub enum RegisterError {
     /// device-object move, freed ordinals return to the pool and the
     /// arm recedes to theoretical.
     Exhausted,
+    /// A different handle with the same display name is already listed
+    /// (link-order priority). The late arrival self-removes without a
+    /// detach notification — admission never completed. Linux anchor:
+    /// `kobject_add_internal()` in lib/kobject.c, the `create_dir()` →
+    /// `-EEXIST` → `kobj_kset_leave()` cleanup path.
+    DuplicateName,
 }
 
 /// Something that can bind to bus devices. The method set mirrors

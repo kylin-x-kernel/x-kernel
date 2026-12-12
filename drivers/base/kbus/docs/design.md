@@ -9,8 +9,8 @@ foundation crate (PRINCIPLES P7): everything above it — mechanisms,
 integration, subsystems — may build on these objects; kbus itself depends
 only on same-tier foundations — `kspin`/`klist` (roster base), `kida`
 (the fallback ordinal pool), `kmutex` (its sleeping lock, because kida
-allocation carries task-context obligations), `log` (the ghost-probe
-warning) — and references no upstream driver-model type. The guest
+allocation carries task-context obligations) — and references no
+upstream driver-model type. The guest
 test-harness mount lives in the kernel-tests execution vehicle
 (`util/kxarray/crates/kernel-tests`), not in this crate's own deps.
 
@@ -60,12 +60,18 @@ type registration, `bus_instance_add` = instance birth.
    from either source = `InvalidName`; a refused COMPOSITION returns its
    ordinal to the pool at once (only admitted-object release waits for
    the object-unregistration chain). Roster admission is the separate,
-   infallible, handle-idempotent step; naming refusal and duplicate
-   admission never share one type. Enforcement of "admitted objects
-   carry names" lands where the name field lands (the device object's
-   model-name member): the waterfall refuses the unnamed TODAY; the
-   object field is the admission-time consumer that makes skipping
-   settlement impossible, scheduled with the object move.
+   handle-idempotent step that enforces coordinate uniqueness at the
+   gate: a same-name late arrival self-removes with `Err(DuplicateName)`
+   (no detach notification — admission never completed); link order is
+   the arbiter, concurrent late arrivals each self-remove independently.
+   Naming refusal and name-duplication refusal are distinct arms of one
+   table: the former is a settlement-time parameter bug, the latter an
+   admission-time coordinate collision.
+   Enforcement of "admitted objects carry names" lands where the name
+   field lands (the device object's model-name member): the waterfall
+   refuses the unnamed TODAY; the object field is the admission-time
+   consumer that makes skipping settlement impossible, scheduled with
+   the object move.
 
 2. **Handle identity (no numbers).** A bus, a device, and a listing are
    all identified by `Arc` pointer equality. `BusInstance` carries no
@@ -121,22 +127,18 @@ type registration, `bus_instance_add` = instance birth.
    upstream handle can leak in. A consumer that seems to require one is
    a stop-and-rule point, not a license to widen the leaf.
 
-7. **Same-slot self-check ports** (`find_device` / `find_driver`,
-   public): predicate walks of the bus's OWN rosters answering with a
-   pinned handle — the Linux shape of `pci_get_slot()`
+7. **Same-slot lookup ports** (`find_device` / `find_driver`, public):
+   predicate walks of the bus's OWN rosters answering with the first
+   pinned handle that hits — the Linux shape of `pci_get_slot()`
    (drivers/pci/search.c) and `bus_find_device()` (drivers/base/bus.c):
    the bus searches itself, the predicate runs outside any roster lock
    (the walk protocol never holds one across consumer code), and the
-   answer carries its own reference (it outlives unregistration). The
-   ghost probe is ruled FULL-walk: more than one match still answers
-   the first in link order, and every extra hit logs
-   `duplicate slot match: kept <display name>(<ptr>), also <display
-   name>(<ptr>)` — identity by display name + pointer, never the model
-   name (which may not exist yet). Coordinate uniqueness becomes
-   publication-gate-enforced from the object move on; until then
-   duplicates are the bug worth SEEING, and the full walk is the
-   detector's price. Global locate-then-search stays the P3 handoff:
-   locate the bus instance, then find inside it.
+   answer carries its own reference (it outlives unregistration).
+   Coordinate uniqueness is the admission gate's invariant
+   (`register_device` rejects same-name late arrivals); the find port
+   does not restate or police it — no duplicate counting, no logging.
+   Global locate-then-search
+   stays the P3 handoff: locate the bus instance, then find inside it.
 
 ## Shape history
 
@@ -160,8 +162,8 @@ bus-death self-recognition, walk-under-change refcount probes, the
 callback observes an already-clean roster and a usable handle), the
 naming waterfall groups (override verbatim, fallback composition,
 per-bus ordinal advance, layered fail-closed refusals), the find-port
-groups (predicate hit/miss, pinned answer, ghost probe with a
-predicate-invocation count that fails a stop-at-first walk), and the
+groups (predicate hit/miss, pinned answer, twins return first in
+link order), and the
 refused-composition ordinal-return pin (group 17). The suite is
 kernel-coupled by its ordinal source (kida's search enters the RCU
 read side, which has no host provider — CG-051 placement); kbus has no

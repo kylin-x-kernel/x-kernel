@@ -29,6 +29,21 @@ auditing what belongs to the model versus the machinery around it.
    The device model carries parent handle + model name — the Linux
    shape taken to its end.
 
+## Admitted members
+
+| # | Field | Type | Ruling | Linux anchor |
+|---|-------|------|--------|--------------|
+| 1 | `name` | `String` (private) | constructor-required, read via `name() -> &str` | `kobject.name` (kobject.h), `dev_set_name()` (core.c), `dev_name()` (device.h) |
+
+Divergence from Linux: the name is constructor-required (no unnamed
+window), whereas Linux writes it via `dev_set_name()` inside
+`device_add()` after construction. Tighter birth form: microkernel
+adaptation, no unnamed publication is reachable.
+
+Non-emptiness and uniqueness are NOT object invariants: the settlement
+gate (`InvalidName`) and the bus admission gate (`DuplicateName`)
+enforce them upstream. The object only holds.
+
 ## Linux counterpart
 
 `struct device` (include/linux/device.h:703) and its value vocabulary:
@@ -56,6 +71,7 @@ is the documented P2 aggregation serving the single-atomic read need.
 
 The crate carries exactly its admitted members and nothing else: no
 registry access, no allocation counters, no upstream mechanism
-imports. Dependencies are contract/low-level crates only (currently
-none); any future member that would import a mechanism crate is a
-stop-and-rule point, not a license to widen the edge.
+imports. Dependencies: `unittest` (the cfg(unittest) test-harness
+mount, same tier as kxarray/kclass); any future member that would
+import a mechanism crate is a stop-and-rule point, not a license to
+widen the edge.

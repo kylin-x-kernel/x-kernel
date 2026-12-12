@@ -189,14 +189,33 @@ impl BusInstance {
         Ok(name)
     }
 
-    /// Register a device (the roster step only; settle the model name
-    /// first via [`BusInstance::settle_model_name`]). The base builds
-    /// the node outside its lock and links it in at the tail,
-    /// idempotent on the handle (re-registering the same allocation
-    /// leaves the roster unchanged; a racing duplicate destroys its own
-    /// freshly built node outside the lock).
-    pub fn register_device(&self, device: Arc<dyn BusDevice>) {
-        self.devices.insert(device);
+    /// Register a device (the roster step; settle the model name first
+    /// via [`BusInstance::settle_model_name`]). Handle-idempotent:
+    /// re-registering the same allocation is `Ok(())` with no roster
+    /// change. Coordinate uniqueness is enforced HERE (the admission
+    /// gate): after the idempotent insert, the first same-name hit in
+    /// link order is consulted — if it is a DIFFERENT handle, this
+    /// late arrival self-removes (no detach notification: admission
+    /// never completed) and returns `Err(DuplicateName)`. Link order
+    /// is the arbiter: concurrent late arrivals each self-remove
+    /// independently; the first-listed handle always survives.
+    ///
+    /// Linux anchor: `kobject_add_internal()` (lib/kobject.c) —
+    /// `create_dir()` returns `-EEXIST`, the kobject leaves its kset
+    /// and the error propagates; the name was never publicly admitted.
+    pub fn register_device(&self, device: Arc<dyn BusDevice>) -> Result<(), RegisterError> {
+        self.devices.insert(device.clone());
+        let name = device.name();
+        if let Some(found) = self.find_device(|d| d.name() == name)
+            && !Arc::ptr_eq(&found, &device)
+        {
+            // Self-remove: raw unlink, NO on_bus_detach (admission
+            // never completed). The ordinal stays spent (abandoned
+            // settlement gap, same as Linux ida).
+            self.devices.remove(&device);
+            return Err(RegisterError::DuplicateName);
+        }
+        Ok(())
     }
 
     /// Unregister a device by handle: the entry leaves the roster FIRST
@@ -212,42 +231,21 @@ impl BusInstance {
         device
     }
 
-    /// Same-slot self-check lookup (Linux `pci_get_slot()` in
-    /// drivers/pci/search.c, the predicate form of `bus_find_device()` in
-    /// drivers/base/bus.c): the bus walks its OWN roster and answers with
-    /// a pinned handle (the walk's refcount semantics — the Rust shape of
-    /// `pci_get` taking the reference). The predicate runs outside any
-    /// roster lock (the walk protocol never holds one across consumer
-    /// code).
-    ///
-    /// Ghost probe built in (ruled): the walk does NOT stop at the first
-    /// match — coordinates are supposed to be unique, and until the
-    /// publication gate enforces that (the object move retires the global
-    /// table), a duplicate IS the bug worth seeing. More than one match
-    /// still returns the first, plus one named warning per extra hit.
-    /// The walk cost is the detector's price; R4's rescan observations
-    /// come free with it.
+    /// Same-slot lookup (Linux `pci_get_slot()` in drivers/pci/search.c,
+    /// the predicate form of `bus_find_device()` in drivers/base/bus.c):
+    /// the bus walks its OWN roster and answers with the first pinned
+    /// handle whose predicate hits (the walk's refcount semantics — the
+    /// Rust shape of `pci_get` taking the reference). The predicate runs
+    /// outside any roster lock (the walk protocol never holds one across
+    /// consumer code). Coordinate uniqueness is the publication gate's
+    /// invariant; the find port does not restate or police it.
     pub fn find_device(
         &self,
         mut pred: impl FnMut(&Arc<dyn BusDevice>) -> bool,
     ) -> Option<Arc<dyn BusDevice>> {
-        let mut first: Option<Arc<dyn BusDevice>> = None;
-        for handle in self.walk_devices() {
-            if !pred(&handle) {
-                continue;
-            }
-            match &first {
-                None => first = Some(handle),
-                Some(kept) => log::warn!(
-                    "kbus duplicate slot match: kept {}({:p}), also {}({:p})",
-                    kept.name(),
-                    Arc::as_ptr(kept),
-                    handle.name(),
-                    Arc::as_ptr(&handle)
-                ),
-            }
-        }
-        first
+        self.walk_devices()
+            .find(|handle| pred(handle))
+            .map(|v| v as _)
     }
 
     /// Driver-roster counterpart of [`BusInstance::find_device`] (Linux
@@ -257,23 +255,9 @@ impl BusInstance {
         &self,
         mut pred: impl FnMut(&Arc<dyn BusDriver>) -> bool,
     ) -> Option<Arc<dyn BusDriver>> {
-        let mut first: Option<Arc<dyn BusDriver>> = None;
-        for handle in self.walk_drivers() {
-            if !pred(&handle) {
-                continue;
-            }
-            match &first {
-                None => first = Some(handle),
-                Some(kept) => log::warn!(
-                    "kbus duplicate driver match: kept {}({:p}), also {}({:p})",
-                    kept.name(),
-                    Arc::as_ptr(kept),
-                    handle.name(),
-                    Arc::as_ptr(&handle)
-                ),
-            }
-        }
-        first
+        self.walk_drivers()
+            .find(|handle| pred(handle))
+            .map(|v| v as _)
     }
 
     /// Walk the listed device handles (the base's klist anchor protocol;

@@ -80,7 +80,7 @@ impl BusDriver for TestDriver {
 fn register_lists_by_credential() {
     let bus = BusInstance::new("test-bus", None);
     let d = dev("dev-a");
-    bus.register_device(d.clone());
+    bus.register_device(d.clone()).unwrap();
     assert_eq!(bus.device_count(), 1);
     let listed = bus.walk_devices().next().expect("one listing");
     let want: Arc<dyn BusDevice> = d;
@@ -95,8 +95,8 @@ fn register_lists_by_credential() {
 fn re_registration_is_idempotent() {
     let bus = BusInstance::new("test-bus", None);
     let d: Arc<dyn BusDevice> = dev("dev-a");
-    bus.register_device(d.clone());
-    bus.register_device(d);
+    bus.register_device(d.clone()).unwrap();
+    bus.register_device(d).unwrap();
     assert_eq!(bus.device_count(), 1, "the roster never double-lists");
     assert_eq!(bus.walk_devices().count(), 1, "and lists it exactly once");
 
@@ -114,7 +114,7 @@ fn unregister_detaches_then_returns() {
     let bus = BusInstance::new("test-bus", None);
     let raw = dev("dev-a");
     let d: Arc<dyn BusDevice> = raw.clone();
-    bus.register_device(d.clone());
+    bus.register_device(d.clone()).unwrap();
     let back = bus
         .unregister_device(&d)
         .expect("listed handle unregisters");
@@ -168,7 +168,7 @@ fn controller_reference_is_weak() {
 fn bus_self_recognises_death_when_producer_gone() {
     let bus = BusInstance::new("test-bus", None);
     let product = dev("endpoint");
-    bus.register_device(product.clone());
+    bus.register_device(product.clone()).unwrap();
     let controller: Arc<dyn BusDevice> = dev("host-bridge");
     bus.attach_controller(&controller);
     assert!(bus.controller_alive());
@@ -193,24 +193,24 @@ fn bus_self_recognises_death_when_producer_gone() {
 /// walk follows link (registration) order without issuing any credential.
 #[def_test]
 fn identity_is_handle_not_name() {
-    let a: Arc<dyn BusDevice> = dev("twin");
-    let b: Arc<dyn BusDevice> = dev("twin");
-    assert!(!Arc::ptr_eq(&a, &b), "same name is not same device");
+    let a: Arc<dyn BusDevice> = dev("twin-a");
+    let b: Arc<dyn BusDevice> = dev("twin-b");
+    assert!(!Arc::ptr_eq(&a, &b), "different handles are different devices");
     assert!(
         Arc::ptr_eq(&a, &a.clone()),
         "same allocation is same device"
     );
     let bus = BusInstance::new("test-bus", None);
-    bus.register_device(a.clone());
-    bus.register_device(b.clone());
-    assert_eq!(bus.device_count(), 2, "twins are two listings");
+    bus.register_device(a.clone()).unwrap();
+    bus.register_device(b.clone()).unwrap();
+    assert_eq!(bus.device_count(), 2, "two devices are two listings");
     let mut walk = bus.walk_devices();
     let w1 = walk.next().expect("first listed");
     let w2 = walk.next().expect("second listed");
     assert!(
         (Arc::ptr_eq(&w1, &a) && Arc::ptr_eq(&w2, &b))
             || (Arc::ptr_eq(&w1, &b) && Arc::ptr_eq(&w2, &a)),
-        "both twins, each exactly once"
+        "both devices, each exactly once"
     );
     assert!(bus.unregister_device(&a).is_some());
     assert!(
@@ -244,13 +244,13 @@ fn walk_pins_survive_concurrent_removal() {
     let bus = BusInstance::new("test-bus", None);
     let a = dev("a");
     let dyn_a: Arc<dyn BusDevice> = a.clone();
-    bus.register_device(dyn_a.clone());
+    bus.register_device(dyn_a.clone()).unwrap();
     let b = dev("b");
     let dyn_b: Arc<dyn BusDevice> = b.clone();
-    bus.register_device(dyn_b.clone());
+    bus.register_device(dyn_b.clone()).unwrap();
     let c = dev("c");
     let dyn_c: Arc<dyn BusDevice> = c.clone();
-    bus.register_device(dyn_c.clone());
+    bus.register_device(dyn_c.clone()).unwrap();
     assert_eq!(
         Arc::strong_count(&a),
         3,
@@ -363,7 +363,7 @@ fn detach_callback_sees_clean_roster_and_live_handle() {
         observed: AtomicUsize::new(usize::MAX),
     });
     let handle: Arc<dyn BusDevice> = watched.clone();
-    bus.register_device(handle.clone());
+    bus.register_device(handle.clone()).unwrap();
     assert_eq!(bus.device_count(), 1);
 
     let back = bus
@@ -426,8 +426,8 @@ fn naming_fallback_composes_and_admission_stays_idempotent() {
     let d: Arc<dyn BusDevice> = dev("serial");
     assert_eq!(bus.device_count(), 0, "settling alone admits nothing");
     assert_eq!(bus.settle_model_name(&*d, None).unwrap(), "serial-0");
-    bus.register_device(d.clone());
-    bus.register_device(d);
+    bus.register_device(d.clone()).unwrap();
+    bus.register_device(d).unwrap();
     assert_eq!(bus.device_count(), 1, "the roster never double-lists");
 }
 
@@ -491,8 +491,8 @@ fn find_ports_answer_predicates() {
     let bus = BusInstance::new("test-bus", None);
     let a: Arc<dyn BusDevice> = dev("alpha");
     let b: Arc<dyn BusDevice> = dev("beta");
-    bus.register_device(a.clone());
-    bus.register_device(b);
+    bus.register_device(a.clone()).unwrap();
+    bus.register_device(b).unwrap();
     let hit = bus.find_device(|d| d.name() == "alpha");
     assert!(
         hit.is_some_and(|h| Arc::ptr_eq(&h, &a)),
@@ -521,45 +521,64 @@ fn find_answer_is_pinned() {
     let bus = BusInstance::new("test-bus", None);
     let raw = dev("pinned");
     let d: Arc<dyn BusDevice> = raw.clone();
-    bus.register_device(d.clone());
+    bus.register_device(d.clone()).unwrap();
     let found = bus.find_device(|dev| Arc::ptr_eq(dev, &d)).expect("found");
     bus.unregister_device(&d).expect("listed");
     assert_eq!(found.name(), "pinned", "the answer outlives the listing");
 }
 
-/// Group 16 — ghost probe: two listed twins matching one predicate still
-/// answer the FIRST (link order); the duplicate rides the warning path.
+/// Group 16 — same-name rejection: the second handle with an existing
+/// display name is refused (DuplicateName); the first survives, find
+/// still answers it, and the roster count is unchanged.
 #[def_test]
-fn duplicate_matches_return_the_first() {
+fn same_name_late_arrival_is_rejected() {
     let bus = BusInstance::new("test-bus", None);
     let first: Arc<dyn BusDevice> = dev("twin");
     let second: Arc<dyn BusDevice> = dev("twin");
-    bus.register_device(first.clone());
-    bus.register_device(second.clone());
-    // The predicate counts its own invocations: a stop-at-first walk
-    // would answer after ONE call; the ghost probe walks the whole
-    // roster, so both twins are visited even though the first matches.
-    let probes = AtomicUsize::new(0);
-    let kept = bus
-        .find_device(|d| {
-            probes.fetch_add(1, Ordering::Relaxed);
-            d.name() == "twin"
-        })
-        .expect("match exists");
+    bus.register_device(first.clone()).unwrap();
     assert_eq!(
-        probes.load(Ordering::Relaxed),
-        2,
-        "the walk visits every listing past the first match"
+        bus.register_device(second.clone()),
+        Err(RegisterError::DuplicateName),
+        "same-name late arrival is refused"
+    );
+    assert_eq!(bus.device_count(), 1, "roster unchanged by rejection");
+    let kept = bus.find_device(|d| d.name() == "twin").expect("first survives");
+    assert!(Arc::ptr_eq(&kept, &first), "link-order first survives");
+}
+
+/// Group 18 — zero residue after rejection: the refused handle is not
+/// listed (unregister returns None), its detach hook never fired, and
+/// a subsequent unique-name device still admits cleanly.
+#[def_test]
+fn rejection_leaves_zero_residue() {
+    let bus = BusInstance::new("test-bus", None);
+    let first: Arc<dyn BusDevice> = dev("coord");
+    let late: Arc<TestDevice> = dev("coord");
+    bus.register_device(first.clone()).unwrap();
+    assert!(bus.register_device(late.clone()).is_err());
+    let late_dyn: Arc<dyn BusDevice> = late.clone();
+    assert!(
+        bus.unregister_device(&late_dyn).is_none(),
+        "refused handle was never admitted"
     );
     assert!(
-        Arc::ptr_eq(&kept, &first),
-        "link order decides the kept ghost"
+        !late.detached.load(Ordering::Relaxed),
+        "no detach notification on rejection (admission never completed)"
     );
-    assert_eq!(
-        bus.device_count(),
-        2,
-        "both stay listed; find does not prune"
-    );
+    let third: Arc<dyn BusDevice> = dev("unique-after");
+    bus.register_device(third).unwrap();
+    assert_eq!(bus.device_count(), 2, "first + third, no residue");
+}
+
+/// Group 19 — same-handle re-registration stays idempotent Ok even
+/// after the gate exists (the find hit IS self → no rejection).
+#[def_test]
+fn same_handle_reregistration_is_ok() {
+    let bus = BusInstance::new("test-bus", None);
+    let d: Arc<dyn BusDevice> = dev("idem");
+    bus.register_device(d.clone()).unwrap();
+    bus.register_device(d.clone()).unwrap();
+    assert_eq!(bus.device_count(), 1, "idempotent: one listing");
 }
 
 /// A rule that composes empty exactly once, then names normally: the

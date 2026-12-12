@@ -11,7 +11,6 @@ documentation.workspace = true
 
 [dependencies]
 kida.workspace = true
-log.workspace = true
 klist.workspace = true
 kmutex.workspace = true
 kspin.workspace = true

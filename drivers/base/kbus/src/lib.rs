@@ -35,9 +35,11 @@
 //!    when the object-unregistration chain lands — the deliberate
 //!    half-boundary, not a leak); neither, and the settlement is refused
 //!    (`RegisterError::NoName`, the `-EINVAL` arm — settlement fails
-//!    closed; roster admission is the separate, infallible idempotent
-//!    step, and the object's name-bearing field lands with the caller
-//!    that consumes this result). An empty name is `InvalidName` (a
+//!    closed; roster admission is the separate, handle-idempotent step
+//!    that enforces coordinate uniqueness at the gate — a same-name
+//!    late arrival self-removes with `Err(DuplicateName)`, no detach
+//!    notification — and the object's name-bearing field lands with the
+//!    caller that consumes this result). An empty name is `InvalidName` (a
 //!    parameter bug). The settled string belongs to the registration
 //!    path (the object's field from admission on); `register_device`
 //!    then links the handle and keeps NO name copy — one authority,
@@ -60,17 +62,16 @@
 //! has a single `bus_type` instance per bus kind. The two-word ruling
 //! stands: `bus_register` = type registration, `bus_instance_add` =
 //! instance birth (difference documented in the P2 family).
-//! 5. Same-slot self-check: `find_device` / `find_driver` walk the bus's
-//!    own roster with a caller predicate and return a pinned handle
-//!    (Linux `pci_get_slot()` / `bus_find_device()` — search lives on the
-//!    bus, not in a global table). The walk deliberately continues past the
-//!    first match to COUNT duplicates: coordinate uniqueness becomes
-//!    gate-enforced only with the object move, so during the transition a
-//!    second match is a ghost worth naming — extra hits log one
-//!    `duplicate slot match: kept X, also Y` warning while the call still
-//!    returns the first. This is kbus's sole use of the `log` tool (same
-//!    allowed tier as kspin/klist); the planned global-lookup retirement
-//!    enters through these ports: locate the bus instance, then find.
+//! 5. Same-slot lookup: `find_device` / `find_driver` walk the bus's own
+//!    roster with a caller predicate and return the first pinned handle
+//!    that hits (Linux `pci_get_slot()` / `bus_find_device()` — search
+//!    lives on the bus, not in a global table). Coordinate uniqueness is
+//!    the publication gate's invariant; the find port does not restate or
+//!    police it. `register_device` enforces uniqueness at the admission
+//!    gate: a same-name late arrival self-removes (`Err(DuplicateName)`,
+//!    no detach — admission never completed); link order is the arbiter.
+//!    The planned global-lookup retirement enters through these ports:
+//!    locate the bus instance, then find.
 
 #![no_std]
 #![deny(missing_docs)]

@@ -2,11 +2,13 @@
 
 ## Scope
 
-The whole crate: `src/lib.rs` (module surface), `src/state.rs` (the
-first admitted member), and the host-lane test mounted through
-`ut-tests/`. Trust surface: this crate holds no I/O, no firmware
-input parsing, no locks, no FFI — its surface today is pure data
-vocabulary.
+The whole crate: `src/lib.rs` (module surface), `src/state.rs`
+(lifecycle vocabulary), `src/object.rs` (DeviceObject, field 1: name),
+and the tests in `ut-tests/` (mounted via crate-internal
+`cfg(unittest)` path_mod_test). Trust surface: this crate
+holds no I/O, no firmware input parsing, no locks, no FFI — its surface
+is pure data vocabulary. The name field is a moved-in String; no
+allocation occurs at read time (borrow only).
 
 ## Current posture
 

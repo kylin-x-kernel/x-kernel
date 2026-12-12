@@ -10,6 +10,7 @@ repository.workspace = true
 documentation.workspace = true
 
 [dependencies]
+unittest.workspace = true
 
 [lints]
 workspace = true
