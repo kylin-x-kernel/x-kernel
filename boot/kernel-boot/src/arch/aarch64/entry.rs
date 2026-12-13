@@ -366,23 +366,27 @@ pub(super) unsafe extern "C" fn __primary_switched(
         .unwrap_or_else(|| panic!("missing logical cpu id mapping for raw cpu id {cpu_mpidr:#x}"));
 
     let kernel_load_paddr = KIMAGE_VADDR - kimage_voffset;
+    let mut boot_info = BootInfo::new(BootProtocol::DeviceTree)
+        .with_memory_description_root(MemoryDescriptionRoot::DeviceTree)
+        .with_hardware_description_root(HardwareDescriptionRoot::DeviceTree)
+        .with_protocol_info_addr(dtb_paddr)
+        .with_kernel_load_paddr(kernel_load_paddr)
+        .with_phys_virt_offset(PAGE_OFFSET)
+        .with_dtb(dtb_paddr, kaddr_layout::p2v(dtb_paddr))
+        .with_boot_console_mmio(
+            kbuild_config::BOOT_CONSOLE_ADDR,
+            0x1000,
+            serial::BOOT_UART_BOOT_VADDR,
+        )
+        .with_cpu_id(logical_cpu_id)
+        .with_cpu_count(kcpu_id_map::nr_cpus());
+    if let Some((start, size)) = chosen_initrd(kaddr_layout::p2v(dtb_paddr)) {
+        boot_info = boot_info.with_ramdisk(start + PAGE_OFFSET, size);
+    }
     // SAFETY: primary boot CPU performs one-time initialization of the global
     // boot-info structure before handing control to the generic runtime.
     unsafe {
-        AARCH64_BOOT_INFO = BootInfo::new(BootProtocol::DeviceTree)
-            .with_memory_description_root(MemoryDescriptionRoot::DeviceTree)
-            .with_hardware_description_root(HardwareDescriptionRoot::DeviceTree)
-            .with_protocol_info_addr(dtb_paddr)
-            .with_kernel_load_paddr(kernel_load_paddr)
-            .with_phys_virt_offset(PAGE_OFFSET)
-            .with_dtb(dtb_paddr, kaddr_layout::p2v(dtb_paddr))
-            .with_boot_console_mmio(
-                kbuild_config::BOOT_CONSOLE_ADDR,
-                0x1000,
-                serial::BOOT_UART_BOOT_VADDR,
-            )
-            .with_cpu_id(logical_cpu_id)
-            .with_cpu_count(kcpu_id_map::nr_cpus());
+        AARCH64_BOOT_INFO = boot_info;
     }
     crate::bootln!(
         "entered primary switched cpu={} mpidr={:#x} dtb={:#x} kimage_voffset={:#x}",
@@ -396,6 +400,26 @@ pub(super) unsafe extern "C" fn __primary_switched(
     let boot_info_ptr = core::ptr::addr_of!(AARCH64_BOOT_INFO) as usize;
     crate::bootln!("handoff to kruntime boot_info={boot_info_ptr:#x}");
     crate::PrimaryKernelEntry::enter(boot_info_ptr)
+}
+
+/// Reads the initrd the boot loader (QEMU `-initrd`, U-Boot) described in
+/// `/chosen` as `linux,initrd-start` / `linux,initrd-end` (32- or 64-bit
+/// big-endian cells). Returns the physical start and the byte size.
+fn chosen_initrd(dtb_vaddr: usize) -> Option<(usize, usize)> {
+    fn cell(bytes: &[u8]) -> Option<usize> {
+        match bytes.len() {
+            4 => Some(u32::from_be_bytes(bytes.try_into().ok()?) as usize),
+            8 => Some(u64::from_be_bytes(bytes.try_into().ok()?) as usize),
+            _ => None,
+        }
+    }
+    // SAFETY: `dtb_vaddr` maps the firmware DTB validated during early boot;
+    // `LinuxFdt` only borrows it for the duration of this call.
+    let fdt = unsafe { rs_fdtree::LinuxFdt::from_ptr(dtb_vaddr as *const u8) }.ok()?;
+    let chosen = fdt.find_node("/chosen")?;
+    let start = cell(chosen.property("linux,initrd-start")?.value)?;
+    let end = cell(chosen.property("linux,initrd-end")?.value)?;
+    (end > start).then(|| (start, end - start))
 }
 
 /// Enable FP/SIMD by clearing traps in `CPACR_EL1`.

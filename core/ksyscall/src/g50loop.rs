@@ -146,6 +146,14 @@ const HIST_SAMPLE: usize = 8;
 /// control-flow syscalls that matter for the resume race (futex, rt_sigreturn,
 /// ioctl, clone, ...) recorded while leaving the render hot path untouched.
 fn hist_skip_syscall(sysno: u32) -> bool {
+    // Legacy syscalls that only exist on x86_64 (aarch64 has only the *p* forms).
+    #[cfg(target_arch = "x86_64")]
+    if matches!(
+        Sysno::new(sysno as usize),
+        Some(Sysno::epoll_wait | Sysno::poll)
+    ) {
+        return true;
+    }
     matches!(
         Sysno::new(sysno as usize),
         Some(
@@ -159,10 +167,8 @@ fn hist_skip_syscall(sysno: u32) -> bool {
                 | Sysno::sendmsg
                 | Sysno::recvfrom
                 | Sysno::sendto
-                | Sysno::epoll_wait
                 | Sysno::epoll_pwait
                 | Sysno::epoll_ctl
-                | Sysno::poll
                 | Sysno::ppoll
                 | Sysno::nanosleep
                 | Sysno::clock_nanosleep

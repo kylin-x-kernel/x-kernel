@@ -171,8 +171,13 @@ fn parse_send_cmsgs(
         Ok(CMsg::Rights { fds: files })
     })?;
     Ok(ParsedCmsgs {
+        // Linux `scm_fp_copy` attaches nothing for an `SCM_RIGHTS` with zero
+        // descriptors, so the receiver sees no control message at all. libbase
+        // `SendFileDescriptors` emits such a header for an empty fd vector, and
+        // its receiver aborts on a `cmsg_len` that carries no data.
         ancillary: msgs
             .into_iter()
+            .filter(|cmsg| !matches!(cmsg, CMsg::Rights { fds } if fds.is_empty()))
             .map(|cmsg| Arc::new(cmsg) as AncillaryData)
             .collect(),
         credentials,

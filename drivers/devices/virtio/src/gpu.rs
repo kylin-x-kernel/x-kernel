@@ -314,13 +314,23 @@ impl<H: Hal, T: Transport + Send, W: GpuHost> DisplayDevice for VirtIoGpuDev<H, 
         if resource.pitch == 0 {
             return Err(DriverError::InvalidInput);
         }
-        if resource.format != display::ScanoutFormat::Bgra8888 {
-            return Err(DriverError::InvalidInput);
-        }
+        let rgba = match resource.format {
+            display::ScanoutFormat::Bgra8888 => false,
+            display::ScanoutFormat::Rgba8888 => true,
+        };
         let mut inner = self.operation()?;
         inner
             .gpu
-            .resource_create_2d(resource.id, resource.width, resource.height)
+            // The host reads guest backing rows with `stride = width * 4`, so a
+            // padded framebuffer (gralloc aligns rows: pitch > width * 4) must
+            // be described with its padded row width; the scanout rectangle
+            // still names only the visible `width` columns.
+            .resource_create_2d_rgba(
+                resource.id,
+                resource.width.max(resource.pitch / 4),
+                resource.height,
+                rgba,
+            )
             .map_err(crate::as_driver_error)?;
         let range = window.range();
         let length = u32::try_from(range.end.as_usize() - range.start.as_usize())

@@ -2,7 +2,7 @@
 // Copyright 2025 KylinSoft Co., Ltd. <https://www.kylinos.cn/>
 // See LICENSES for license details.
 
-use alloc::{format, sync::Arc, vec::Vec};
+use alloc::{format, string::ToString, sync::Arc, vec::Vec};
 use core::{
     mem::{align_of, offset_of, size_of},
     sync::atomic::{AtomicU64, Ordering},
@@ -230,12 +230,14 @@ impl LoopDevice {
                 self.size_limit.store(0, Ordering::Relaxed);
                 let old_read_only = block_device.is_read_only();
                 block_device.set_disk_read_only(read_only)?;
+                let backing_path = file.path().absolute_path().ok().map(|p| p.to_string());
                 *backing = Some(file);
                 if block_device.set_capacity(capacity).is_err() {
                     *backing = None;
                     block_device.set_disk_read_only(old_read_only)?;
                     return Err(KError::InvalidInput);
                 }
+                fs_block::loopdev::set_loop_backing_file(block_device.disk().name(), backing_path);
                 block_device.disk().inc_diskseq();
             }
             LOOP_CLR_FD => {
@@ -248,6 +250,7 @@ impl LoopDevice {
                     .set_capacity(0)
                     .map_err(|_| KError::InvalidInput)?;
                 *backing = None;
+                fs_block::loopdev::set_loop_backing_file(block_device.disk().name(), None);
                 self.offset.store(0, Ordering::Relaxed);
                 self.size_limit.store(0, Ordering::Relaxed);
                 block_device.set_disk_read_only(false)?;

@@ -830,6 +830,9 @@ fn finish_fork_runtime(
         ProcessRuntimeConfig::default(),
         fs_namespaces.nsproxy,
     )?;
+    process_runtime
+        .resources()
+        .inherit_rlimits_from(parent.resources());
     process_runtime.set_oom_score_adj(parent.oom_score_adj());
     process_runtime.set_dumpable(parent.dumpable());
     process_runtime.set_heap_top(parent.heap_top());

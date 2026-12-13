@@ -48,11 +48,13 @@ pub enum Action {
     Trace,
     /// Log and allow.
     Log,
-    /// A `SECCOMP_RET_TRAP` request, or any value with no recognised action.
+    /// `SECCOMP_RET_TRAP`: skip the syscall and deliver `SIGSYS` (Android's
+    /// minijail log mode relies on catching it).
+    Trap,
+    /// Any value with no recognised action.
     ///
-    /// Linux delivers `SIGSYS` for `TRAP` and terminates the thread for an
-    /// unrecognised action, so this is treated as the most restrictive result
-    /// rather than being ignored.
+    /// Linux terminates the thread for an unrecognised action, so this is
+    /// treated as the most restrictive result rather than being ignored.
     Unknown,
 }
 
@@ -66,7 +68,7 @@ impl Action {
         match ret & SECCOMP_RET_ACTION_FULL {
             SECCOMP_RET_KILL_PROCESS => Action::KillProcess,
             SECCOMP_RET_KILL_THREAD => Action::KillThread,
-            SECCOMP_RET_TRAP => Action::Unknown,
+            SECCOMP_RET_TRAP => Action::Trap,
             SECCOMP_RET_ERRNO => Action::Errno(ret & SECCOMP_RET_DATA),
             SECCOMP_RET_USER_NOTIF => Action::UserNotif,
             SECCOMP_RET_TRACE => Action::Trace,
@@ -84,11 +86,12 @@ impl Action {
             Action::Unknown => 0,
             Action::KillProcess => 1,
             Action::KillThread => 2,
-            Action::Errno(_) => 3,
-            Action::UserNotif => 4,
-            Action::Trace => 5,
-            Action::Log => 6,
-            Action::Allow => 7,
+            Action::Trap => 3,
+            Action::Errno(_) => 4,
+            Action::UserNotif => 5,
+            Action::Trace => 6,
+            Action::Log => 7,
+            Action::Allow => 8,
         }
     }
 }
@@ -103,6 +106,7 @@ impl From<Action> for Decision {
             Action::UserNotif => Decision::UserNotif,
             Action::Trace => Decision::Trace,
             Action::Log => Decision::Allow,
+            Action::Trap => Decision::Trap,
             Action::Unknown => Decision::Unsupported,
         }
     }
@@ -125,6 +129,8 @@ pub enum Decision {
     UserNotif,
     /// A filter requested a tracer (not supported).
     Trace,
+    /// `SECCOMP_RET_TRAP`: skip the syscall and deliver a catchable `SIGSYS`.
+    Trap,
     /// The action constant is not recognized; the caller must fail closed.
     Unsupported,
 }

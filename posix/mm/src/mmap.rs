@@ -587,7 +587,7 @@ fn checked_align_up_4k(value: usize) -> KResult<usize> {
 ///
 /// Mapping admission errors propagate. Once installed, the mapping remains valid
 /// if prefaulting fails; later accesses use ordinary fault and SIGBUS semantics.
-pub fn sys_mmap(
+fn sys_mmap_impl(
     addr: usize,
     length: usize,
     prot: u32,
@@ -700,7 +700,7 @@ pub fn sys_mmap(
     })
 }
 
-pub fn sys_munmap(addr: usize, length: usize) -> KResult<isize> {
+fn sys_munmap_impl(addr: usize, length: usize) -> KResult<isize> {
     debug!("sys_munmap <= addr: {addr:#x}, length: {length:x}");
     let request = MunmapRequest::from_raw(addr, length)?;
     let process = current_user_process();
@@ -710,7 +710,7 @@ pub fn sys_munmap(addr: usize, length: usize) -> KResult<isize> {
     Ok(0)
 }
 
-pub fn sys_mprotect(addr: usize, length: usize, prot: u32) -> KResult<isize> {
+fn sys_mprotect_impl(addr: usize, length: usize, prot: u32) -> KResult<isize> {
     // TODO: implement PROT_GROWSUP & PROT_GROWSDOWN
     let request = MprotectRequest::from_raw(addr, length, prot)?;
     debug!(
@@ -736,7 +736,7 @@ bitflags::bitflags! {
     }
 }
 
-pub fn sys_mremap(
+fn sys_mremap_impl(
     addr: usize,
     old_size: usize,
     new_size: usize,
@@ -869,7 +869,7 @@ pub fn sys_mremap(
     })
 }
 
-pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> KResult<isize> {
+fn sys_madvise_impl(addr: usize, length: usize, advice: i32) -> KResult<isize> {
     debug!("sys_madvise <= addr: {addr:#x}, length: {length:x}, advice: {advice:#x}");
 
     let Some(request) = MadviseRequest::from_raw(addr, length, advice)? else {
@@ -937,3 +937,97 @@ pub fn sys_munlockall() -> KResult<isize> {
 }
 
 unittest::path_mod_test!(tests, "../ut-tests/mmap.rs");
+
+/// Bring-up diagnostic: `xkernel.vmatrace=<lo>-<hi>` (hex) logs every mapping
+/// syscall whose range or result touches `[lo, hi)`, to find which operation
+/// drops an inherited VMA in a forked child.
+fn vmatrace_range() -> Option<(usize, usize)> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static LO: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static HI: AtomicUsize = AtomicUsize::new(0);
+    if LO.load(Ordering::Relaxed) == usize::MAX {
+        let (mut lo, mut hi) = (0usize, 0usize);
+        for arg in khal::firmware::cmdline()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+        {
+            if let Some(v) = arg.strip_prefix("xkernel.vmatrace=")
+                && let Some((a, b)) = v.split_once('-')
+            {
+                lo = usize::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or(0);
+                hi = usize::from_str_radix(b.trim_start_matches("0x"), 16).unwrap_or(0);
+            }
+        }
+        HI.store(hi, Ordering::Relaxed);
+        LO.store(lo, Ordering::Relaxed);
+    }
+    let (lo, hi) = (LO.load(Ordering::Relaxed), HI.load(Ordering::Relaxed));
+    (hi > lo).then_some((lo, hi))
+}
+
+fn vmatrace(op: &str, addr: usize, len: usize, arg: usize, result: &KResult<isize>) {
+    let Some((lo, hi)) = vmatrace_range() else {
+        return;
+    };
+    let touches = |a: usize, l: usize| a < hi && a.saturating_add(l) > lo;
+    let res_addr = match result {
+        Ok(v) if *v > 0 => *v as usize,
+        _ => 0,
+    };
+    if touches(addr, len.max(1)) || (res_addr != 0 && touches(res_addr, len.max(1))) {
+        let process = current_user_process();
+        warn!(
+            "VMATRACE pid={} {op} addr={addr:#x} len={len:#x} arg={arg:#x} -> {result:x?}",
+            process.pid()
+        );
+    }
+}
+
+pub fn sys_mmap(
+    addr: usize,
+    length: usize,
+    prot: u32,
+    flags: u32,
+    fd: i32,
+    offset: __kernel_off_t,
+) -> KResult<isize> {
+    let r = sys_mmap_impl(addr, length, prot, flags, fd, offset);
+    vmatrace(
+        "mmap",
+        addr,
+        length,
+        ((flags as usize) << 8) | prot as usize,
+        &r,
+    );
+    r
+}
+
+pub fn sys_munmap(addr: usize, length: usize) -> KResult<isize> {
+    let r = sys_munmap_impl(addr, length);
+    vmatrace("munmap", addr, length, 0, &r);
+    r
+}
+
+pub fn sys_mprotect(addr: usize, length: usize, prot: u32) -> KResult<isize> {
+    let r = sys_mprotect_impl(addr, length, prot);
+    vmatrace("mprotect", addr, length, prot as usize, &r);
+    r
+}
+
+pub fn sys_mremap(
+    addr: usize,
+    old_size: usize,
+    new_size: usize,
+    flags: u32,
+    new_addr: usize,
+) -> KResult<isize> {
+    let r = sys_mremap_impl(addr, old_size, new_size, flags, new_addr);
+    vmatrace("mremap", addr, old_size.max(new_size), new_addr, &r);
+    r
+}
+
+pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> KResult<isize> {
+    let r = sys_madvise_impl(addr, length, advice);
+    vmatrace("madvise", addr, length, advice as usize, &r);
+    r
+}

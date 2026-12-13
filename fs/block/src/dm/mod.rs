@@ -82,6 +82,8 @@ pub struct DmInfo {
     pub device: Arc<BlockDevice>,
     /// Device-mapper minor under [`DM_MAJOR`].
     pub minor: u32,
+    /// Block device names the table reads from (`/sys/block/dm-<minor>/slaves`).
+    pub slaves: Vec<String>,
 }
 
 impl DmInfo {
@@ -125,9 +127,16 @@ pub struct DmTable {
     /// `(logical_start_byte, target)` pairs, sorted by start, contiguous.
     targets: Vec<(u64, Arc<dyn DmTarget>)>,
     len: u64,
+    /// Block device names the targets read from (Linux `slaves/`).
+    slaves: Vec<String>,
 }
 
 impl DmTable {
+    /// Records the block devices the targets read from, for sysfs `slaves/`.
+    pub fn set_slaves(&mut self, slaves: Vec<String>) {
+        self.slaves = slaves;
+    }
+
     /// Builds a table from `(start_byte, target)` pairs.
     ///
     /// # Errors
@@ -151,6 +160,7 @@ impl DmTable {
         Ok(Self {
             targets,
             len: cursor,
+            slaves: Vec::new(),
         })
     }
 
@@ -321,6 +331,7 @@ pub fn add_dm_device_with_uuid(
     }
     let minor = NEXT_MINOR.fetch_add(1, Ordering::Relaxed);
     let disk_name = alloc::format!("dm-{minor}");
+    let slaves = table.slaves.clone();
     let disk = Gendisk::alloc(
         disk_name.clone(),
         DM_MAJOR,
@@ -339,6 +350,7 @@ pub fn add_dm_device_with_uuid(
                 uuid: uuid.clone(),
                 device: device.clone(),
                 minor,
+                slaves,
             },
         );
     }

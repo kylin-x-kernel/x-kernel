@@ -99,6 +99,7 @@ fn copy_user_pages(
     whole_first: bool,
     mut copy_fn: impl FnMut(usize, usize) -> usize,
 ) -> MemResult {
+    let start = kaddr_layout::untag_user_addr(start);
     check_access(start, len)?;
     let mut offset = 0;
     let mut fault_attempts = 0;
@@ -147,6 +148,7 @@ unittest::path_mod_test!(copy_tests, "../ut-tests/copy_tests.rs");
 /// Briefly checks if the given memory region is valid user memory.
 pub fn check_access(start: usize, len: usize) -> MemResult {
     const USER_SPACE_END: usize = USER_SPACE_BASE + USER_SPACE_SIZE;
+    let start = kaddr_layout::untag_user_addr(start);
     let is_accessible =
         (USER_SPACE_BASE..USER_SPACE_END).contains(&start) && (USER_SPACE_END - start) >= len;
     if unlikely(!is_accessible) {
@@ -218,6 +220,7 @@ fn atomic_load_u32_inner(addr: usize, resolve_faults: bool) -> MemResult<u32> {
     if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
         return Err(MemError::InvalidAddr);
     }
+    let addr = kaddr_layout::untag_user_addr(addr);
     check_access(addr, core::mem::size_of::<u32>())?;
 
     let mut observed = 0u32;
@@ -293,6 +296,7 @@ pub fn fault_in_user_writeable(addr: usize) -> MemResult<()> {
     if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
         return Err(MemError::InvalidAddr);
     }
+    let addr = kaddr_layout::untag_user_addr(addr);
     check_access(addr, core::mem::size_of::<u32>())?;
 
     let curr = current();
@@ -317,6 +321,7 @@ fn atomic_cmpxchg_u32_inner(addr: usize, old: u32, new: u32) -> MemResult<(bool,
     if !addr.is_multiple_of(core::mem::align_of::<u32>()) {
         return Err(MemError::InvalidAddr);
     }
+    let addr = kaddr_layout::untag_user_addr(addr);
     check_access(addr, core::mem::size_of::<u32>())?;
 
     let mut observed = 0u32;

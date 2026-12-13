@@ -16,7 +16,7 @@
 //! devfs projects it as `/dev/<name>` through the block inventory subscriber,
 //! so `get_tree_bdev` can resolve the mount source.
 
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use block::{
@@ -34,6 +34,34 @@ const EXTENT_MAJOR: u32 = 259;
 const SECTOR: u64 = 512;
 
 static NEXT_MINOR: AtomicU32 = AtomicU32::new(0);
+
+ksync::static_lock! {
+    /// Backing file path of each bound `/dev/loopN`, keyed by disk name.
+    static LOOP_BACKING_FILES: ksync::Mutex<BTreeMap<String, String>> =
+        ksync::Mutex::new(BTreeMap::new());
+}
+
+/// Records (or clears, with `None`) the backing file of a loop disk.
+///
+/// The loop driver lives in devfs; sysfs projects the path as
+/// `/sys/block/<disk>/loop/backing_file`, which apexd reads to map an APEX
+/// mount back to its package file when it rebuilds its database from mounts.
+pub fn set_loop_backing_file(disk_name: &str, path: Option<String>) {
+    let mut files = LOOP_BACKING_FILES.lock();
+    match path {
+        Some(path) => {
+            files.insert(String::from(disk_name), path);
+        }
+        None => {
+            files.remove(disk_name);
+        }
+    }
+}
+
+/// Returns the backing file path of a bound loop disk.
+pub fn loop_backing_file(disk_name: &str) -> Option<String> {
+    LOOP_BACKING_FILES.lock().get(disk_name).cloned()
+}
 
 /// A read-only byte backing for an extent-mapped block device.
 ///
@@ -56,6 +84,14 @@ pub trait LoopBacking: Send + Sync {
     /// store fails. The adapter clamps reads to the backing length and
     /// zero-fills the tail, so a short read is not expected here.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> KResult<()>;
+
+    /// Block device name of the backing, when it is a published disk.
+    ///
+    /// Device-mapper projects these as `/sys/block/dm-<minor>/slaves/<name>`;
+    /// apexd walks that link to the loop device backing an APEX mount.
+    fn block_device_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Read-only block device over a [`LoopBacking`] byte device.

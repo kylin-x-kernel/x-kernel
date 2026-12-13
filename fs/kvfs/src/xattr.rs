@@ -215,8 +215,30 @@ fn check_xattr_permission(
 
     let name = name.as_bytes();
 
+    // POSIX ACLs are stored but not yet enforced by KVFS permission checks.
+    // Rejecting them (a kernel without `CONFIG_EXT4_FS_POSIX_ACL`) breaks
+    // Android: vold's `SetDefaultAcl` on /data/media/<user> fails, user
+    // storage preparation aborts, and PackageManager then destroys every
+    // app's data directory. Linux `posix_acl_xattr_set` requires the inode
+    // owner or `CAP_FOWNER` for writes.
     if is_posix_acl_name(name) {
-        return Err(VfsError::OperationNotSupported);
+        if matches!(access, XattrAccess::Write) {
+            let metadata = inode.metadata();
+            if cred.fsuid() != metadata.uid
+                && !crate::permission::capable_wrt_inode_uidgid(
+                    cred,
+                    &inode
+                        .super_block()
+                        .map(|super_block| super_block.user_ns())
+                        .unwrap_or_else(|_| kcred::initial_user_namespace()),
+                    &metadata,
+                    kcred::CAP_FOWNER,
+                )
+            {
+                return Err(VfsError::OperationNotPermitted);
+            }
+        }
+        return Ok(());
     }
 
     // Linux delegates security.* authorization to LSM hooks. Until KVFS has
@@ -244,7 +266,7 @@ fn check_xattr_permission(
 
     // Linux leaves the remaining system.* authorization to the filesystem
     // instead of applying generic inode DAC here. POSIX ACL names were
-    // rejected above because this VFS does not enforce or mask them yet.
+    // handled above.
     if name.starts_with(SYSTEM_PREFIX) {
         return Ok(());
     }
@@ -312,6 +334,10 @@ impl Path {
     pub fn get_xattr(&self, name: &XattrName, cred: &Cred) -> VfsResult<Vec<u8>> {
         let inode = self.inode();
         check_xattr_permission(&inode, name, XattrAccess::Read, cred)?;
+        if is_posix_acl_name(name.as_bytes()) {
+            // POSIX ACLs are accepted but not stored (see `set_xattr`).
+            return Err(VfsError::from(LinuxError::ENODATA));
+        }
         let value = read_xattr_with_initial_label(&inode, self.dentry(), name)?;
         if name.as_bytes() == SECURITY_SELINUX_XATTR {
             crate::security::note_selinux_label(inode.inode(), Some(&value));
@@ -348,6 +374,14 @@ impl Path {
         let _inode_guard = inode.lock_inode_exclusive();
         let _data_guard = inode.lock_data();
         check_xattr_permission(&inode, name, XattrAccess::Write, cred)?;
+        if is_posix_acl_name(name.as_bytes()) {
+            // Bring-up: POSIX ACLs are accepted (owner/CAP_FOWNER checked
+            // above) but neither stored nor enforced. ext4 keeps ACLs in its
+            // own on-disk format, so storing the wire blob raw would write
+            // data Linux cannot read; dropping it keeps the image clean while
+            // letting vold's `SetDefaultAcl` succeed.
+            return Ok(());
+        }
         // A file-capability attribute that does not decode is rejected here, so
         // the exec path never has to distinguish "no capabilities" from
         // "corrupt capabilities" once the value is stored.
@@ -383,6 +417,9 @@ impl Path {
         let _inode_guard = inode.lock_inode_exclusive();
         let _data_guard = inode.lock_data();
         check_xattr_permission(&inode, name, XattrAccess::Write, cred)?;
+        if is_posix_acl_name(name.as_bytes()) {
+            return Err(VfsError::from(LinuxError::ENODATA));
+        }
         let observed = inode.file_capability_snapshot();
         let result = inode.remove_xattr(self.dentry(), name);
         if result.is_ok() && name.as_bytes() == kcred::SECURITY_CAPABILITY_XATTR.as_bytes() {

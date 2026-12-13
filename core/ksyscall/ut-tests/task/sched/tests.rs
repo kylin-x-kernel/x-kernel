@@ -112,6 +112,7 @@ fn scheduler_owner_must_contain_target_permitted_capabilities() {
             &target,
             NiceValue::DEFAULT,
             NiceValue::new_clamped(1),
+            0,
         ),
         Err(KError::OperationNotPermitted)
     );
@@ -132,6 +133,7 @@ fn effective_cap_sys_nice_allows_scheduling_privileged_target() {
             &target,
             NiceValue::DEFAULT,
             NiceValue::new_clamped(1),
+            0,
         )
         .is_ok()
     );
@@ -148,6 +150,7 @@ fn setpriority_reports_nice_limit_before_capability_subset() {
             &target,
             NiceValue::new_clamped(5),
             NiceValue::DEFAULT,
+            0,
         ),
         Err(KError::PermissionDenied)
     );
@@ -167,6 +170,7 @@ fn setpriority_requires_matching_effective_uid() {
             &target,
             NiceValue::DEFAULT,
             NiceValue::new_clamped(1),
+            0,
         )
         .is_ok()
     );
@@ -176,6 +180,7 @@ fn setpriority_requires_matching_effective_uid() {
             &target,
             NiceValue::DEFAULT,
             NiceValue::new_clamped(1),
+            0,
         )
         .is_ok()
     );
@@ -185,6 +190,7 @@ fn setpriority_requires_matching_effective_uid() {
             &target,
             NiceValue::DEFAULT,
             NiceValue::new_clamped(1),
+            0,
         ),
         Err(KError::OperationNotPermitted)
     );
@@ -200,6 +206,7 @@ fn setpriority_raise_requires_privilege() {
             &target,
             NiceValue::new_clamped(5),
             NiceValue::DEFAULT,
+            0,
         ),
         Err(KError::PermissionDenied)
     );
@@ -209,7 +216,27 @@ fn setpriority_raise_requires_privilege() {
             &target,
             NiceValue::new_clamped(5),
             NiceValue::DEFAULT,
+            0,
         )
         .is_ok()
+    );
+}
+
+#[def_test]
+fn setpriority_rlimit_nice_allows_unprivileged_raise() {
+    // Linux `can_nice`: lowering nice to N needs `20 - N <= RLIMIT_NICE`
+    // without CAP_SYS_NICE. Android's init sets `setrlimit nice 40 40`.
+    let caller = Cred::new(1000, 1);
+    let target = Cred::new(1000, 1);
+    let raise = NiceValue::new_clamped(-8);
+
+    assert!(check_setpriority_permission(&caller, &target, NiceValue::DEFAULT, raise, 40).is_ok());
+    assert_eq!(
+        check_setpriority_permission(&caller, &target, NiceValue::DEFAULT, raise, 0),
+        Err(KError::PermissionDenied)
+    );
+    assert_eq!(
+        check_setpriority_permission(&caller, &target, NiceValue::DEFAULT, raise, 20),
+        Err(KError::PermissionDenied)
     );
 }

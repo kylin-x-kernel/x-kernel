@@ -610,7 +610,8 @@ impl ProcFdLink {
 
     fn display_target(&self) -> VfsResult<String> {
         let task = self.task.upgrade().ok_or(VfsError::NotFound)?;
-        task.as_thread()
+        let file = task
+            .as_thread()
             .files()
             .snapshot_fd(self.fd as _)
             .map_err(|err| {
@@ -619,9 +620,8 @@ impl ProcFdLink {
                 } else {
                     err
                 }
-            })?
-            .path()
-            .display_path()
+            })?;
+        reader_display_path(file.path())
     }
 
     fn target_len(&self) -> VfsResult<u64> {
@@ -777,10 +777,7 @@ impl ProcExeLink {
         let Some(file) = process.exe_file().ok().flatten() else {
             return process.exe_path();
         };
-        file.path()
-            .absolute_path()
-            .map(|path| path.to_string())
-            .or_else(|_| process.exe_path())
+        reader_display_path(file.path()).or_else(|_| process.exe_path())
     }
 
     /// Returns the symlink's reported size.
@@ -892,9 +889,23 @@ fn proc_exe_link_child(
 struct ProcRootLink {
     node: SimpleFsNode,
     task: WeakKtaskRef,
+    /// `false` = `/proc/<pid>/root`, `true` = `/proc/<pid>/cwd`.
+    cwd: bool,
 }
 
 impl ProcRootLink {
+    fn new_cwd(fs: Arc<SimpleFs>, task: WeakKtaskRef) -> Arc<Self> {
+        Arc::new(Self {
+            node: SimpleFsNode::new(
+                fs,
+                NodeType::Symlink,
+                NodePermission::from_bits_truncate(0o777),
+            ),
+            task,
+            cwd: true,
+        })
+    }
+
     fn new(fs: Arc<SimpleFs>, task: WeakKtaskRef) -> Arc<Self> {
         Arc::new(Self {
             node: SimpleFsNode::new(
@@ -903,6 +914,7 @@ impl ProcRootLink {
                 NodePermission::from_bits_truncate(0o777),
             ),
             task,
+            cwd: false,
         })
     }
 
@@ -924,7 +936,12 @@ impl ProcRootLink {
         let task = self.task.upgrade().ok_or(VfsError::NotFound)?;
         let process = task.as_thread().process();
         let fs_context = process.fs_context().map_err(|_| VfsError::NotFound)?;
-        Ok(fs_context.lock().root().clone())
+        let fs = fs_context.lock();
+        Ok(if self.cwd {
+            fs.pwd().clone()
+        } else {
+            fs.root().clone()
+        })
     }
 
     fn target_len(&self) -> VfsResult<u64> {
@@ -959,6 +976,39 @@ impl InodeOperations for ProcRootLink {
     }
 }
 
+/// Renders `path` the way Linux `d_path` does for the *reading* task: relative
+/// to the reader's root (`current->fs->root`), so a process inside `chroot(2)`
+/// / after `switch_root` sees `/dev/block/vda8` rather than the global
+/// `/first_stage_ramdisk/dev/block/vda8`. bionic `realpath(3)` resolves via
+/// `readlink(/proc/self/fd/N)` and fails with `ENOENT` on the global form.
+/// Synthetic names (`pipe:[N]`, `anon_inode:…`) are returned unchanged; a path
+/// outside the reader's root keeps its namespace-absolute rendering.
+fn reader_display_path(path: &kvfs::Path) -> VfsResult<String> {
+    let absolute = path.absolute_path()?.to_string();
+    if !absolute.starts_with('/') {
+        return Ok(absolute);
+    }
+    let Ok(fs) = kprocess::current_user_process().fs_context() else {
+        return Ok(absolute);
+    };
+    let root = fs.lock().root().clone();
+    Ok(match path.render_from(&root)? {
+        kvfs::RenderedPath::Reachable(rendered) => rendered.to_string(),
+        kvfs::RenderedPath::Unreachable(_) => {
+            // Mount-tree reachability can miss after `MS_MOVE` onto the
+            // caller's root (Android's double switch_root). Both renderings
+            // share the same mount locations, so a textual prefix of the
+            // root's own rendering still identifies "below the root".
+            let root_abs = root.absolute_path()?.to_string();
+            match absolute.strip_prefix(root_abs.as_str()) {
+                Some(rest) if root_abs != "/" && rest.starts_with('/') => rest.to_string(),
+                Some("") if root_abs != "/" => "/".to_string(),
+                _ => absolute,
+            }
+        }
+    })
+}
+
 impl InodeSymlinkOperations for ProcRootLink {
     fn get_link(
         &self,
@@ -966,7 +1016,7 @@ impl InodeSymlinkOperations for ProcRootLink {
         _inode: &kvfs::VfsInode,
         _done: &mut kvfs::DelayedCall,
     ) -> VfsResult<String> {
-        self.target_path()?.display_path()
+        reader_display_path(&self.target_path()?)
     }
 }
 
@@ -976,7 +1026,7 @@ impl FileOperations for ProcRootLink {
     }
 
     fn read(&self, _file: &VfsFile, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let target = self.target_path()?.display_path()?;
+        let target = reader_display_path(&self.target_path()?)?;
         let data = target.as_bytes();
         if offset >= data.len() as u64 {
             return Ok(0);
@@ -994,7 +1044,7 @@ impl FileOperations for ProcRootLink {
 
 impl MagicLinkOps for ProcRootLink {
     fn readlink_display(&self) -> VfsResult<String> {
-        self.target_path()?.display_path()
+        reader_display_path(&self.target_path()?)
     }
 
     fn follow(&self, _intent: LookupIntent, flags: LookupFlags) -> VfsResult<ResolvedObject> {
@@ -1572,6 +1622,7 @@ impl SimpleDirOps for ThreadDir {
                 "cmdline",
                 "comm",
                 "exe",
+                "cwd",
                 "root",
                 "fd",
                 "fdinfo",
@@ -1877,6 +1928,9 @@ impl SimpleDirOps for ThreadDir {
             ),
             "exe" => proc_exe_link_child(lookup, name, ProcExeLink::new(fs.clone(), task_weak)),
             "root" => proc_root_link_child(lookup, name, ProcRootLink::new(fs.clone(), task_weak)),
+            "cwd" => {
+                proc_root_link_child(lookup, name, ProcRootLink::new_cwd(fs.clone(), task_weak))
+            }
             "wchan" => lookup.file(name, super::diag::wchan_file(fs.clone(), task_weak)),
             "stack" => lookup.file(name, super::diag::stack_file(fs.clone(), task_weak)),
             "syscall" => lookup.file(name, super::diag::syscall_file(fs.clone(), task_weak)),

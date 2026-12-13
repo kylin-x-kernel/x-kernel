@@ -51,7 +51,7 @@ pub(super) fn check_page_fault(iss: u64) -> bool {
 
 /// Dispatches a page fault and panics if unhandled.
 fn handle_page_fault(tf: &mut ExceptionContext, access_flags: PageFaultFlags) {
-    let vaddr = va!(FAR_EL1.get() as usize);
+    let vaddr = va!(untag_user_far(FAR_EL1.get() as usize));
     if handle_trap!(PAGE_FAULT, vaddr, access_flags) {
         return;
     }
@@ -259,4 +259,16 @@ fn use_nmi_path(tf: &ExceptionContext) -> bool {
         return true;
     }
     false
+}
+
+/// Strips a Top-Byte-Ignore tag from a user-half fault address (`TCR_EL1.TBI0`
+/// is set, so `FAR_EL1` may carry the tag bits 63:56 of a tagged pointer).
+/// Kernel-half addresses (bit 55 set) are returned unchanged.
+#[inline(always)]
+pub(super) const fn untag_user_far(far: usize) -> usize {
+    if far & (1 << 55) == 0 {
+        far & ((1 << 56) - 1)
+    } else {
+        far
+    }
 }

@@ -30,7 +30,7 @@ pub fn sys_fchown(fd: i32, uid: i32, gid: i32) -> KResult<isize> {
 }
 
 /// Changes file ownership relative to a directory file descriptor.
-pub fn sys_fchownat(
+fn sys_fchownat_impl(
     dirfd: i32,
     path: UserConstPtr<c_char>,
     uid: i32,
@@ -62,7 +62,7 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> KResult<isize> {
 }
 
 /// Changes file permissions relative to a directory file descriptor.
-pub fn sys_fchmodat(
+fn sys_fchmodat_impl(
     dirfd: i32,
     path: UserConstPtr<c_char>,
     mode: u32,
@@ -161,3 +161,26 @@ pub fn sys_utimensat(
 }
 
 unittest::path_mod_test!(times_tests, "../ut-tests/times.rs");
+
+pub fn sys_fchmodat(
+    dirfd: i32,
+    path: UserConstPtr<c_char>,
+    mode: u32,
+    flags: u32,
+) -> KResult<isize> {
+    let result = sys_fchmodat_impl(dirfd, path, mode, flags);
+    crate::pathtrace::trace("fchmodat", dirfd, path, u64::from(mode), &result);
+    result
+}
+
+pub fn sys_fchownat(
+    dirfd: i32,
+    path: UserConstPtr<c_char>,
+    uid: i32,
+    gid: i32,
+    flags: u32,
+) -> KResult<isize> {
+    let result = sys_fchownat_impl(dirfd, path, uid, gid, flags);
+    crate::pathtrace::trace("fchownat", dirfd, path, uid as u64, &result);
+    result
+}

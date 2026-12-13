@@ -40,6 +40,17 @@ impl ProcessResources {
     }
 
     /// Returns the current RLIMIT_NOFILE soft cap.
+    /// Copies every resource limit from `parent`, as Linux `fork` does
+    /// (`copy_signal` duplicates `signal->rlim`): limits set by init, such as
+    /// Android's `setrlimit nice 40 40`, must reach every descendant.
+    pub fn inherit_rlimits_from(&self, parent: &Self) {
+        let source = parent.rlimits.read();
+        let mut target = self.rlimits.write();
+        for resource in 0..RLIM_NLIMITS {
+            target[resource] = source[resource];
+        }
+    }
+
     pub fn max_nofile(&self) -> u64 {
         self.rlimits.read()[RLIMIT_NOFILE].current
     }

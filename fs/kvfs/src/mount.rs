@@ -266,6 +266,7 @@ impl MntNamespace {
         requested_superblock_flags: Option<SuperBlockFlags>,
     ) -> VfsResult<Arc<Mount>> {
         let mut mounts = self.mounts.lock();
+        Self::adopt_propagated(&mut mounts, mountpoint.mount());
         Self::require_mount(&mounts, mountpoint.mount())?;
         let mount = mountpoint.mount_filesystem_with_requested_superblock_flags(
             fs,
@@ -388,6 +389,8 @@ impl MntNamespace {
     /// source mount's per-mount flags.
     pub fn attach_bind(&self, source: &Path, mountpoint: &Path) -> VfsResult<Arc<Mount>> {
         let mut mounts = self.mounts.lock();
+        Self::adopt_propagated(&mut mounts, source.mount());
+        Self::adopt_propagated(&mut mounts, mountpoint.mount());
         Self::require_mount(&mounts, source.mount())?;
         Self::require_mount(&mounts, mountpoint.mount())?;
         let mount = mountpoint.mount_bind(source)?;
@@ -404,6 +407,8 @@ impl MntNamespace {
     /// map resolve a child's parent as it is processed.
     pub fn attach_bind_recursive(&self, source: &Path, mountpoint: &Path) -> VfsResult<Arc<Mount>> {
         let mut mounts = self.mounts.lock();
+        Self::adopt_propagated(&mut mounts, source.mount());
+        Self::adopt_propagated(&mut mounts, mountpoint.mount());
         Self::require_mount(&mounts, source.mount())?;
         Self::require_mount(&mounts, mountpoint.mount())?;
         let new_root = mountpoint.mount_bind(source)?;
@@ -666,6 +671,7 @@ impl MntNamespace {
         Self::registered_mount_at(&mounts, target)?;
         for mount in target.mount().collect_subtree() {
             mount.unlink_peers();
+            mount.set_slave(false);
         }
         Ok(())
     }
@@ -686,6 +692,7 @@ impl MntNamespace {
         Self::registered_mount_at(&mounts, target)?;
         for mount in target.mount().collect_subtree() {
             mount.establish_propagation();
+            mount.set_slave(true);
         }
         Ok(())
     }
@@ -707,6 +714,7 @@ impl MntNamespace {
         Self::registered_mount_at(&mounts, target)?;
         for mount in target.mount().collect_subtree() {
             mount.establish_propagation();
+            mount.set_slave(false);
         }
         Ok(())
     }
@@ -774,12 +782,42 @@ impl MntNamespace {
         }
     }
 
-    fn require_mount(mounts: &HashMap<u64, Arc<Mount>>, mount: &Arc<Mount>) -> VfsResult<()> {
+    /// Registers a mount that path lookup reached in this namespace but that
+    /// was attached while the caller sat in another namespace.
+    ///
+    /// Bring-up approximation of Linux shared-subtree propagation, which KVFS
+    /// lacks: Android init mounts `/data` and friends in one of its two mount
+    /// namespaces (bootstrap/default) and relies on `MS_SHARED` propagation to
+    /// make them first-class mounts in the other. Without this, every bind or
+    /// mount whose source or target lives on such a mount fails with EINVAL
+    /// (`mount none /data/data /data/user/0 bind rec`). Only mounts with no
+    /// registry entry are adopted; an id registered to a different mount is
+    /// still rejected by [`Self::require_mount`].
+    fn adopt_propagated(mounts: &mut HashMap<u64, Arc<Mount>>, mount: &Arc<Mount>) {
         mounts
-            .get(&mount.mount_id())
-            .is_some_and(|registered| Arc::ptr_eq(registered, mount))
-            .then_some(())
-            .ok_or(VfsError::InvalidInput)
+            .entry(mount.mount_id())
+            .or_insert_with(|| mount.clone());
+    }
+
+    fn require_mount(mounts: &HashMap<u64, Arc<Mount>>, mount: &Arc<Mount>) -> VfsResult<()> {
+        let registered = mounts.get(&mount.mount_id());
+        if registered.is_some_and(|registered| Arc::ptr_eq(registered, mount)) {
+            return Ok(());
+        }
+        // Bring-up diagnostic: Android's `/data` bind mounts fail here.
+        log::warn!(
+            "kvfs: require_mount miss: id={} registered_id={} same_arc={} ns_mounts={} root={:?}",
+            mount.mount_id(),
+            registered.is_some(),
+            registered.is_some_and(|r| Arc::ptr_eq(r, mount)),
+            mounts.len(),
+            mount
+                .root_path()
+                .absolute_path()
+                .ok()
+                .map(|p| alloc::format!("{p}")),
+        );
+        Err(VfsError::InvalidInput)
     }
 
     /// Returns whether a mount other than `path`'s own is attached at or below
@@ -1021,6 +1059,12 @@ pub struct Mount {
     /// `copy_tree` records the master so a later `MS_SLAVE`/`MS_SHARED` can
     /// attach this mount to the source's propagation group.
     mnt_master: Mutex<Weak<Self>>,
+    /// `MS_SLAVE`: this mount receives mount events from its peer group but
+    /// never propagates its own (Linux one-way master -> slave propagation).
+    /// Android's zygote marks every app namespace slave before mounting the
+    /// per-app data isolation tmpfs; propagating those back would hide every
+    /// later app's data directories.
+    mnt_is_slave: core::sync::atomic::AtomicBool,
 }
 
 impl Mount {
@@ -1056,11 +1100,15 @@ impl Mount {
             covers: Mutex::default(),
             mnt_devname: devname.map(|s| s.to_string()),
             mnt_peers: Mutex::default(),
+            mnt_is_slave: core::sync::atomic::AtomicBool::new(false),
             mnt_master: Mutex::default(),
         }))
     }
 
     fn clone_mnt(source: &Path) -> Self {
+        // Linux `clone_mnt`: a copy of a slave mount is itself a slave of the
+        // same master (`CL_SLAVE`), never a peer that sends events back.
+        let is_slave = source.mount().mnt_is_slave.load(Ordering::Acquire);
         Self {
             mnt: VfsMount::clone_from_path(source),
             mnt_location: Mutex::default(),
@@ -1069,6 +1117,7 @@ impl Mount {
             covers: Mutex::default(),
             mnt_devname: source.mount().mnt_devname.clone(),
             mnt_peers: Mutex::default(),
+            mnt_is_slave: core::sync::atomic::AtomicBool::new(is_slave),
             mnt_master: Mutex::default(),
         }
     }
@@ -1312,6 +1361,10 @@ impl Mount {
         }
     }
 
+    fn set_slave(&self, slave: bool) {
+        self.mnt_is_slave.store(slave, Ordering::Release);
+    }
+
     /// Removes this mount from every peer group (make-private).
     fn unlink_peers(self: &Arc<Self>) {
         let peers: Vec<Arc<Self>> = self
@@ -1332,6 +1385,10 @@ impl Mount {
     /// is shared (bring-up model); each peer indexes it under the mountpoint
     /// dentry key, which is identical across namespace clones.
     fn propagate_child_mount(self: &Arc<Self>, mountpoint: &Dentry, child: &Arc<Self>) {
+        // A slave keeps its own mounts private (one-way propagation).
+        if self.mnt_is_slave.load(Ordering::Acquire) {
+            return;
+        }
         let peers: Vec<Arc<Self>> = self
             .mnt_peers
             .lock()
@@ -1669,14 +1726,12 @@ impl Path {
             let Some(mountpoint) = current.mnt.location() else {
                 return Ok((root.is_none(), components));
             };
-            if root.is_some_and(|root| mountpoint.ptr_eq(root)) {
-                return Ok((true, components));
-            }
-            components.push(mountpoint.name());
-            let Some(parent) = mountpoint.parent() else {
-                return Ok((root.is_none(), components));
-            };
-            current = parent;
+            // Continue from the mountpoint itself (Linux `prepend_path`): the
+            // mountpoint may be the root of another mount (a bind mount of a
+            // directory onto itself, or a mount moved onto `/`), whose root
+            // dentry name is not a path component — the loop top then hops to
+            // that mount's own location instead of pushing the name.
+            current = mountpoint;
         }
     }
 

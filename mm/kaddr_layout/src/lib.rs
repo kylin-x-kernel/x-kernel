@@ -237,3 +237,19 @@ cfg_select! {
         compile_error!("`v2p` is only supported on the current 64-bit kernel architectures");
     }
 }
+
+/// Strips an AArch64 Top-Byte-Ignore tag from a user virtual address.
+///
+/// Android arm64 userspace tags heap pointers in bits 63:56 (tagged-address
+/// ABI, `PR_SET_TAGGED_ADDR_CTRL`). With `TCR_EL1.TBI0` set the MMU ignores the
+/// top byte for TTBR0 addresses, so the kernel must ignore it too before range
+/// checks, VMA lookups and fault resolution. Addresses with bit 55 set (kernel
+/// half) are returned unchanged. Identity on other architectures.
+#[inline(always)]
+pub const fn untag_user_addr(addr: usize) -> usize {
+    if cfg!(target_arch = "aarch64") && addr & (1 << 55) == 0 {
+        addr & ((1 << 56) - 1)
+    } else {
+        addr
+    }
+}

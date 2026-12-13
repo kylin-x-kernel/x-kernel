@@ -55,6 +55,29 @@ pub(crate) fn sys_epoll_ctl(
     fd: i32,
     event: UserConstPtr<k_epoll_event>,
 ) -> KResult<isize> {
+    let result = sys_epoll_ctl_inner(epfd, op, fd, event);
+    // Bring-up diagnostic: Android Looper::addFd failures are otherwise
+    // reported only as an opaque UNKNOWN_ERROR in userspace.
+    if let Err(err) = &result
+        && op != EPOLL_CTL_DEL
+    {
+        let path = kprocess::current_files().get_file(fd).ok().and_then(|f| {
+            f.path()
+                .absolute_path()
+                .ok()
+                .map(|p| alloc::format!("{p:?}"))
+        });
+        warn!("epoll_ctl failed: epfd={epfd} op={op} fd={fd} err={err:?} file={path:?}");
+    }
+    result
+}
+
+fn sys_epoll_ctl_inner(
+    epfd: i32,
+    op: u32,
+    fd: i32,
+    event: UserConstPtr<k_epoll_event>,
+) -> KResult<isize> {
     let epoll_file = kprocess::current_files().get_file(epfd)?;
     let epoll = Epoll::from_file(&epoll_file)?;
     let file = kprocess::current_files().get_file(fd)?;

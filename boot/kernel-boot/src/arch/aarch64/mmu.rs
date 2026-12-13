@@ -379,7 +379,10 @@ pub(super) unsafe fn init_mmu() {
         + TCR_EL1::SH0::Inner
         + TCR_EL1::ORGN0::WriteBack_ReadAlloc_WriteAlloc_Cacheable
         + TCR_EL1::IRGN0::WriteBack_ReadAlloc_WriteAlloc_Cacheable
-        + TCR_EL1::T0SZ.val(16);
+        + TCR_EL1::T0SZ.val(16)
+        // Top-byte-ignore for user (TTBR0) addresses: Android's tagged-address
+        // ABI places pointer tags in bits 63:56.
+        + TCR_EL1::TBI0::Ignored;
     let tcr_flags1 = TCR_EL1::EPD1::EnableTTBR1Walks
         + TCR_EL1::TG1::KiB_4
         + TCR_EL1::SH1::Inner

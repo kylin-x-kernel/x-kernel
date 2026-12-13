@@ -187,7 +187,7 @@ impl UserContext {
             ArchTrap::Fiq | ArchTrap::SError => ReturnReason::Unknown,
             ArchTrap::Synchronous => {
                 let esr = ESR_EL1.extract();
-                let far = FAR_EL1.get() as usize;
+                let far = super::excp::untag_user_far(FAR_EL1.get() as usize);
 
                 let iss = esr.read(ESR_EL1::ISS);
 

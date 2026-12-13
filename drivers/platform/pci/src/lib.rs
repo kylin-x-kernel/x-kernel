@@ -385,7 +385,13 @@ pub struct PciConfigAccess {
     window_size: usize,
     /// When true, accesses go through the legacy x86 port-I/O CAM instead of
     /// the memory-mapped window (`mmio_base` is then unused).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            dead_code,
+            reason = "only the x86_64 legacy decode path reads this field"
+        )
+    )]
     port_io: bool,
 }
 

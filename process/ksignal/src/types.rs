@@ -577,6 +577,20 @@ impl SignalInfo {
         result
     }
 
+    /// Constructs the `SIGSYS` a seccomp `SECCOMP_RET_TRAP` decision delivers
+    /// (Linux `seccomp_send_sigsys`): `si_code = SYS_SECCOMP`, with the
+    /// syscall's return address, number and audit architecture.
+    pub fn new_seccomp(call_addr: usize, syscall: i32, arch: u32) -> Self {
+        const SYS_SECCOMP: i32 = 1;
+        let mut result = Self::empty();
+        result.set_signo(Signo::SIGSYS);
+        result.set_code(SYS_SECCOMP);
+        result.sifields_mut()._sigsys._call_addr = call_addr as *mut _;
+        result.sifields_mut()._sigsys._syscall = syscall;
+        result.sifields_mut()._sigsys._arch = arch;
+        result
+    }
+
     /// Constructs a user-originated signal with a code and pid.
     ///
     /// The `pid` is stored in the `si_pid` slot shared by the user-signal

@@ -1201,10 +1201,32 @@ fn evaluate_seccomp(
             posix_process::do_exit(seccomp_kill_signal(&kprocess::current_user_thread()), false);
             Some(UserThreadRuntimeAction::Continue)
         }
+        Decision::Trap => {
+            // Linux `SECCOMP_RET_TRAP`: the syscall is not executed and a
+            // catchable SIGSYS describing it is forced on the thread. Android's
+            // minijail log mode installs a SIGSYS handler that records the
+            // violation and continues; killing here took down media.swcodec.
+            const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+            const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+            let arch = if cfg!(target_arch = "aarch64") {
+                AUDIT_ARCH_AARCH64
+            } else {
+                AUDIT_ARCH_X86_64
+            };
+            let thread = kprocess::current_user_thread();
+            let info = ksignal::SignalInfo::new_seccomp(uctx.ip(), uctx.sysno() as i32, arch);
+            uctx.set_retval(-LinuxError::ENOSYS.into_raw() as _);
+            let _ = kprocess::process_signals::send_to_thread(
+                Some(thread.process().pid()),
+                thread.tid(),
+                Some(info),
+            );
+            Some(UserThreadRuntimeAction::Continue)
+        }
         Decision::Unsupported => {
-            // `SECCOMP_RET_TRAP`, or a value with no recognised action, cannot
-            // be honoured; Linux terminates the thread with SIGSYS rather than
-            // letting the syscall through.
+            // A value with no recognised action cannot be honoured; Linux
+            // terminates the thread with SIGSYS rather than letting the
+            // syscall through.
             posix_process::do_exit(seccomp_kill_signal(&kprocess::current_user_thread()), false);
             Some(UserThreadRuntimeAction::Continue)
         }

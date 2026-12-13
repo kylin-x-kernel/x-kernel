@@ -203,6 +203,10 @@ pub(crate) const DRM_FORMAT_XRGB8888: u32 =
     (b'X' as u32) | ((b'R' as u32) << 8) | ((b'2' as u32) << 16) | ((b'4' as u32) << 24);
 pub(crate) const DRM_FORMAT_ARGB8888: u32 =
     (b'A' as u32) | ((b'R' as u32) << 8) | ((b'2' as u32) << 16) | ((b'4' as u32) << 24);
+pub(crate) const DRM_FORMAT_XBGR8888: u32 =
+    (b'X' as u32) | ((b'B' as u32) << 8) | ((b'2' as u32) << 16) | ((b'4' as u32) << 24);
+pub(crate) const DRM_FORMAT_ABGR8888: u32 =
+    (b'A' as u32) | ((b'B' as u32) << 8) | ((b'2' as u32) << 16) | ((b'4' as u32) << 24);
 
 // ======== object type tags ========
 
@@ -337,7 +341,12 @@ pub(crate) const FIRST_CONTEXT_ID: u32 = 1;
 pub(crate) const FIRST_FB_ID: u32 = 1;
 pub(crate) const DUMB_BUFFER_MAX_SIZE: usize = 8 * 1024 * 1024;
 
-pub(crate) const SUPPORTED_FORMATS: &[u32] = &[DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888];
+pub(crate) const SUPPORTED_FORMATS: &[u32] = &[
+    DRM_FORMAT_XRGB8888,
+    DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_ABGR8888,
+];
 
 pub(crate) const MAX_EVENTS: usize = 128;
 pub(crate) const FIRST_BLOB_ID: u32 = 0x1000;

@@ -917,9 +917,16 @@ fn check_setpriority_permission(
     target: &Cred,
     current_nice: NiceValue,
     requested_nice: NiceValue,
+    target_nice_rlimit: u64,
 ) -> KResult<()> {
     check_scheduler_identity_or_privilege(caller, target)?;
-    if requested_nice < current_nice && !caller.has_cap(kcred::CAP_SYS_NICE) {
+    // Linux `can_nice`: lowering nice is allowed up to the target's
+    // RLIMIT_NICE (expressed as `20 - nice`) without CAP_SYS_NICE. Android's
+    // init sets `setrlimit nice 40 40`, so app threads may raise themselves to
+    // display/urgent-display priority.
+    let rlimit_allows = u64::try_from(20 - requested_nice.as_i32())
+        .is_ok_and(|needed| needed <= target_nice_rlimit);
+    if requested_nice < current_nice && !rlimit_allows && !caller.has_cap(kcred::CAP_SYS_NICE) {
         return Err(KError::PermissionDenied);
     }
     check_scheduler_capability_permission(caller, target)
@@ -927,7 +934,18 @@ fn check_setpriority_permission(
 
 fn set_task_nice(task: &KtaskRef, nice: NiceValue, caller: &Cred) -> KResult<()> {
     let thread = task.try_as_thread().ok_or(KError::NoSuchProcess)?;
-    check_setpriority_permission(caller, &thread.real_cred(), thread.nice(), nice)?;
+    let nice_rlimit = thread
+        .process()
+        .resources()
+        .and_then(|resources| resources.rlimit(linux_raw_sys::general::RLIMIT_NICE))
+        .map_or(0, |limit| limit.current);
+    check_setpriority_permission(
+        caller,
+        &thread.real_cred(),
+        thread.nice(),
+        nice,
+        nice_rlimit,
+    )?;
     thread.set_nice(nice);
     if !ktask::set_task_prio(task, nice.fair_scheduler_priority()) {
         debug!("scheduler did not apply nice={nice:?} to the selected task");

@@ -199,6 +199,27 @@ impl BackendOps for PrivateBackend {
         self.size
     }
 
+    /// Never grants write access to present pages from `mprotect`.
+    ///
+    /// After `fork` the parent and child share private pages read-only until a
+    /// write fault copies them. Making every present PTE writable here would
+    /// let one process write straight into a page the other still maps (Linux
+    /// `mprotect` only sets write on exclusively owned anon pages). The write
+    /// fault path upgrades exclusive pages in place and copies shared ones.
+    /// Write-only protection keeps read so the range is not zapped as
+    /// `PROT_NONE`; AArch64 cannot express write-only mappings anyway.
+    fn on_protect(
+        &self,
+        _range: VirtAddrRange,
+        new_flags: MappingFlags,
+        _pgtbl: &mut PageTableMut,
+    ) -> KResult<MappingFlags> {
+        if !new_flags.contains(MappingFlags::WRITE) {
+            return Ok(new_flags);
+        }
+        Ok((new_flags - MappingFlags::WRITE) | MappingFlags::READ)
+    }
+
     fn backing_info(&self) -> VmBackingInfo {
         VmBackingInfo::new(
             VmBackingKind::AnonymousPrivate {
@@ -392,7 +413,9 @@ pub fn cow_private_object_page(
     size: PageSize,
     pgtbl: &mut PageTableMut,
 ) -> KResult<PrivateCowResult> {
-    let page = object.page_at(object_start).ok_or(KError::BadAddress)?;
+    let Some(page) = object.page_at(object_start) else {
+        return cow_untracked_present_page(object, object_start, addr, flags, size, pgtbl);
+    };
     if page.is_exclusive() {
         pgtbl.protect(addr, flags).map_err(super::map_paging_err)?;
         return Ok(PrivateCowResult::Resolved);
@@ -436,6 +459,77 @@ pub fn cow_private_object_page(
         return Ok(PrivateCowResult::Retry);
     }
     drop(retired);
+    if flags.contains(MappingFlags::EXECUTE) {
+        karch::flush_icache_range(p2v(new_paddr), size.into());
+    }
+    Ok(PrivateCowResult::Resolved)
+}
+
+/// Write fault on a present, read-only private page the anon object does not
+/// track: copy the currently mapped frame into a new object page and map it
+/// writable (Linux `do_wp_page` copies whatever frame is mapped).
+///
+/// `mremap` rejoins contiguous anonymous VMAs (bionic grows its `atexit`
+/// array that way) and leaves pages of the absorbed pieces mapped but outside
+/// the surviving object. Before `mprotect` stopped granting write to present
+/// pages those writes never faulted; now they must be resolved here instead of
+/// failing with `EFAULT` (system_server died in `__cxa_atexit`).
+fn cow_untracked_present_page(
+    object: &Arc<AnonPrivateObject>,
+    object_start: u64,
+    addr: VirtAddr,
+    flags: MappingFlags,
+    size: PageSize,
+    pgtbl: &mut PageTableMut,
+) -> KResult<PrivateCowResult> {
+    let expected = pgtbl.query_entry(addr).map_err(super::map_paging_err)?;
+    if expected.page_size() != size {
+        return Ok(PrivateCowResult::Retry);
+    }
+    let source = expected.paddr();
+    let prepared = match object.prepare_first_touch_page(object_start) {
+        Ok(prepared) => prepared,
+        // Another fault registered a page meanwhile; re-fault takes the
+        // tracked path.
+        Err(_) => return Ok(PrivateCowResult::Retry),
+    };
+    let frame = alloc_frame(false, size)?;
+    let new_paddr = frame.phys_addr();
+    // SAFETY: `source` is the frame currently mapped at `addr` (held by that
+    // PTE's mapping reference until it is replaced below) and `new_paddr` is a
+    // freshly allocated, non-overlapping frame of the same size; both are
+    // reachable through the kernel direct map.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            p2v(source).as_ptr(),
+            p2v(new_paddr).as_mut_ptr(),
+            size as _,
+        );
+    }
+    let committed = prepared.commit_after(frame, size, |candidate| {
+        let reference = candidate
+            .try_clone_mapping_ref()
+            .map_err(|_| PteReplaceError::PageTable(PagingError::NoMemory))?;
+        pgtbl
+            .replace_if_same(addr, expected, reference, flags)
+            .map(|_| ())
+    });
+    match committed {
+        Ok(_) => {}
+        Err(AnonPrivatePageCommitError::Changed)
+        | Err(AnonPrivatePageCommitError::Commit(PteReplaceError::Changed { .. })) => {
+            return Ok(PrivateCowResult::Retry);
+        }
+        Err(AnonPrivatePageCommitError::InvalidPage) => return Err(KError::InvalidInput),
+        Err(AnonPrivatePageCommitError::Commit(PteReplaceError::PageTable(err))) => {
+            return Err(super::map_paging_err(err));
+        }
+    }
+    // The old frame's mapping reference is retired with the replaced PTE and
+    // released once the invalidation completes; a failed completion retries.
+    if pgtbl.try_finish().is_err() {
+        return Ok(PrivateCowResult::Retry);
+    }
     if flags.contains(MappingFlags::EXECUTE) {
         karch::flush_icache_range(p2v(new_paddr), size.into());
     }

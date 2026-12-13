@@ -20,6 +20,56 @@ pub(super) struct DrmMinor {
 }
 
 impl DrmMinor {
+    fn mmap_inner(&self, file: &VfsFile, mapper: &mut dyn MmapMapper) -> VfsResult<()> {
+        let device = self.resolve()?;
+        device.backend()?;
+        let state = file
+            .private_data_get::<DrmFile>()
+            .ok_or(VfsError::InvalidInput)?;
+        let offset_bytes = mapper.offset() as u64;
+        // The card's offset namespace names the object and must contain the
+        // whole mapping; the per-file handle table then decides whether this
+        // file may map it, so a render node cannot map a buffer it never
+        // received.
+        let object = state
+            .object_by_offset_range(offset_bytes, PAGE_SIZE_4K as u64)
+            .ok_or_else(|| {
+                log::warn!(
+                    "drm: mmap offset {offset_bytes:#x}: {}",
+                    state.describe_offset_miss(offset_bytes)
+                );
+                VfsError::InvalidInput
+            })?;
+        let range_start = state
+            .dev
+            .vma
+            .lookup(offset_bytes)
+            .ok_or(VfsError::InvalidInput)?;
+        // `drm_gem_mmap` maps from the client's own offset inside the object.
+        let within = offset_bytes - range_start.offset;
+        let (phys, size_bytes) = object.memory_range();
+        if within >= size_bytes as u64 {
+            log::warn!(
+                "drm: mmap offset {offset_bytes:#x}: within {within:#x} >= size {size_bytes:#x}"
+            );
+            return Err(VfsError::InvalidInput);
+        }
+        let phys = memaddr::PhysAddr::from(
+            usize::try_from(phys)
+                .map_err(|_| VfsError::InvalidInput)?
+                .checked_add(within as usize)
+                .ok_or(VfsError::InvalidInput)?,
+        );
+        let range = PhysAddrRange::from_start_size(phys, size_bytes - within as usize);
+        // The GEM object rides with the mapping instead of a side table: the
+        // VMA holds one reference and releases it on munmap, execve or exit.
+        // Retaining it only after the mapper accepts the range keeps a failed
+        // mmap (for example an over-long request) from pinning the backing.
+        let keep_alive: Arc<dyn core::any::Any + Send + Sync> = object;
+        mapper.map_physical_owned(range, keep_alive)?;
+        Ok(())
+    }
+
     /// Creates the handle for one minor of `device`.
     ///
     /// `unit` is the node's minor number: Linux derives the card's `EVENT`
@@ -84,44 +134,16 @@ impl DeviceFileOps for DrmMinor {
     }
 
     fn mmap(&self, file: &VfsFile, mapper: &mut dyn MmapMapper) -> VfsResult<()> {
-        let device = self.resolve()?;
-        device.backend()?;
-        let state = file
-            .private_data_get::<DrmFile>()
-            .ok_or(VfsError::InvalidInput)?;
-        let offset_bytes = mapper.offset() as u64;
-        // The card's offset namespace names the object and must contain the
-        // whole mapping; the per-file handle table then decides whether this
-        // file may map it, so a render node cannot map a buffer it never
-        // received.
-        let object = state
-            .object_by_offset_range(offset_bytes, PAGE_SIZE_4K as u64)
-            .ok_or(VfsError::InvalidInput)?;
-        let range_start = state
-            .dev
-            .vma
-            .lookup(offset_bytes)
-            .ok_or(VfsError::InvalidInput)?;
-        // `drm_gem_mmap` maps from the client's own offset inside the object.
-        let within = offset_bytes - range_start.offset;
-        let (phys, size_bytes) = object.memory_range();
-        if within >= size_bytes as u64 {
-            return Err(VfsError::InvalidInput);
+        let offset_for_log = mapper.offset();
+        let result = self.mmap_inner(file, mapper);
+        // Bring-up diagnostic: gralloc reports only "Mapping failed".
+        if let Err(err) = &result {
+            log::warn!(
+                "drm: mmap failed on unit {} offset={offset_for_log:#x}: {err:?}",
+                self.unit
+            );
         }
-        let phys = memaddr::PhysAddr::from(
-            usize::try_from(phys)
-                .map_err(|_| VfsError::InvalidInput)?
-                .checked_add(within as usize)
-                .ok_or(VfsError::InvalidInput)?,
-        );
-        let range = PhysAddrRange::from_start_size(phys, size_bytes - within as usize);
-        // The GEM object rides with the mapping instead of a side table: the
-        // VMA holds one reference and releases it on munmap, execve or exit.
-        // Retaining it only after the mapper accepts the range keeps a failed
-        // mmap (for example an over-long request) from pinning the backing.
-        let keep_alive: Arc<dyn core::any::Any + Send + Sync> = object;
-        mapper.map_physical_owned(range, keep_alive)?;
-        Ok(())
+        result
     }
 
     fn flags(&self) -> NodeFlags {

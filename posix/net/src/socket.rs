@@ -35,9 +35,9 @@ use knet::{
 use linux_raw_sys::{
     general::{O_CLOEXEC, O_NONBLOCK, O_RDWR},
     net::{
-        AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_VSOCK, IPPROTO_TCP, IPPROTO_UDP,
-        SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, sockaddr,
-        socklen_t,
+        AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET, AF_UNIX, AF_VSOCK, IPPROTO_TCP,
+        IPPROTO_UDP, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET,
+        SOCK_STREAM, sockaddr, socklen_t,
     },
 };
 use posix_types::{UserConstPtr, UserPtr};
@@ -169,6 +169,20 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> KResult<isize> {
                 PacketSocketKind::Datagram
             };
             knet::Socket::Packet(KBox::new(PacketSocket::new(kind, proto as u16)?)?)
+        }
+        // Bring-up stand-in for PF_KEY: Android netd opens and immediately
+        // closes an AF_KEY socket purely to force a kernel RCU grace period
+        // after swapping BPF stats maps (`synchronizeKernelRCU`). Nothing is
+        // ever sent on it, so an inert datagram endpoint satisfies that use;
+        // Linux requires CAP_NET_ADMIN for PF_KEY.
+        (AF_KEY, SOCK_RAW) => {
+            if !crate::net_capable(&cred, kcred::CAP_NET_ADMIN) {
+                return Err(KError::from(LinuxError::EPERM));
+            }
+            knet::Socket::Unix(KBox::new(UnixDomainSocket::new(
+                DgramTransport::new(),
+                UnixSocketType::Datagram,
+            ))?)
         }
         #[cfg(feature = "vsock")]
         (AF_VSOCK, SOCK_STREAM) => {

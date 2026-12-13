@@ -55,6 +55,10 @@ pub fn unpack(root: &Path, image: &[u8]) -> VfsResult<()> {
         }
         let header = &data[pos..pos + HEADER_LEN];
         if &header[..6] != MAGIC {
+            // An appended bootconfig trailer ends the cpio stream.
+            if data[pos..].starts_with(b"# BOOTCONFIG") {
+                return Ok(());
+            }
             return Err(VfsError::InvalidData);
         }
         let mode = hex32(header, 14)?;

@@ -146,6 +146,11 @@ pub struct Alloc {
     pub target: Option<NodeId>,
     /// References/counts released when the buffer is freed.
     pub held: Vec<Held>,
+    /// Receiver fds installed for `TYPE_FDA` objects; the buffer owns them and
+    /// `BC_FREE_BUFFER` closes them (Linux `binder_transaction_buffer_release`
+    /// -> `binder_deferred_fd_close`). libhwbinder relies on this: it never
+    /// closes `native_handle` fds read from a received parcel.
+    pub fda_fds: Vec<u32>,
 }
 
 /// A local binder node owned by a process.
@@ -966,6 +971,7 @@ impl World {
                 async_node: None,
                 target: None,
                 held: Vec::new(),
+                fda_fds: Vec::new(),
             },
         );
         Some(start + cursor)
@@ -1580,6 +1586,7 @@ impl World {
         {
             a.held = held;
             a.target = node;
+            a.fda_fds = fda_patch.iter().map(|(_, _, fd)| *fd).collect();
         }
 
         let txn = self.id();
@@ -1729,6 +1736,9 @@ impl World {
                             }
                             self.wake_proc(host, owner);
                         }
+                    }
+                    for fd in &alloc.fda_fds {
+                        host.close_fd(me, *fd);
                     }
                     self.release_held(host, me, alloc.held);
                     if let Some(target) = alloc.target {

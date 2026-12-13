@@ -7,7 +7,7 @@ use boot_info::BootInfo;
 use super::{
     super::firmware_reserved_region_named, MAX_MEMORY_RAM_REGIONS, MAX_MEMORY_RESERVED_REGIONS,
     RamRegions, ReservedRegions, append_boot_runtime_reserved, append_dtb_reserved,
-    push_reserved_non_overlapping, sort_and_merge_ranges,
+    append_ramdisk_reserved, push_reserved_non_overlapping, sort_and_merge_ranges,
 };
 
 pub(super) fn collect_from_global(
@@ -17,6 +17,7 @@ pub(super) fn collect_from_global(
 ) {
     collect_initialized_regions(ram_regions, reserved_regions);
     append_dtb_reserved(boot_info, reserved_regions);
+    append_ramdisk_reserved(boot_info, reserved_regions);
     append_boot_runtime_reserved(boot_info, reserved_regions);
 }
 

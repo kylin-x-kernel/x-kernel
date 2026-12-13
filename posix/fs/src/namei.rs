@@ -71,7 +71,7 @@ pub fn sys_link(old_path: UserConstPtr<c_char>, new_path: UserConstPtr<c_char>) 
 }
 
 /// Removes a directory entry.
-pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> KResult<isize> {
+fn sys_unlinkat_impl(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> KResult<isize> {
     let path = path.load_string()?;
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
     if flags & !(AT_REMOVEDIR as usize) != 0 {
@@ -403,4 +403,10 @@ pub fn sys_renameat2(
         exchange,
     );
     Ok(0)
+}
+
+pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> KResult<isize> {
+    let result = sys_unlinkat_impl(dirfd, path, flags);
+    crate::pathtrace::trace("unlinkat", dirfd, path, flags as u64, &result);
+    result
 }

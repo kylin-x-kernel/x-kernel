@@ -18,6 +18,7 @@ pub(super) enum Attribute {
     DmName,
     DmUuid,
     ReadAheadKb,
+    LoopBackingFile,
 }
 
 pub(super) fn add_entries(
@@ -75,6 +76,24 @@ pub(super) fn add_entries(
                     TreeEntry::BlockAttribute(device.clone(), attribute),
                 );
             }
+        }
+        // apexd rebuilds its database of active APEXes from /proc/mounts by
+        // walking `dm-<minor>/slaves/<loop>` and `<loop>/loop/backing_file`
+        // (`apexd_loop` / `BlockDevice::GetSlaves`). Without them every
+        // mounted APEX is dropped and PackageManager never scans APEX apps.
+        if device.disk().name().starts_with("dm-") {
+            add_entry(
+                tree,
+                format!("{leaf}/slaves"),
+                TreeEntry::BlockSlaves(device.clone()),
+            );
+        }
+        if device.disk().name().starts_with("loop") {
+            add_entry(
+                tree,
+                format!("{leaf}/loop/backing_file"),
+                TreeEntry::BlockAttribute(device.clone(), Attribute::LoopBackingFile),
+            );
         }
         for link in [
             format!("block/{}", device.disk().name()),
@@ -188,6 +207,11 @@ fn read_attribute(device: &Arc<block::BlockDevice>, attribute: Attribute) -> Vfs
                 .unwrap_or_default();
             append_line(&name)
         }
+        Attribute::LoopBackingFile => {
+            let path = fs_block::loopdev::loop_backing_file(device.disk().name())
+                .ok_or(VfsError::NoSuchDevice)?;
+            append_line(&path)
+        }
         Attribute::DmUuid => {
             let uuid = fs_block::dm::dm_info_by_number(device.device_number())
                 .map(|info| info.uuid)
@@ -201,6 +225,42 @@ fn read_attribute(device: &Arc<block::BlockDevice>, attribute: Attribute) -> Vfs
 ///
 /// This mirrors the netlink uevent the kernel publishes so userspace `ueventd`
 /// can coldboot `/dev/block/by-name/<PARTNAME>` from a sysfs replay.
+/// `/sys/block/dm-<minor>/slaves`: one symlink per block device the table
+/// reads from, resolved live because the table is attached after `add_disk`.
+pub(super) struct SlavesDirectory {
+    pub(super) fs: Arc<SimpleFs>,
+    pub(super) device: Arc<block::BlockDevice>,
+}
+
+impl SlavesDirectory {
+    fn slaves(&self) -> Vec<String> {
+        fs_block::dm::dm_info_by_number(self.device.device_number())
+            .map(|info| info.slaves)
+            .unwrap_or_default()
+    }
+}
+
+impl SimpleDirOps for SlavesDirectory {
+    fn child_names<'a>(&'a self) -> VfsResult<KBox<dyn Iterator<Item = Cow<'a, str>> + 'a>> {
+        let names: Vec<Cow<'a, str>> = self.slaves().into_iter().map(Cow::Owned).collect();
+        Ok(KBox::new(names.into_iter())?)
+    }
+
+    fn lookup_child(&self, lookup: SimpleDirLookup<'_>, name: &str) -> VfsResult<Dentry> {
+        if !self.slaves().iter().any(|slave| slave == name) {
+            return Err(VfsError::NotFound);
+        }
+        // slaves/<name> -> devices/virtual/block/<name>
+        let target = format!("../../{name}");
+        lookup.file(
+            name,
+            SimpleFile::new(self.fs.clone(), NodeType::Symlink, move || {
+                Ok(target.clone())
+            }),
+        )
+    }
+}
+
 fn render_uevent(device: &Arc<block::BlockDevice>) -> Vec<u8> {
     let number = device.device_number();
     let mut contents = format!(

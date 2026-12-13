@@ -103,7 +103,6 @@ fn append_boot_runtime_reserved(boot_info: &BootInfo, reserved_regions: &mut Res
 /// never hands them out before the kernel unpacks the archive. The ramdisk
 /// address in `BootInfo` is the direct-map virtual address; the physical
 /// address is recovered by subtracting the phys-virt offset.
-#[cfg(target_arch = "x86_64")]
 fn append_ramdisk_reserved(boot_info: &BootInfo, reserved_regions: &mut ReservedRegions) {
     if boot_info.has_ramdisk() {
         let paddr = boot_info

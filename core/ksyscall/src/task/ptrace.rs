@@ -22,10 +22,12 @@ use alloc::sync::Arc;
 
 use kerrno::{KError, KResult};
 use kprocess::AsThread;
+#[cfg(target_arch = "x86_64")]
+use linux_raw_sys::ptrace::PTRACE_GETREGS;
 use linux_raw_sys::ptrace::{
-    PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH, PTRACE_GETEVENTMSG, PTRACE_GETREGS,
-    PTRACE_GETREGSET, PTRACE_GETSIGINFO, PTRACE_INTERRUPT, PTRACE_PEEKDATA, PTRACE_PEEKTEXT,
-    PTRACE_PEEKUSR, PTRACE_SEIZE, PTRACE_SETOPTIONS, PTRACE_SYSCALL, PTRACE_TRACEME,
+    PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH, PTRACE_GETEVENTMSG, PTRACE_GETREGSET,
+    PTRACE_GETSIGINFO, PTRACE_INTERRUPT, PTRACE_PEEKDATA, PTRACE_PEEKTEXT, PTRACE_PEEKUSR,
+    PTRACE_SEIZE, PTRACE_SETOPTIONS, PTRACE_SYSCALL, PTRACE_TRACEME,
 };
 use memaddr::VirtAddr;
 use posix_types::{IoVec, UserPtr};
@@ -69,6 +71,7 @@ pub(crate) fn sys_ptrace(request: u32, pid: u32, addr: usize, data: usize) -> KR
             target.wake_ptrace_resume();
             Ok(0)
         }
+        #[cfg(target_arch = "x86_64")]
         PTRACE_GETREGS => {
             let task = target_task(pid)?;
             let target = task.try_as_thread().ok_or(KError::NoSuchProcess)?;

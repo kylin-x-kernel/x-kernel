@@ -137,6 +137,7 @@ fn g43_exit_settle() {
 /// kernel under ptrace pays nothing. When on, each trap publishes the user
 /// register set so `crash_dump64` can read it with `PTRACE_GETREGS` while the
 /// crashing thread waits blocked in the kernel.
+#[cfg(target_arch = "x86_64")]
 fn ptrace_regs_enabled() -> bool {
     use core::sync::atomic::{AtomicBool, Ordering};
     static VAL: AtomicBool = AtomicBool::new(false);
@@ -789,6 +790,8 @@ fn g43_fault_dump(
         uctx.r14,
         uctx.r15,
     );
+    #[cfg(target_arch = "aarch64")]
+    warn!("G43 uctx {uctx:x?}");
     let mut bytes = [0u8; 16];
     if aspace
         .read(memaddr::VirtAddr::from_usize(ip), &mut bytes)

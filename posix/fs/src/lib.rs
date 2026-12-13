@@ -23,6 +23,7 @@ mod namei;
 pub mod notify;
 mod open;
 mod path;
+mod pathtrace;
 mod quota;
 mod stat;
 mod sync;

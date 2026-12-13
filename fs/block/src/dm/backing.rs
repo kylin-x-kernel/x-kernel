@@ -9,7 +9,7 @@
 //! bridges them with sector-aligned bounce reads so a target can read arbitrary
 //! byte ranges.
 
-use alloc::sync::Arc;
+use alloc::{string::String, sync::Arc};
 
 use block::BlockDevice;
 use kdevice::DeviceNumber;
@@ -32,6 +32,10 @@ impl BlockBacking {
 impl LoopBacking for BlockBacking {
     fn len(&self) -> u64 {
         self.device.size()
+    }
+
+    fn block_device_name(&self) -> Option<String> {
+        Some(String::from(self.device.name()))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> KResult<()> {

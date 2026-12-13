@@ -100,6 +100,7 @@ struct FramebufferPlane {
     pitch: u32,
     offset: u64,
     bytes_per_pixel: u32,
+    format: ScanoutFormat,
 }
 
 impl FramebufferPlane {
@@ -108,7 +109,7 @@ impl FramebufferPlane {
             width: self.width,
             height: self.height,
             pitch: self.pitch,
-            format: ScanoutFormat::Bgra8888,
+            format: self.format,
         }
     }
 }
@@ -153,10 +154,16 @@ impl Ioctl for DrmModeFbCmd2 {
         // (answering `ENOENT` for any other format, which is what makes a
         // client fall back to the format it knows) and does not check any
         // plane against an object's size — the generic helper does.
-        let plane = validate_planes(f)?;
-        if !matches!(f.pixel_format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888) {
-            return Err(DrmError::NotFound);
-        }
+        let mut plane = validate_planes(f)?;
+        // virtio-gpu 2D resources come in B8G8R8A8 (DRM X/ARGB8888) and
+        // R8G8B8A8 (DRM X/ABGR8888, Android RGBA_8888) layouts; a framebuffer
+        // whose layout differs from its object's is presented through a window
+        // resource of the framebuffer's own format.
+        plane.format = match f.pixel_format {
+            DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => ScanoutFormat::Bgra8888,
+            DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888 => ScanoutFormat::Rgba8888,
+            _ => return Err(DrmError::NotFound),
+        };
         let object = Framebuffer::from_handle(dev, file, &plane)?;
         let id = dev.add_framebuffer(file, object, plane.spec(), plane.offset)?;
         f.fb_id = id.raw();
@@ -220,6 +227,7 @@ fn validate_planes(f: &DrmModeFbCmd2) -> DrmResult<FramebufferPlane> {
         pitch: f.pitches[0],
         offset: u64::from(f.offsets[0]),
         bytes_per_pixel: 4,
+        format: ScanoutFormat::Bgra8888,
     })
 }
 

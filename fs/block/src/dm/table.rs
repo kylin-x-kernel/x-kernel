@@ -221,6 +221,16 @@ pub fn build_table(
     verify: bool,
 ) -> DriverResult<DmTable> {
     let mut targets: Vec<(u64, Arc<dyn DmTarget>)> = Vec::new();
+    let mut slaves: Vec<String> = Vec::new();
+    let mut resolve = |name: &str| {
+        let backing = resolve(name)?;
+        if let Some(slave) = backing.block_device_name()
+            && !slaves.contains(&slave)
+        {
+            slaves.push(slave);
+        }
+        Some(backing)
+    };
     for line in lines {
         let len_bytes = line
             .len
@@ -269,7 +279,9 @@ pub fn build_table(
         };
         targets.push((start_bytes, target));
     }
-    DmTable::new(targets)
+    let mut table = DmTable::new(targets)?;
+    table.set_slaves(slaves);
+    Ok(table)
 }
 
 /// A byte backing shifted by a fixed offset (for the hash-tree region).

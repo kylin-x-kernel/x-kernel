@@ -454,6 +454,18 @@ pub(crate) fn sys_prctl(
             // not implemented; but avoid annoying warnings
             return Err(KError::InvalidInput);
         }
+        // PR_SET_TAGGED_ADDR_CTRL / PR_GET_TAGGED_ADDR_CTRL (arm64 tagged-address
+        // ABI). TBI0 is always on, so the "enable" bit is always honoured; MTE
+        // tag-check modes are accepted and ignored (no MTE).
+        #[cfg(target_arch = "aarch64")]
+        55 => {
+            const PR_TAGGED_ADDR_ENABLE: usize = 1;
+            if arg2 & PR_TAGGED_ADDR_ENABLE == 0 && arg2 != 0 {
+                return Err(KError::InvalidInput);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        56 => return Ok(1),
         _ => {
             warn!("sys_prctl: unsupported option {option}");
             return Err(KError::InvalidInput);

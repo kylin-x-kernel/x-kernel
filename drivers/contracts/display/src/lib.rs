@@ -130,6 +130,9 @@ pub struct ScanoutRect {
 pub enum ScanoutFormat {
     /// 32-bit BGRA/XRGB memory layout as consumed by virtio-gpu 2D resources.
     Bgra8888,
+    /// 32-bit RGBA/XBGR memory layout (DRM `ABGR8888`/`XBGR8888`, Android
+    /// `RGBA_8888`/`RGBX_8888`), virtio-gpu `R8G8B8A8_UNORM`.
+    Rgba8888,
 }
 
 /// A host-visible 2D resource backed by guest memory.

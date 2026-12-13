@@ -504,10 +504,23 @@ impl<H: Hal, T: GpuChannel> VirtIOGpu<H, T> {
     /// to give the resource guest-visible memory, and [`VirtIOGpu::set_scanout`] to
     /// bind it as the display output.
     pub fn resource_create_2d(&mut self, resource_id: u32, width: u32, height: u32) -> Result {
+        self.resource_create_2d_rgba(resource_id, width, height, false)
+    }
+
+    /// Create a 2D resource; `rgba` selects `R8G8B8A8_UNORM` (byte order
+    /// R,G,B,A — DRM `ABGR8888`, Android `RGBA_8888`) instead of the default
+    /// `B8G8R8A8_UNORM` (DRM `ARGB8888`).
+    pub fn resource_create_2d_rgba(
+        &mut self,
+        resource_id: u32,
+        width: u32,
+        height: u32,
+        rgba: bool,
+    ) -> Result {
         let rsp: CtrlHeader = self.request(ResourceCreate2D {
             header: CtrlHeader::with_type(Command::RESOURCE_CREATE_2D),
             resource_id,
-            format: Format::B8G8R8A8UNORM,
+            format: if rgba { Format::R8G8B8A8UNORM } else { Format::B8G8R8A8UNORM },
             width,
             height,
         })?;
@@ -1175,6 +1188,7 @@ struct ResourceCreate2D {
 #[derive(Debug, Immutable, IntoBytes, KnownLayout)]
 enum Format {
     B8G8R8A8UNORM = 1,
+    R8G8B8A8UNORM = 67,
 }
 
 #[repr(C)]

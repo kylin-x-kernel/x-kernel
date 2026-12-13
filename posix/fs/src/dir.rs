@@ -108,7 +108,7 @@ pub fn sys_chroot(path: UserConstPtr<c_char>) -> KResult<isize> {
 }
 
 /// Creates a directory relative to a directory file descriptor.
-pub fn sys_mkdirat(dirfd: i32, path: UserConstPtr<c_char>, mode: u32) -> KResult<isize> {
+fn sys_mkdirat_impl(dirfd: i32, path: UserConstPtr<c_char>, mode: u32) -> KResult<isize> {
     let path = path.load_string()?;
     debug!("sys_mkdirat <= dirfd: {dirfd}, path: {path}, mode: {mode}");
 
@@ -275,3 +275,9 @@ pub fn sys_getcwd(buf: UserPtr<u8>, size: usize) -> KResult<isize> {
 unittest::path_mod_test!(getcwd_tests, "../ut-tests/getcwd.rs");
 
 unittest::path_mod_test!(getdents_tests, "../ut-tests/getdents.rs");
+
+pub fn sys_mkdirat(dirfd: i32, path: UserConstPtr<c_char>, mode: u32) -> KResult<isize> {
+    let result = sys_mkdirat_impl(dirfd, path, mode);
+    crate::pathtrace::trace("mkdirat", dirfd, path, u64::from(mode), &result);
+    result
+}

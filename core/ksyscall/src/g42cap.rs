@@ -16,11 +16,16 @@
 
 use core::{
     mem::MaybeUninit,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 /// Set once at init from the kernel cmdline; the write path only reads it.
 static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// `xkernel.logtap=<V|D|I|W|E|F>`: decode liblog records written to logd
+/// (`writev(logdw, [header, prio, tag, msg], 4)`) and print those at or above
+/// the given Android priority to the console — a logcat without adb. 0 = off.
+static LOGTAP: AtomicU8 = AtomicU8::new(0);
 
 /// Maximum payload bytes inspected per call. Boot markers (Watchdog subject,
 /// boot phase, contention owner) appear within the first line of a log record.
@@ -75,6 +80,66 @@ fn register_g42cap() {
         .split_ascii_whitespace()
         .any(|arg| arg == "xkernel.g42log=1");
     ENABLED.store(on, Ordering::Relaxed);
+    let tap = khal::cmdline()
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .find_map(|arg| arg.strip_prefix("xkernel.logtap="))
+        .map(|level| match level {
+            "V" => 2,
+            "D" => 3,
+            "I" => 4,
+            "E" => 6,
+            "F" => 7,
+            _ => 5,
+        })
+        .unwrap_or(0);
+    LOGTAP.store(tap, Ordering::Relaxed);
+}
+
+/// Decodes a liblog logd record (`[header, prio, tag, msg]`) and prints it
+/// when its priority reaches the `xkernel.logtap` threshold.
+fn logtap_record(iovs: &[(usize, usize)]) {
+    let threshold = LOGTAP.load(Ordering::Relaxed);
+    let [_, (prio_ptr, 1), (tag_ptr, tag_len), (msg_ptr, msg_len)] = *iovs else {
+        return;
+    };
+    let mut prio = [MaybeUninit::<u8>::uninit(); 1];
+    if !read_user(prio_ptr, &mut prio) {
+        return;
+    }
+    // SAFETY: `read_user` succeeded, initializing the single byte.
+    let prio = unsafe { prio[0].assume_init() };
+    if prio < threshold {
+        return;
+    }
+    const TAG_MAX: usize = 64;
+    const MSG_MAX: usize = 6000;
+    let mut tag = [MaybeUninit::<u8>::uninit(); TAG_MAX];
+    let mut msg = [MaybeUninit::<u8>::uninit(); MSG_MAX];
+    let tn = tag_len.min(TAG_MAX);
+    let mn = msg_len.min(MSG_MAX);
+    if !read_user(tag_ptr, &mut tag[..tn]) || !read_user(msg_ptr, &mut msg[..mn]) {
+        return;
+    }
+    // SAFETY: both reads succeeded, initializing `tn` / `mn` bytes.
+    let tag = unsafe { core::slice::from_raw_parts(tag.as_ptr().cast::<u8>(), tn) };
+    // SAFETY: as above.
+    let msg = unsafe { core::slice::from_raw_parts(msg.as_ptr().cast::<u8>(), mn) };
+    let trim = |b: &[u8]| -> alloc::string::String {
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        alloc::string::String::from_utf8_lossy(&b[..end]).replace('\n', " | ")
+    };
+    let level = match prio {
+        2 => 'V',
+        3 => 'D',
+        4 => 'I',
+        5 => 'W',
+        6 => 'E',
+        7 => 'F',
+        _ => '?',
+    };
+    let tid = kprocess::current_user_tid();
+    warn!("LOGTAP {level} {tid} {}: {}", trim(tag), trim(msg));
 }
 
 /// Fault-protected read of up to `buf.len()` user bytes.
@@ -123,6 +188,25 @@ pub(crate) fn capture_write(fd: usize, buf: usize, len: usize) {
 /// may split the record header and message body across separate iovecs, so
 /// each of the first few segments is inspected.
 pub(crate) fn capture_writev(fd: usize, iov: usize, iovcnt: usize) {
+    if iovcnt == 4 && LOGTAP.load(Ordering::Relaxed) != 0 {
+        let mut desc = [MaybeUninit::<u8>::uninit(); 16 * 4];
+        if read_user(iov, &mut desc) {
+            // SAFETY: `read_user` returned true, so it initialized every byte
+            // of `desc` (four `iovec { base, len }` pairs).
+            let bytes =
+                unsafe { core::slice::from_raw_parts(desc.as_ptr().cast::<u8>(), desc.len()) };
+            let word = |offset: usize| {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&bytes[offset..offset + 8]);
+                usize::from_ne_bytes(raw)
+            };
+            let mut iovs = [(0usize, 0usize); 4];
+            for (i, slot) in iovs.iter_mut().enumerate() {
+                *slot = (word(i * 16), word(i * 16 + 8));
+            }
+            logtap_record(&iovs);
+        }
+    }
     if !ENABLED.load(Ordering::Relaxed) || iovcnt == 0 {
         return;
     }

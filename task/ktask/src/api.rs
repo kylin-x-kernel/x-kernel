@@ -1280,7 +1280,11 @@ pub fn check_mutex_deadlock() -> bool {
             return;
         };
         let blocked = khal::time::TimerTicks::from_raw(blocked_ticks);
-        if khal::time::ticks_to_span(blocked) > ktime_types::TimeSpan::from_secs(20) {
+        // Bring-up: Android's first boot serializes heavy I/O (dex2oat output,
+        // every app creating its databases) through one virtio-blk queue, so
+        // a 20 s wait behind `submit_bio` is slow but not deadlocked. Keep the
+        // detector, with headroom for that load.
+        if khal::time::ticks_to_span(blocked) > ktime_types::TimeSpan::from_secs(120) {
             ok = false;
         }
     });

@@ -148,17 +148,45 @@ impl DrmFile {
     }
 
     /// The object that covers the mapping `[offset, offset + bytes)`.
+    /// Bring-up diagnostic: explains why [`Self::object_by_offset_range`]
+    /// rejected `offset_bytes`.
+    pub(crate) fn describe_offset_miss(&self, offset_bytes: u64) -> alloc::string::String {
+        let Some(range) = self.dev.vma.lookup(offset_bytes) else {
+            return alloc::string::String::from("no offset range registered");
+        };
+        let Some(object) = self.dev.object_at_offset(range.offset) else {
+            return alloc::format!("range start {:#x} has no live object", range.offset);
+        };
+        let owned = self
+            .handles
+            .lock()
+            .values()
+            .any(|known| Arc::ptr_eq(known, &object));
+        alloc::format!(
+            "range start {:#x}, exact={}, object offset {:#x}, owned_by_file={owned}",
+            range.offset,
+            self.dev.vma.lookup_exact(offset_bytes, 4096).is_some(),
+            object.offset_bytes()
+        )
+    }
+
     pub(crate) fn object_by_offset_range(
         &self,
         offset_bytes: u64,
         bytes: u64,
     ) -> Option<Arc<GemObject>> {
         let range = self.dev.vma.lookup_exact(offset_bytes, bytes)?;
-        let object = self.dev.object_at_offset(range.offset)?;
+        // Ownership is decided by this file's own handles. Every importer of a
+        // PRIME buffer gets its own `GemObject` over the shared per-card offset
+        // (`attach_to` caches one attachment per card), while the device-wide
+        // offset table only remembers the first; comparing against that entry
+        // rejected every later importer (SurfaceFlinger mapping a client
+        // buffer). Matching by offset keeps a file from mapping anything it
+        // never received a handle for.
         self.handles
             .lock()
             .values()
-            .any(|known| Arc::ptr_eq(known, &object))
-            .then_some(object)
+            .find(|known| known.offset_bytes() == range.offset)
+            .cloned()
     }
 }

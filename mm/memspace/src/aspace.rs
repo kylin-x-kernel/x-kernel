@@ -1950,7 +1950,13 @@ impl MmSpace {
                 ) {
                     PageFaultOutcome::OutOfMemory
                 } else {
-                    warn!("Failed to populate pages for {vaddr:?} ({flags:?}): {err}");
+                    let backing = self
+                        .find_vma(vaddr)
+                        .map(|vma| (vma.start(), vma.end(), vma.flags(), vma.backing().kind()));
+                    warn!(
+                        "Failed to populate pages for {vaddr:?} ({flags:?}): {err} \
+                         vma={backing:x?}"
+                    );
                     PageFaultOutcome::Failed
                 }
             }

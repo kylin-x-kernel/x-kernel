@@ -240,9 +240,13 @@ pub(crate) static IOCTLS: &[IoctlDesc] = &[
     desc_rw::<DrmModeRmFb>(0xAF, IoctlFlags::NONE),
     desc_rw::<DrmModeCrtcPageFlip>(0xB0, IoctlFlags::MASTER),
     desc_rw::<DrmModeDirtyFb>(0xB1, IoctlFlags::MASTER),
-    desc_rw::<DrmModeCreateDumb>(0xB2, IoctlFlags::NONE),
-    desc_rw::<DrmModeMapDumb>(0xB3, IoctlFlags::NONE),
-    desc_rw::<DrmModeDestroyDumb>(0xB4, IoctlFlags::NONE),
+    // Bring-up deviation from Linux: dumb buffers are also allowed on the
+    // render node. minigbm's virtgpu backend falls back to dumb BOs when the
+    // device has no 3D (virgl) support, and Android's allocator opens the
+    // render node (Cuttlefish guest_swiftshader on a 2D virtio-gpu).
+    desc_rw::<DrmModeCreateDumb>(0xB2, IoctlFlags::RENDER_ALLOW),
+    desc_rw::<DrmModeMapDumb>(0xB3, IoctlFlags::RENDER_ALLOW),
+    desc_rw::<DrmModeDestroyDumb>(0xB4, IoctlFlags::RENDER_ALLOW),
     desc_rw::<DrmModeGetPlaneRes>(0xB5, IoctlFlags::NONE),
     desc_rw::<DrmModeGetPlane>(0xB6, IoctlFlags::NONE),
     desc_rw::<DrmModeSetPlane>(0xB7, IoctlFlags::MASTER),
@@ -340,10 +344,21 @@ pub(crate) fn dispatch(
         return Err(DrmError::OpNotSupported);
     };
     if let Err(error) = permit(dev, desc.flags, file) {
-        log::debug!("drm: {} denied: {error:?}", desc.name);
+        log::warn!("drm: {} denied on unit {unit}: {error:?}", desc.name);
         return Err(error);
     }
-    (desc.handler)(dev, file, unit, arg)
+    let result = (desc.handler)(dev, file, unit, arg);
+    // Bring-up diagnostic: surface every failing DRM command (hwcomposer /
+    // gralloc import paths fail silently in userspace otherwise).
+    if let Err(error) = &result
+        && !matches!(
+            error,
+            DrmError::WouldBlock | DrmError::Interrupted | DrmError::TimedOut
+        )
+    {
+        log::warn!("drm: {} failed on unit {unit}: {error:?}", desc.name);
+    }
+    result
 }
 
 fn rw<T: Ioctl + UserRead + UserWrite>(

@@ -443,7 +443,13 @@ impl DeviceFileOps for BinderDevice {
     fn open(&self, _inode: &kvfs::VfsInode, file: &mut VfsFileBuilder) -> VfsResult<()> {
         let pid = kprocess::current_user_pid();
         let process = kprocess::current_user_process();
-        let id = WORLD.lock().open_proc(self.ctx, pid, 0, 0);
+        // Linux `binder_open` pins the opener's credentials (`proc->cred`) and
+        // reports their euid as every transaction's `sender_euid`. Android's
+        // ActivityManager compares it with the app's start uid and drops any
+        // process whose binder identity does not match (all apps looked like
+        // root while this was hard-coded to 0).
+        let euid = kprocess::current_cred().euid();
+        let id = WORLD.lock().open_proc(self.ctx, pid, euid, 0);
         let exit_handle = kprocess::register_exit_hook(pid, Arc::new(move || release_proc(id)));
         HOST.lock().procs.insert(
             id,

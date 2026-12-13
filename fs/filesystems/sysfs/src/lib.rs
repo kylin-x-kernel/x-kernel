@@ -139,6 +139,7 @@ enum TreeEntry {
     Directory(Arc<DirectoryEntry>),
     CharacterAttribute(kvfs::CharacterDeviceRegistration, Vec<u8>),
     BlockAttribute(Arc<block::BlockDevice>, block_nodes::Attribute),
+    BlockSlaves(Arc<block::BlockDevice>),
     Attribute(Arc<ProjectedDevice>, Vec<u8>),
     Symlink(String),
     Uevent(Arc<ProjectedDevice>, UeventScope),
@@ -1633,6 +1634,19 @@ impl SimpleDirOps for SysfsDirectory {
             ),
             TreeEntry::Directory(directory) => {
                 Ok(lookup.dir_from_inode(name, directory.inode(self.fs.clone(), path)))
+            }
+            TreeEntry::BlockSlaves(device) => {
+                let inode = SimpleDir::new_inode_with_owner(
+                    self.fs.clone(),
+                    Arc::new(block_nodes::SlavesDirectory {
+                        fs: self.fs.clone(),
+                        device,
+                    }),
+                    NodePermission::from_bits_truncate(0o755),
+                    0,
+                    0,
+                );
+                Ok(lookup.dir_from_inode(name, inode))
             }
             TreeEntry::Attribute(projected, contents) => lookup.file(
                 name,

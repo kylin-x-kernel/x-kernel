@@ -57,14 +57,20 @@ pub(crate) fn sys_execve(
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    exec_owned(
+    let diag_path = path.clone();
+    let diag_arg0 = args.first().cloned().unwrap_or_default();
+    let result = exec_owned(
         uctx,
         path,
         args,
         envs,
         #[cfg(unittest)]
         None,
-    )
+    );
+    if let Err(err) = &result {
+        warn!("execve failed: path={diag_path:?} argv0={diag_arg0:?} err={err:?}");
+    }
+    result
 }
 
 pub(super) fn exec_owned(
