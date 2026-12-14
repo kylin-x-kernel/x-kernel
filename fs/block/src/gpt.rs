@@ -210,52 +210,76 @@ impl PartitionDevice {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> KResult<()> {
-        let (abs, abs_end) = self.window(offset, buf.len())?;
+        let (abs, _abs_end) = self.window(offset, buf.len())?;
         if buf.is_empty() {
             return Ok(());
         }
-        let block_size = self.disk.block_size() as u64;
-        let first_block = abs / block_size;
-        let last_block = (abs_end - 1) / block_size;
-        let mut bounce = vec![0u8; block_size as usize];
+        let block = self.disk.block_size();
+        let bs = block as u64;
         let mut done = 0usize;
-        for block in first_block..=last_block {
+        let mut pos = abs;
+        // Whole aligned blocks are read straight into the caller's buffer as
+        // one multi-sector bio per chunk; only an unaligned head or partial
+        // tail goes through a one-block bounce. One request per 512-byte sector
+        // capped every partition (super, userdata) at ~1 MB/s.
+        while done < buf.len() {
+            let within = (pos % bs) as usize;
+            let remaining = buf.len() - done;
+            if within == 0 && remaining >= block {
+                let whole = (remaining / block * block).min(MAX_PARTITION_IO_BYTES);
+                self.disk
+                    .read_block(pos / bs, &mut buf[done..done + whole])
+                    .map_err(map_driver)?;
+                done += whole;
+                pos += whole as u64;
+                continue;
+            }
+            let mut bounce = vec![0u8; block];
             self.disk
-                .read_block(block, &mut bounce)
+                .read_block(pos / bs, &mut bounce)
                 .map_err(map_driver)?;
-            let block_start = block * block_size;
-            let lo = (abs.max(block_start) - block_start) as usize;
-            let hi = (abs_end.min(block_start + block_size) - block_start) as usize;
-            let count = hi - lo;
-            buf[done..done + count].copy_from_slice(&bounce[lo..hi]);
+            let count = (block - within).min(remaining);
+            buf[done..done + count].copy_from_slice(&bounce[within..within + count]);
             done += count;
+            pos += count as u64;
         }
         Ok(())
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> KResult<()> {
-        let (abs, abs_end) = self.window(offset, buf.len())?;
+        let (abs, _abs_end) = self.window(offset, buf.len())?;
         if buf.is_empty() {
             return Ok(());
         }
-        let block_size = self.disk.block_size() as u64;
-        let first_block = abs / block_size;
-        let last_block = (abs_end - 1) / block_size;
-        let mut bounce = vec![0u8; block_size as usize];
+        let block = self.disk.block_size();
+        let bs = block as u64;
         let mut done = 0usize;
-        for block in first_block..=last_block {
-            let block_start = block * block_size;
-            let lo = (abs.max(block_start) - block_start) as usize;
-            let hi = (abs_end.min(block_start + block_size) - block_start) as usize;
-            // Read-modify-write only the touched byte range; a full-block write
-            // still reads first so partial blocks preserve their tail.
+        let mut pos = abs;
+        // Whole aligned blocks are written directly (no read-modify-write);
+        // only a partial head/tail block is read first to preserve its bytes.
+        while done < buf.len() {
+            let within = (pos % bs) as usize;
+            let remaining = buf.len() - done;
+            if within == 0 && remaining >= block {
+                let whole = (remaining / block * block).min(MAX_PARTITION_IO_BYTES);
+                self.disk
+                    .write_block(pos / bs, &buf[done..done + whole])
+                    .map_err(map_driver)?;
+                done += whole;
+                pos += whole as u64;
+                continue;
+            }
+            let mut bounce = vec![0u8; block];
             self.disk
-                .read_block(block, &mut bounce)
+                .read_block(pos / bs, &mut bounce)
                 .map_err(map_driver)?;
-            let count = hi - lo;
-            bounce[lo..hi].copy_from_slice(&buf[done..done + count]);
-            self.disk.write_block(block, &bounce).map_err(map_driver)?;
+            let count = (block - within).min(remaining);
+            bounce[within..within + count].copy_from_slice(&buf[done..done + count]);
+            self.disk
+                .write_block(pos / bs, &bounce)
+                .map_err(map_driver)?;
             done += count;
+            pos += count as u64;
         }
         Ok(())
     }
@@ -494,3 +518,7 @@ pub fn init_scanner() {
 }
 
 unittest::path_mod_test!(tests, "../ut-tests/gpt.rs");
+
+/// Largest single partition transfer; bounds one bio within typical queue
+/// transfer limits.
+const MAX_PARTITION_IO_BYTES: usize = 256 * 1024;

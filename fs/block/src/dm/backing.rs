@@ -17,6 +17,10 @@ use kerrno::{KError, KResult};
 
 use crate::loopdev::LoopBacking;
 
+/// Largest single direct read issued by [`BlockBacking::read_at`]; bounds one
+/// bio so it stays within typical queue transfer limits.
+const MAX_DIRECT_READ_BYTES: usize = 256 * 1024;
+
 /// Read-only byte backing over a block device.
 pub struct BlockBacking {
     device: Arc<BlockDevice>,
@@ -49,16 +53,32 @@ impl LoopBacking for BlockBacking {
         if end > self.device.size() {
             return Err(KError::InvalidInput);
         }
+        let block = bs as usize;
         let mut done = 0usize;
         let mut pos = offset;
+        // Whole aligned blocks go straight into the caller's buffer as one
+        // multi-sector bio per chunk. Reading one 512-byte block per request
+        // through a fresh bounce buffer made every dm-linear read (all of
+        // system/vendor/system_ext, every APEX) cost one device round trip per
+        // sector: ~1 MB/s instead of the device's real throughput.
         while done < buf.len() {
-            let block_id = pos / bs;
             let within = (pos % bs) as usize;
-            let mut bounce = alloc::vec![0u8; bs as usize];
+            let remaining = buf.len() - done;
+            if within == 0 && remaining >= block {
+                let whole = (remaining / block * block).min(MAX_DIRECT_READ_BYTES);
+                self.device
+                    .read_block(pos / bs, &mut buf[done..done + whole])
+                    .map_err(|_| KError::Io)?;
+                done += whole;
+                pos += whole as u64;
+                continue;
+            }
+            // Unaligned head or partial tail: bounce one block.
+            let mut bounce = alloc::vec![0u8; block];
             self.device
-                .read_block(block_id, &mut bounce)
+                .read_block(pos / bs, &mut bounce)
                 .map_err(|_| KError::Io)?;
-            let n = (bs as usize - within).min(buf.len() - done);
+            let n = (block - within).min(remaining);
             buf[done..done + n].copy_from_slice(&bounce[within..within + n]);
             done += n;
             pos += n as u64;
